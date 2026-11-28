@@ -16,7 +16,8 @@ each stream two conversations, four turns of 2,000-4,000 new tokens (seeded), an
   A3   A taken back from the slot folder (no lane holds it), B set aside
 
 no time between turns (a stream's next sent when its answer ends): the engine kept busy. per count: answer tokens
-over the wall; decode tok/s (answer tokens over the time any stream was decoding) and each stream's own; new prompt
+over the wall; decode tok/s (answer tokens over the time any stream was decoding; and over the time none read a
+prompt beside it - the scaling's) and each stream's own; new prompt
 tokens over the time any was reading; first token by how its turn was served (fresh / in place / from the SSD).
 exit 0: every turn answered, every stream's hashes the same at every count and mode (and --against's, if given).
 """
@@ -58,6 +59,38 @@ def union(spans):
             total += e - end
             end = e
     return total
+
+
+def merged(spans):
+    out = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def clean_decode(ts):
+    """answer tokens over the time some stream decodes and none reads a prompt (another's prompt read in the same
+    rounds slows a decode: the plain union mixes the two), each turn's tokens spread evenly over its decode span"""
+    reads, win = merged([t["read"] for t in ts]), []
+    for s, e in merged([t["decode"] for t in ts]):
+        cur = s
+        for rs, re_ in reads:
+            if re_ <= cur or rs >= e:
+                continue
+            if rs > cur:
+                win.append((cur, rs))
+            cur = max(cur, re_)
+        if cur < e:
+            win.append((cur, e))
+    dur, tok = sum(e - s for s, e in win), 0.0
+    for t in ts:
+        s0, e0 = t["decode"]
+        if e0 > s0:
+            tok += t["tokens"] * sum(max(0.0, min(e, e0) - max(s, s0)) for s, e in win) / (e0 - s0)
+    return tok / dur if dur else 0.0
 
 
 def run(exe, args, n, plans, text, spec, answer):
@@ -124,6 +157,7 @@ def summarize(res):
         firsts.setdefault(SERVED[t["turn"]], []).append(t["first"])
     drafted, accepted = sum(t["drafted"] for t in ts), sum(t["accepted"] for t in ts)
     return {"answers": answers, "overall": answers / res["wall"], "decode": answers / dec if dec else 0.0,
+            "clean": clean_decode(ts),
             "own": statistics.median(own) if own else 0.0, "read": sum(t["new"] for t in ts) / rd if rd else 0.0,
             "firsts": {k: pct(v, 50) for k, v in firsts.items()},
             "via": {k: sum(1 for t in ts if t["via"] == k) for k in sorted({t["via"] for t in ts})},
@@ -180,7 +214,7 @@ def main():
                 print(f"  ERR {e}")
             ok &= not res["errors"] and len(res["turns"]) == n * len(TURNS)
             print(f"  answers {s['answers']} tokens: {s['overall']:.1f} tok/s overall, decode {s['decode']:.1f} tok/s "
-                  f"(a stream's own {s['own']:.1f}); prompts read {s['read']:.0f} tok/s"
+                  f"(no prompt read beside it {s['clean']:.1f}; a stream's own {s['own']:.1f}); prompts read {s['read']:.0f} tok/s"
                   + (f"; drafts accepted {100 * s['accept']:.0f}%" if s["accept"] is not None else ""))
             print("  first token p50: " + ", ".join(f"{k} {v:.2f} s" for k, v in s["firsts"].items())
                   + "; served: " + ", ".join(f"{k} {v}" for k, v in s["via"].items()), flush=True)
@@ -202,11 +236,11 @@ def main():
     print(f"\nanswers: {len(seen)} stream turns, "
           + ("every one the same at every count and mode" if not diff else f"{len(diff)} different (above)")
           + (f" and as {a.against}'s" if a.against and not diff else ""))
-    print("\nscaling (decode tok/s across streams; x the one stream's):")
+    print("\nscaling (decode tok/s across streams, no prompt read beside it; x the one stream's):")
     for mode in modes:
-        base = next((r["summary"]["decode"] for r in runs if r["mode"] == mode and r["streams"] == counts[0]), 0)
+        base = next((r["summary"]["clean"] for r in runs if r["mode"] == mode and r["streams"] == counts[0]), 0)
         print(f"  {mode:8s} " + "  ".join(
-            f"{r['streams']}: {r['summary']['decode']:6.1f} ({r['summary']['decode'] / base if base else 0:.2f}x)"
+            f"{r['streams']}: {r['summary']['clean']:6.1f} ({r['summary']['clean'] / base if base else 0:.2f}x)"
             for r in runs if r["mode"] == mode))
     if a.json:
         json.dump({"hashes": {k: v[0] for k, v in seen.items()},
