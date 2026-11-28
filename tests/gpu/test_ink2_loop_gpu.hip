@@ -128,7 +128,10 @@ static void one_dump(const Ink2Weights* w, uint32_t n) {
   char err[OSMOS_ERR] = "";
   Ink2Seq* s = ink2_seq_create(f, err);
   CHECK(s);
+  // the ids one prompt's read (the matrix cores at any size, never int8: a decode's step int8 at any size)
+  ink2_forward_reading(f, true);
   CHECK(ink2_step(f, &s, &n, 1, ids.data(), err) || (std::fprintf(stderr, "  %s\n", err), false));
+  ink2_forward_reading(f, false);
   const std::vector<float> logits = host_of(ink2_logits(f), (size_t) n * V);
 
   // every slot's output, the reference's at the same rows
@@ -163,7 +166,7 @@ static void one_dump(const Ink2Weights* w, uint32_t n) {
               rows - miss, rows);
   CHECK(worst <= kTolSlot && kl_sum / rows <= kKlMean && kl_max <= kKlMax && miss <= kTop1Miss * rows);
 
-  // the same ids in uneven steps: the last row's logits the same bits (the f16 path's contract: a decode's step on it)
+  // the same ids in uneven decode steps, int8 off: the last row's logits the read's bits (the f16 path's contract)
   ink2_seq_destroy(s);
   ink2_forward_tap(f, nullptr, nullptr);
   std::unique_ptr<Q8Off> off = std::make_unique<Q8Off>();
@@ -192,7 +195,9 @@ static void one_dump(const Ink2Weights* w, uint32_t n) {
   // half the experts in memory (the rest streamed): the tables the host's, every row's logits the same bits
   Ink2Forward* hf = forward(w, n, false);
   Ink2Seq* hs = ink2_seq_create(hf, err);
+  ink2_forward_reading(hf, true);
   CHECK(hs && (ink2_step(hf, &hs, &n, 1, ids.data(), err) || (std::fprintf(stderr, "  %s\n", err), false)));
+  ink2_forward_reading(hf, false);
   CHECK(host_of(ink2_logits(hf), (size_t) n * V) == logits);
   ink2_seq_destroy(hs);
   const std::vector<float> small_h = in_steps(hf, ids, n, kDecodeStep, V, err);
@@ -205,7 +210,9 @@ static void one_dump(const Ink2Weights* w, uint32_t n) {
   // the one step's bits (a decode's split units over Q8 values)
   Ink2Forward* qf = forward(w, n, true, true);
   Ink2Seq* qs = ink2_seq_create(qf, err);
+  ink2_forward_reading(qf, true);
   CHECK(qs && (ink2_step(qf, &qs, &n, 1, ids.data(), err) || (std::fprintf(stderr, "  %s\n", err), false)));
+  ink2_forward_reading(qf, false);
   const std::vector<float> ql = host_of(ink2_logits(qf), (size_t) n * V);
   ink2_seq_destroy(qs);
   double qsum = 0, qmax = 0;

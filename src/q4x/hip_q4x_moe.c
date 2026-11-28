@@ -192,7 +192,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      streamed the host's (host_q8: the membrane's addresses); each token's row
      rounded once, read by token; the activation unweighted (Qwen's weights at the sum), every row's output where sidx
      puts its pick. a prompt's on the matrix cores (f16, below): the two computed apart */
-  if (q8_decode_takes(n, q4x_decode_rows(g), f->reading) && (tab || streamed) && !f->no_int8 && TY(t[0]) == TY(t[1]) &&
+  if (q8_decode_takes(n, f->max_tokens, f->reading) && (tab || streamed) && !f->no_int8 && TY(t[0]) == TY(t[1]) &&
       q8_takes(TY(t[0])) && q8_takes(TY(t[2])) && D % 32 == 0 && ff % 32 == 0)
   {
     const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */

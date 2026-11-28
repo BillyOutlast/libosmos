@@ -17,11 +17,11 @@ bool q8_enabled(void);
 /* an int8 decode's part: an expert's picks at most MV_MAX_TOKENS rows an entry - a step of any size int8 (its
    numerics never its token count's: a multi-lane round's lanes each their own bits) */
 static inline uint32_t q8_decode_chunk(uint32_t n) { return n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; }
-/* a step on a family's int8 decode path: a decode's (not a prompt's read), within its round (round_rows, the family's
-   round_tokens: its int8 scratch's rows), int8 on - never its size past that (the family adds its types' checks) */
-static inline bool q8_decode_takes(uint32_t n, uint32_t round_rows, bool reading)
+/* a step on a family's int8 decode path: a decode's (not a prompt's read) at any size - its int8 scratch the forward's
+   whole step (max_rows: its max_tokens), int8 on; never its size (the family adds its types' checks) */
+static inline bool q8_decode_takes(uint32_t n, uint32_t max_rows, bool reading)
 {
-  return n && n <= round_rows && !reading && q8_enabled();
+  return n && n <= max_rows && !reading && q8_enabled();
 }
 
 /* a table of routed experts through gate, up, the activation and down over int8 inputs (q8_experts) */

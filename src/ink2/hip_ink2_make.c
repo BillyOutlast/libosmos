@@ -85,8 +85,7 @@ static bool buffers(Ink2Forward *f)
                  taps = (uint64_t)g->conv, E = (uint64_t)g->n_experts, K = (uint64_t)g->n_used,
                  F = (uint64_t)g->ff_exp, VR = f->w->output->dims[1],
                  CH0 = H * D > C ? H * D : C, CH = g->loop.passes && 2 * C > CH0 ? 2 * C : CH0,
-                 X16 = (T + MM_TILE - 1) / MM_TILE * MM_TILE, /* a step's rows: its producers' f16 whole (mm_tokens_x16) */
-                 DN = ink2_decode_rows(g) < T ? ink2_decode_rows(g) : T; /* a decode step's most tokens */
+                 X16 = (T + MM_TILE - 1) / MM_TILE * MM_TILE; /* a step's rows: its producers' f16 whole (mm_tokens_x16) */
   const uint32_t head = ink2_type(f->w->output);
   f->head_rows = ink2_mm_takes(f, head, (uint32_t)VR, (uint32_t)C) ? MM_TILE * mm_col_tiles(head, MM_MAX_TOKENS) : MV_MAX_TOKENS;
   /* the experts' down rows and a decode's split attention share one buffer: the attention's partials are dead before
@@ -114,9 +113,9 @@ static bool buffers(Ink2Forward *f)
       {(void **)&f->head, f->head_rows * VR * 4}, {(void **)&f->logits, (uint64_t)f->logit_rows * f->vocab * 4},
       {(void **)&f->gid, T * 4}, {&f->amax, ops_argmax_scratch((uint32_t)T)},
       {(void **)&f->res_sc, INK2_RES_SCRATCH * 4}, {&f->bx16, INK2_BX16 * MM_BATCH_TOKENS * CH * 2},
-      /* a decode's int8 experts: x and the activations rounded (a decode step's tokens, their picks) */
-      {(void **)&f->q_x, DN * C}, {(void **)&f->q_xd, DN * (C / 32) * 4},
-      {(void **)&f->q_h, DN * K * F}, {(void **)&f->q_hd, DN * K * (F / 32) * 4},
+      /* a decode's int8 experts: x and the activations rounded (a step's tokens, any size: their picks) */
+      {(void **)&f->q_x, T * C}, {(void **)&f->q_xd, T * (C / 32) * 4},
+      {(void **)&f->q_h, T * K * F}, {(void **)&f->q_hd, T * K * (F / 32) * 4},
   };
   for (size_t i = 0; i < sizeof b / sizeof *b; i++)
     if (!ink2_dalloc(f, b[i].p, b[i].bytes))

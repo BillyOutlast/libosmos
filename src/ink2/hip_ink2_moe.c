@@ -137,7 +137,7 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
      (ink2_moe_scales through route_tok's where), each token's row rounded once, read by token; Inkling's activation
      on each row's tensor scales; the weights and down's scale at the sum (m_a). a prompt's on the matrix cores (f16,
      below): the two computed apart */
-  if (q8_decode_takes(n, ink2_decode_rows(g), f->reading) && !f->no_int8 && t[0]->type == t[1]->type &&
+  if (q8_decode_takes(n, f->max_tokens, f->reading) && !f->no_int8 && t[0]->type == t[1]->type &&
       q8_takes(t[0]->type) && q8_takes(t[2]->type) && C % 32 == 0 && F % 32 == 0)
   {
     const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
@@ -341,7 +341,7 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
       membrane_ahead(f->mem, unit);
     }
   /* a decode's or a verify's experts on int8 (q8_experts): moe_q8, its own waits */
-  if (q8_decode_takes(n, ink2_decode_rows(g), f->reading) && !f->no_int8 && L->exp_gate->type == L->exp_up->type &&
+  if (q8_decode_takes(n, f->max_tokens, f->reading) && !f->no_int8 && L->exp_gate->type == L->exp_up->type &&
       q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type) && C % 32 == 0 && F % 32 == 0)
     return moe_q8(f, l, n, &rt, hw, f->m_build + moe_stage_align((uint64_t)P * 4), err);
   uint32_t ne = 0;
