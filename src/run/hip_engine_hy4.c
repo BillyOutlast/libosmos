@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <string.h>
 #include "engine_impl.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/run/fit.h"
@@ -147,22 +148,44 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
    an unlikely one costs more than it brings */
 #define HY4_DRAFT_CUM_MIN 0.45f
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
-{
-  const Eng *e = p;
-  if (cum_min < HY4_DRAFT_CUM_MIN)
-    cum_min = HY4_DRAFT_CUM_MIN;
-  return e->drafts ? hy4_seq_draft(e->f, s, y, e->drafts, conf_min, cum_min, drafts, conf, err) : 0;
-}
-
-/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+/* the sequences' drafts in passes of HY4_DRAFT_LANES, a pass's lanes each the same block (hy4_seq_draft_most's: a
+   lane near its context's end its own pass; none, 0 drafts) - hy4_seq_draft_all the drafter once a pass */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
-                           &((Eng *)p)->draft_passes, err);
+  _Static_assert(HY4_DFLY_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
+  Eng *e = p;
+  if (cum_min < HY4_DRAFT_CUM_MIN)
+    cum_min = HY4_DRAFT_CUM_MIN;
+  uint32_t most[OSMOS_MAX_LANES];
+  bool done[OSMOS_MAX_LANES];
+  for (uint32_t i = 0; i < n; i++)
+    most[i] = e->drafts ? hy4_seq_draft_most(e->f, oseq_impl(seqs[i]), y[i], e->drafts) : 0, done[i] = !most[i],
+    counts[i] = 0;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    if (done[i])
+      continue;
+    Hy4Seq *s[HY4_DRAFT_LANES];
+    int32_t ys[HY4_DRAFT_LANES];
+    uint32_t at[HY4_DRAFT_LANES], k = 0;
+    for (uint32_t j = i; j < n && k < HY4_DRAFT_LANES; j++) /* the lanes of i's block, in order */
+      if (!done[j] && most[j] == most[i])
+        at[k] = j, s[k] = oseq_impl(seqs[j]), ys[k++] = y[j], done[j] = true;
+    int32_t d[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
+    float c[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
+    int got[HY4_DRAFT_LANES];
+    if (!hy4_seq_draft_all(e->f, s, ys, k, most[i], conf_min, cum_min, d[0], c[0], OSMOS_MAX_BLOCK, got, err))
+      return false;
+    e->draft_passes++;
+    for (uint32_t m = 0; m < k; m++)
+    {
+      counts[at[m]] = got[m];
+      memcpy(drafts[at[m]], d[m], sizeof d[m]), memcpy(conf[at[m]], c[m], sizeof c[m]);
+    }
+  }
+  return true;
 }
 
 const OsmosFamily osmos_hy4 = {
