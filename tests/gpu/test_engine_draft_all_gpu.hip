@@ -3,7 +3,8 @@
 // confidences and count the bits of drafting it alone - four sequences of their own prompts, then kContinue tokens of
 // the model's own greedy continuation (text a drafter is sure of: drafts to compare), at the engine's floors and at
 // none. every pack with a drafter here (Mini and Small: Inkling's DSpark; Qwen:
-// its MTP head; Hy4: DFly2; DeepSeek: DSpark), its pack's options, a budget of what the machine has room for; 77 if none
+// its MTP head; Hy4: DFly2; DeepSeek: DSpark), its pack's options, a budget of what the machine has room for (a pack's
+// names as arguments: those alone); 77 if none
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -135,13 +136,17 @@ static bool one(const DraftPack& p) {
   return true;
 }
 
-int main() {
+int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_engine_draft_all_gpu] start\n");
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_engine_draft_all_gpu] skipped: no GPU\n"), 77;
   bool any = false;
-  for (const DraftPack& p : kPacks) any |= one(p);
+  for (const DraftPack& p : kPacks) {
+    bool named = argc < 2;
+    for (int a = 1; a < argc; a++) named |= !std::strcmp(argv[a], p.name);
+    if (named) any |= one(p);
+  }
   if (!any) return std::printf("[test_engine_draft_all_gpu] skipped: no pack with a drafter\n"), 77;
   std::printf("[test_engine_draft_all_gpu] ok\n");
   return 0;

@@ -12,6 +12,8 @@
 #define DRAFTER_BLOCK 5
 #define DRAFTER_NOISE 128799
 #define DRAFTER_TOPK 3
+#define DRAFTER_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, its one-row matvecs' (confidence, the markov
+                           head) rows a launch - their weights read once for them all */
 
 typedef struct Drafter Drafter;
 
@@ -19,6 +21,8 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
 
 int drafter_draft(Drafter *d, Seq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[DRAFTER_BLOCK],
                   float conf[DRAFTER_BLOCK], char err[OSMOS_ERR]);
+bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lanes, float conf_min, float cum_min,
+                       int32_t *drafts, float *conf, uint32_t stride, int *counts, char err[OSMOS_ERR]);
 
 #endif
 
@@ -51,5 +55,11 @@ drafter_draft
   a round at s's next position, y the token there (not yet stepped): up to DRAFTER_BLOCK drafts, each with its
   confidence, the longest run whose confidences are each at least conf_min and whose product is at least cum_min (a
   row's head and markov step only run once its confidence passes: conf[i] depends on draft i - 1, not on draft i).
-  the count, or -1 with why in err. s's own state is not touched.
+  the count, or -1 with why in err. s's own state is not touched. drafter_draft is drafter_draft_all of one.
+
+drafter_draft_all
+  up to DRAFTER_LANES sequences' rounds (each once) in one pass: every lane's block through the blocks' matrices
+  together (each lane's attention on its own ring), each step's confidences in one matvec and one read for all of
+  them, the head once over every lane's rows, the markov head once a step - lane i's drafts at drafts / conf + i *
+  stride, its count counts[i], each the bits of drafting it alone. false with why.
 */
