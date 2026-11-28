@@ -207,7 +207,8 @@ def main():
             s = res["summary"] = summarize(res)
             runs.append(res)
             print(f"\n{mode}, {n} stream{'s' if n > 1 else ''}: wall {res['wall']:.1f} s; {len(res['turns'])} of "
-                  f"{n * len(TURNS)} turns; GPU memory {res['mem'][0]} -> {res['mem'][1]} MiB", flush=True)
+                  f"{n * len(TURNS)} turns; VRAM + GTT {res['mem'][0]} -> {res['mem'][1]} MiB (the driver's counters: not "
+                  f"the experts' registered host memory - the budget line is theirs)", flush=True)
             for x in res["notes"]:
                 print(f"  {x}")
             for e in res["errors"]:
