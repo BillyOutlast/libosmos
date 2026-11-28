@@ -76,6 +76,7 @@ typedef struct OsmosStats
   uint64_t streamed, guessed, guess_read;
   uint64_t waits[2], wait_ns[2]; /* reads waited for: [not guessed, guessed] */
   uint64_t held;                 /* the bytes the engine's ledger holds (osmos/mem/ledger.h): its tree's memory */
+  uint64_t draft_passes;         /* the drafter's passes: one an oseq_draft_all, whatever its sequences */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);
@@ -229,7 +230,6 @@ osmos_block, oseq_seed, oseq_draft, oseq_draft_all
   them); oseq_draft: up to osmos_block drafts after token y, each kept while its confidence is at least conf_min
   and their product at least cum_min - the count, or -1 with why. drafts are proposals: a batched step verifies
   them, and they change no bit of the sequence's. oseq_draft_all: n sequences of one engine (each once), sequence i's
-  after y[i] at drafts[i] / conf[i], its count counts[i] - each its oseq_draft's, bit for bit; the family's drafter on
-  all of them at once where it has one (Qwen's MTP head: a draft's depth one step for those still drafting), else one
-  after another. false with why.
+  after y[i] at drafts[i] / conf[i], its count counts[i] - each its oseq_draft's, bit for bit; the family's drafter one
+  pass for them all (OsmosStats' draft_passes: one a call), oseq_draft that of one. false with why.
 */

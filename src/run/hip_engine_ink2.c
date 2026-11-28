@@ -108,6 +108,7 @@ static void rp_print(const Rounds *rp)
 typedef struct Eng
 {
   OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
+  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
   Ink2Forward *f;
   Gguf *mg;        /* the drafter's file, or NULL */
@@ -171,7 +172,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
 
 static uint64_t e_identity(const void *p) { return ink2_identity(((const Eng *)p)->f); }
 
-static void e_stats(const void *p, OsmosStats *s) { s->budget = ink2_forward_bytes(((const Eng *)p)->f); }
+static void e_stats(const void *p, OsmosStats *s)
+{
+  s->budget = ink2_forward_bytes(((const Eng *)p)->f), s->draft_passes = ((const Eng *)p)->draft_passes;
+}
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence
    met again after another's refused */
@@ -232,6 +236,15 @@ static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, i
   return got;
 }
 
+/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
+                        int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
+                        char err[OSMOS_ERR])
+{
+  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
+                           &((Eng *)p)->draft_passes, err);
+}
+
 static void *s_create(void *p, char err[OSMOS_ERR]) { return ink2_seq_create(((Eng *)p)->f, err); }
 static void s_destroy(void *s) { ink2_seq_destroy(s); }
 static bool s_reset(void *s, char err[OSMOS_ERR]) { return ink2_seq_reset(s, err); }
@@ -266,7 +279,7 @@ const OsmosFamily osmos_ink2 = {
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE, /* its options (engine_impl.h) */
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,     e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
-    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft, NULL,
+    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     false, /* f16 alone: one math for every step */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the conv tails and windows (ink2_seq_mark_save) */
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */

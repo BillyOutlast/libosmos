@@ -56,9 +56,8 @@ typedef struct OsmosFamily
   bool (*save_to)(const void *seq, StateSink sink, void *ctx, char err[OSMOS_ERR]);
   bool (*load_from)(void *seq, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
   bool (*seed)(void *eng, void *seq, int32_t from, int32_t to, char err[OSMOS_ERR]);
-  int (*draft)(void *eng, void *seq, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-               char err[OSMOS_ERR]);
-  /* several sequences' drafts at once (oseq_draft_all), or NULL: draft one after another */
+  /* the drafter's one way in (oseq_draft is it of one): n sequences' drafts, the drafter one pass for them all -
+     OsmosStats' draft_passes counts them; a family without a drafter NULL (and seed NULL) */
   bool (*draft_all)(void *eng, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                     int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                     char err[OSMOS_ERR]);
@@ -74,6 +73,21 @@ typedef struct OsmosFamily
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
 void *oseq_impl(const OsmosSeq *s);
+
+/* a drafter not yet batched (the contract's draft_all one sequence after another, each a pass): its one-sequence draft
+   on each, *passes counting them - a family's until its drafter takes them all at once */
+typedef int (*EngineDraftOne)(void *eng, void *seq, int32_t y, float conf_min, float cum_min, int32_t *drafts,
+                              float *conf, char err[OSMOS_ERR]);
+static inline bool engine_draft_each(void *eng, EngineDraftOne one, OsmosSeq *const *seqs, const int32_t *y,
+                                     uint32_t n, float conf_min, float cum_min, int32_t (*drafts)[OSMOS_MAX_BLOCK],
+                                     float (*conf)[OSMOS_MAX_BLOCK], int *counts, uint64_t *passes,
+                                     char err[OSMOS_ERR])
+{
+  for (uint32_t i = 0; i < n; i++, (*passes)++)
+    if ((counts[i] = one(eng, oseq_impl(seqs[i]), y[i], conf_min, cum_min, drafts[i], conf[i], err)) < 0)
+      return false;
+  return true;
+}
 
 /* the families' shared glue (hip_engine_runs.c). a batch's runs: osmos_runs_consecutive - every sequence's tokens
    together (false with why: "a sequence's tokens not consecutive in the batch"); osmos_runs - from token at, the
