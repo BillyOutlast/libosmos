@@ -29,6 +29,8 @@ static bool greedy_goes_on(Multi *m, Lane *ln)
    after it) */
 static int cut(Multi *m, Lane *ln, int k, int room)
 {
+  if (m->sv->draft_max && k > (int)m->sv->draft_max) /* --draft-max: the verify's rows a lane */
+    k = (int)m->sv->draft_max;
   const long long left = ln->limit - ln->produced - 1;
   if (k > left)
     k = left > 0 ? (int)left : 0;
