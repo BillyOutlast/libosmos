@@ -13,6 +13,7 @@
 #include "osmos/npu/npu.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/forward.h"
+#include "osmos/model/moe_route.h"
 #include "dflash_core.h"
 #include "osmos/gpu/overflow.h"
 
@@ -126,6 +127,7 @@ struct Q4xForward
   const void *(*h_ex)[POOL_PARTS]; /* streamed: a step's runs' experts' addresses (the membrane's) */
   uint32_t *h_by, *h_row, *h_run, *h_est; /* their routing (moe_route): picks, rows, runs, the sort's scratch */
   int32_t *h_gidx, *h_hidx, *h_cnt;       /* moe_route's slot scratch and the step's entry counts */
+  MoeEntry *h_ent;                         /* an int8 decode's entries (moe_q8_entries) */
   int32_t *h_pin_ids;                     /* pinned D2H router picks (streamed) */
   uint8_t *moe_build, *moe_pin, *moe_dev; /* compact MoE staging (cached host, pinned host, device) */
   uint64_t moe_cap;

@@ -137,10 +137,10 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
      (ink2_moe_scales through route_tok's where), each token's row rounded once, read by token; Inkling's activation
      on each row's tensor scales; the weights and down's scale at the sum (m_a). a prompt's on the matrix cores (f16,
      below): the two computed apart */
-  if (n <= ink2_decode_rows(g) && !f->reading && !f->no_int8 && q8_enabled() && t[0]->type == t[1]->type &&
+  if (q8_decode_takes(n, ink2_decode_rows(g), f->reading) && !f->no_int8 && t[0]->type == t[1]->type &&
       q8_takes(t[0]->type) && q8_takes(t[2]->type) && C % 32 == 0 && F % 32 == 0)
   {
-    const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; /* an expert's picks in parts: int8 at any size */
+    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     const Q8Experts q8 = {.act = Q8_ACT_INK2, .gate_type = t[0]->type, .up_type = t[1]->type, .down_type = t[2]->type,
                           .wg = f->q_wptr, .wu = f->q_wptr + P, .wd = f->q_wptr + 2 * (uint64_t)P, .cnt = f->q_cnt,
                           .xrow = f->q_xrow, .xin = f->q_gidx, .n = P, .max_cnt = chunk, .by_count = true, .d = C, .ff = F, .x = f->xn,
@@ -208,10 +208,8 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
   const Ink2Dev *d = &f->L[l];
   const uint32_t C = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used,
                  F = (uint32_t)g->ff_exp, P = n * K, R = rt->runs;
-  const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; /* an expert's picks in parts: int8 at any size */
-  uint32_t NE = 0; /* the entries: each run's parts */
-  for (uint32_t j = 0; j < R; j++)
-    NE += (rt->count[j] + chunk - 1) / chunk;
+  const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
+  const uint32_t NE = moe_q8_entries(rt, chunk, NULL, false, f->m_ent); /* the entries: each run's parts */
   const uint64_t pick_bytes = ((uint64_t)P * 5 * 4 + 7) / 8 * 8, set_bytes = (uint64_t)NE * (3 * sizeof(void *) + 2 * 4);
   int32_t *gidx = (int32_t *)cb, *row = gidx + P;
   float *a = (float *)(row + P), *sg = a + P, *su = sg + P;
@@ -258,13 +256,13 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
       for (uint32_t j = 0; j < R; j++) /* (in memory: its addresses, no wait) */
         if (!cold[j] && !membrane_wait(f->mem, (uint32_t)l * E + rt->expert[j], f->m_ex[j], err))
           return false;
-    for (uint32_t c = chunk; c >= 1; c--)
-      for (uint32_t j = 0; j < R; j++)
-        if (cold[j] == (s == 1))
-          for (uint32_t off = 0; off < rt->count[j]; off += chunk)
-            if ((rt->count[j] - off < chunk ? rt->count[j] - off : chunk) == c)
-              tg[m] = f->m_ex[j][0], tu[m] = f->m_ex[j][1], td[m] = f->m_ex[j][2], cnt[m] = (int32_t)c,
-              rows[m] = (int32_t)(rt->start[j] + off), m++;
+    const uint32_t mn = moe_q8_entries(rt, chunk, cold, s == 1, f->m_ent); /* this launch's runs' parts */
+    for (; m < mn; m++)
+    {
+      const MoeEntry *en = &f->m_ent[m];
+      tg[m] = f->m_ex[en->run][0], tu[m] = f->m_ex[en->run][1], td[m] = f->m_ex[en->run][2],
+      cnt[m] = (int32_t)en->cnt, rows[m] = (int32_t)(rt->start[en->run] + en->off);
+    }
     if (m != (s ? ne_cold : NE - ne_cold))
       return osmos_fail(err, "an expert's picks past the step's tokens");
     if (!m)
@@ -343,7 +341,7 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
       membrane_ahead(f->mem, unit);
     }
   /* a decode's or a verify's experts on int8 (q8_experts): moe_q8, its own waits */
-  if (n <= ink2_decode_rows(g) && !f->reading && !f->no_int8 && q8_enabled() && L->exp_gate->type == L->exp_up->type &&
+  if (q8_decode_takes(n, ink2_decode_rows(g), f->reading) && !f->no_int8 && L->exp_gate->type == L->exp_up->type &&
       q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type) && C % 32 == 0 && F % 32 == 0)
     return moe_q8(f, l, n, &rt, hw, f->m_build + moe_stage_align((uint64_t)P * 4), err);
   uint32_t ne = 0;

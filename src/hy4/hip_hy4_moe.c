@@ -171,9 +171,7 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4D
                  f->h_rgidx, f->h_rhidx, f->h_estart, 0, 0};
   if (!moe_route(f->pin_idx, nk, K, E, MM_TILE, &rt) || !in_memory(f, l, &rt, nk))
     return false;
-  uint32_t ne = 0;
-  for (uint32_t j = 0; j < rt.runs; j++)
-    ne += (rt.count[j] + chunk - 1) / chunk;
+  const uint32_t ne = moe_q8_entries(&rt, chunk, NULL, false, f->h_ent); /* the entries: each run's parts */
   MoeStage st = {f->moe_build, f->moe_dev, 0, f->moe_cap};
   int32_t *gidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->gidx);
   int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
@@ -188,18 +186,13 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4D
   memcpy(sidx, f->h_sidx, (size_t)nk * 4);
   for (uint32_t q = 0; q < nk; q++)
     gidx[q] = (int32_t)(rt.by[q] / K), wsel[q] = f->pin_w[rt.by[q]];
-  uint32_t m = 0;
-  for (uint32_t c = chunk; c >= 1; c--)
-    for (uint32_t j = 0; j < rt.runs; j++)
-      for (uint32_t off = 0; off < rt.count[j]; off += chunk)
-      {
-        const uint32_t part = rt.count[j] - off < chunk ? rt.count[j] - off : chunk;
-        if (part != c)
-          continue;
-        f->h_rcnt[m] = cnt[m] = (int32_t)part, xrow[m] = (int32_t)(rt.start[j] + off);
-        wg[m] = f->h_ex[j][0], wu[m] = f->h_ex[j][1], wd[m] = f->h_ex[j][2], m++;
-      }
-  out->ne = m;
+  for (uint32_t m = 0; m < ne; m++)
+  {
+    const MoeEntry *en = &f->h_ent[m];
+    f->h_rcnt[m] = cnt[m] = (int32_t)en->cnt, xrow[m] = (int32_t)(rt.start[en->run] + en->off);
+    wg[m] = f->h_ex[en->run][0], wu[m] = f->h_ex[en->run][1], wd[m] = f->h_ex[en->run][2];
+  }
+  out->ne = ne;
   memcpy(f->moe_pin, f->moe_build, st.used);
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
 }
@@ -212,7 +205,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
   if (!read)
   {
-    const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS;
+    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E; /* (every expert resident) */
     double t = f->pf.on > 1 ? hy4_now() : 0;
     Hy4DecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,

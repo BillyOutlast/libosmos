@@ -170,7 +170,9 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, char *err)
     ok = (f->h_ex = malloc(E * sizeof *f->h_ex)) && (f->h_by = malloc(P * 4)) && (f->h_row = malloc(P * 4)) &&
          (f->h_run = malloc(4 * (size_t)E * 4)) && (f->h_est = malloc(((size_t)E + 1) * 4)) &&
          (f->h_gidx = malloc(bd.slots * 4)) && (f->h_hidx = malloc(bd.slots * 4)) &&
-         (f->h_cnt = malloc(bd.entries * 4)) && (f->moe_build = malloc(f->moe_cap)) &&
+         /* (an entry's picks one at least: an int8 decode's entries the picks at most) */
+         (f->h_cnt = malloc((bd.entries > P ? bd.entries : P) * 4)) &&
+         (f->h_ent = malloc((bd.entries > P ? bd.entries : P) * sizeof *f->h_ent)) && (f->moe_build = malloc(f->moe_cap)) &&
          pinned(f, &f->h_pin_ids, P * 4) && pinned(f, &f->moe_pin, f->moe_cap) && alloc(f, &f->moe_dev, f->moe_cap);
     if (!ok)
       osmos_fail(err, "out of memory (the experts' host tables)");

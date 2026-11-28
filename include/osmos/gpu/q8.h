@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "osmos/gpu/mv.h"
 
 bool q8_round(const float *x, uint32_t rows, uint32_t cols, uint32_t xs, int8_t *q, float *d, void *stream);
 bool q8_group_tok(uint32_t type, const void *const *w, const int32_t *cnt, const int32_t *xrow, const int32_t *xin,
@@ -13,6 +14,15 @@ bool q8_gate_up(uint32_t type, const void *const *wg, const void *const *wu, con
                 const float *scale, float lim, float *h, uint32_t hs, void *stream);
 bool q8_takes(uint32_t type);
 bool q8_enabled(void);
+/* an int8 decode's part: an expert's picks at most MV_MAX_TOKENS rows an entry - a step of any size int8 (its
+   numerics never its token count's: a multi-lane round's lanes each their own bits) */
+static inline uint32_t q8_decode_chunk(uint32_t n) { return n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; }
+/* a step on a family's int8 decode path: a decode's (not a prompt's read), within its round (round_rows, the family's
+   round_tokens: its int8 scratch's rows), int8 on - never its size past that (the family adds its types' checks) */
+static inline bool q8_decode_takes(uint32_t n, uint32_t round_rows, bool reading)
+{
+  return n && n <= round_rows && !reading && q8_enabled();
+}
 
 /* a table of routed experts through gate, up, the activation and down over int8 inputs (q8_experts) */
 #define Q8_ACT_LANE 0 /* lane_swiglu(g, u, lim, scale[win ? win[r] : r]; NULL 1): DeepSeek, Hy4, Qwen */

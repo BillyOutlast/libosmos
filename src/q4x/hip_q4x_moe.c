@@ -124,9 +124,7 @@ static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts 
   MoeRoute rt;
   if (!host_route(f, l, e, &rt))
     return false;
-  uint32_t R = 0; /* the entries: each run's parts */
-  for (uint32_t j = 0; j < rt.runs; j++)
-    R += (rt.count[j] + chunk - 1) / chunk;
+  const uint32_t R = moe_q8_entries(&rt, chunk, NULL, false, f->h_ent); /* the entries: each run's parts */
   MoeStage st = {f->moe_build, f->moe_dev, 0, f->moe_cap};
   int32_t *dcnt, *dxrow, *dgidx, *dsidx;
   const void **dwg, **dwu, **dwd;
@@ -139,17 +137,12 @@ static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts 
   const void **wd = moe_stage_carve(&st, (uint64_t)R * sizeof *wd, (void **)&dwd);
   if (!cnt || !rows || !tok || !sidx || !wg || !wu || !wd)
     return false;
-  uint32_t m = 0;
-  for (uint32_t c = chunk; c >= 1; c--)
-    for (uint32_t j = 0; j < rt.runs; j++)
-      for (uint32_t off = 0; off < rt.count[j]; off += chunk)
-        if ((rt.count[j] - off < chunk ? rt.count[j] - off : chunk) == c)
-        {
-          f->h_cnt[m] = cnt[m] = (int32_t)c, rows[m] = (int32_t)(rt.start[j] + off);
-          wg[m] = f->h_ex[j][0], wu[m] = f->h_ex[j][1], wd[m] = f->h_ex[j][2], m++;
-        }
-  if (m != R)
-    return false;
+  for (uint32_t m = 0; m < R; m++)
+  {
+    const MoeEntry *en = &f->h_ent[m];
+    f->h_cnt[m] = cnt[m] = (int32_t)en->cnt, rows[m] = (int32_t)(rt.start[en->run] + en->off);
+    wg[m] = f->h_ex[en->run][0], wu[m] = f->h_ex[en->run][1], wd[m] = f->h_ex[en->run][2];
+  }
   for (uint32_t q = 0; q < e; q++)
     tok[q] = (int32_t)(rt.by[q] / k), sidx[q] = (int32_t)rt.row[q];
   memcpy(f->moe_pin, f->moe_build, st.used);
@@ -199,10 +192,10 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      streamed the host's (host_q8: the membrane's addresses); each token's row
      rounded once, read by token; the activation unweighted (Qwen's weights at the sum), every row's output where sidx
      puts its pick. a prompt's on the matrix cores (f16, below): the two computed apart */
-  if (n <= q4x_decode_rows(g) && !f->reading && (tab || streamed) && !f->no_int8 && q8_enabled() && TY(t[0]) == TY(t[1]) &&
+  if (q8_decode_takes(n, q4x_decode_rows(g), f->reading) && (tab || streamed) && !f->no_int8 && TY(t[0]) == TY(t[1]) &&
       q8_takes(TY(t[0])) && q8_takes(TY(t[2])) && D % 32 == 0 && ff % 32 == 0)
   {
-    const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; /* an expert's picks in parts: int8 at any size */
+    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     Q8Experts q8n = {.gate_type = TY(t[0]), .up_type = TY(t[1]), .down_type = TY(t[2]), .wg = b->q_wptr,
                      .wu = b->q_wptr + e, .wd = b->q_wptr + 2 * (uint64_t)e, .cnt = b->q_cnt, .xrow = b->q_xrow,
                      .xin = b->q_gidx, .n = e, .max_cnt = chunk, .by_count = true, .d = D, .ff = ff, .x = b->mixed,
