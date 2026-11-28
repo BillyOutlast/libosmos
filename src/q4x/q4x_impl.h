@@ -231,6 +231,12 @@ bool q4x_overflow_ok(Q4xForward *f, char *err);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */
+/* a decode step's most tokens (the facts' round_tokens: below every expert's read): the int8 experts' rows, each
+   step of them int8 whatever its size, its picks in parts of MV_MAX_TOKENS */
+static inline uint32_t q4x_decode_rows(const Q4xGeometry *g)
+{
+  return (uint32_t)((g->n_experts - 1) / g->n_used);
+}
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
                  uint32_t D, uint32_t ff);
 bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff);

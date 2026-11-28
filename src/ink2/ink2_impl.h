@@ -191,6 +191,13 @@ struct Ink2Forward
                  on the default one, measured 6.5% slower (DESIGN.md "0.16.1: a stream of Mini's own") */
 };
 
+/* a decode step's most tokens (the facts' round_tokens: below every expert's read): the int8 experts' rows, each
+   step of them int8 whatever its size, an expert's picks in parts of MV_MAX_TOKENS */
+static inline uint32_t ink2_decode_rows(const Ink2Geometry *g)
+{
+  return (uint32_t)((g->n_experts - 1) / g->n_used);
+}
+
 /* hip_ink2_make.c's: device memory counted in the forward's bytes; a tensor's bytes from g's file, its F32 values on the
    host (F32 / F16 / BF16), uploaded; the drafter's y [n][rows] = W x (mv_run, MV_MAX_TOKENS a launch) */
 bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);

@@ -283,7 +283,8 @@ bool q4x_buffers(Q4xForward *f, char *err)
   Q4xExpertBounds bd;
   q4x_expert_bounds((uint32_t)(n * k), (uint32_t)g->n_experts, &bd);
   const uint64_t entries = bd.entries, slots = bd.slots + 8 * MM_TILE; /* past the last: a part's tiles read whole */
-  const uint64_t dk = (uint64_t)MV_MAX_TOKENS * k; /* a decode's picks at most (the int8 experts' tables) */
+  const uint64_t dn = q4x_decode_rows(g) < n ? q4x_decode_rows(g) : n; /* a decode step's most tokens */
+  const uint64_t dk = dn * k; /* a decode's picks at most (the int8 experts' tables) */
   uint64_t wide = (uint64_t)f->n_taps * D > hd ? (uint64_t)f->n_taps * D : hd; /* the drafter's fc's columns */
   if (in > wide)
     wide = in;
@@ -317,7 +318,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->overflow, 4, 0},
       {&b->q_gidx, dk * 4, 0},         {&b->q_sidx, dk * 4, 0},         {&b->q_cnt, dk * 4, 0},          {&b->q_xrow, dk * 4, 0},
       {&b->q_wsel, dk * F, 0},         {&b->q_wptr, 3 * dk * sizeof(void *), 0},
-      {&b->q_x, MV_MAX_TOKENS * D, 0}, {&b->q_xd, MV_MAX_TOKENS * (D / 32) * F, 0},
+      {&b->q_x, dn * D, 0},            {&b->q_xd, dn * (D / 32) * F, 0},
       {&b->q_h, dk * ff, 0},           {&b->q_hd, dk * (ff / 32) * F, 0},
       {&b->x16b, (uint64_t)MM_SILU_MAX_TOKENS * g->hc_rank * 2, 0},
       {&b->ptr, Q4X_GROUP_TENSORS * entries * sizeof(void *), 0},  {&b->emb, n * D * F, 1},    {&b->key, n * hd * F, 1},        {&b->val, n * D * F, 1},

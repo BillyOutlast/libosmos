@@ -137,10 +137,10 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
      (ink2_moe_scales through route_tok's where), each token's row rounded once, read by token; Inkling's activation
      on each row's tensor scales; the weights and down's scale at the sum (m_a). a prompt's on the matrix cores (f16,
      below): the two computed apart */
-  if (n <= MV_MAX_TOKENS && !f->reading && !f->no_int8 && q8_enabled() && t[0]->type == t[1]->type &&
+  if (n <= ink2_decode_rows(g) && !f->reading && !f->no_int8 && q8_enabled() && t[0]->type == t[1]->type &&
       q8_takes(t[0]->type) && q8_takes(t[2]->type) && C % 32 == 0 && F % 32 == 0)
   {
-    const uint32_t chunk = n;
+    const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; /* an expert's picks in parts: int8 at any size */
     const Q8Experts q8 = {.act = Q8_ACT_INK2, .gate_type = t[0]->type, .up_type = t[1]->type, .down_type = t[2]->type,
                           .wg = f->q_wptr, .wu = f->q_wptr + P, .wd = f->q_wptr + 2 * (uint64_t)P, .cnt = f->q_cnt,
                           .xrow = f->q_xrow, .xin = f->q_gidx, .n = P, .max_cnt = chunk, .by_count = true, .d = C, .ff = F, .x = f->xn,
@@ -208,7 +208,11 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
   const Ink2Dev *d = &f->L[l];
   const uint32_t C = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used,
                  F = (uint32_t)g->ff_exp, P = n * K, R = rt->runs;
-  const uint64_t pick_bytes = ((uint64_t)P * 5 * 4 + 7) / 8 * 8, set_bytes = (uint64_t)R * (3 * sizeof(void *) + 2 * 4);
+  const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; /* an expert's picks in parts: int8 at any size */
+  uint32_t NE = 0; /* the entries: each run's parts */
+  for (uint32_t j = 0; j < R; j++)
+    NE += (rt->count[j] + chunk - 1) / chunk;
+  const uint64_t pick_bytes = ((uint64_t)P * 5 * 4 + 7) / 8 * 8, set_bytes = (uint64_t)NE * (3 * sizeof(void *) + 2 * 4);
   int32_t *gidx = (int32_t *)cb, *row = gidx + P;
   float *a = (float *)(row + P), *sg = a + P, *su = sg + P;
   for (uint32_t q = 0; q < P; q++)
@@ -224,9 +228,10 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
   }
   /* which runs' experts are in memory now (the rest reading: held, their reads under way) */
   bool *cold = f->m_cold;
-  uint32_t n_cold = 0;
+  uint32_t ne_cold = 0; /* the cold runs' entries */
   for (uint32_t j = 0; j < R; j++)
-    n_cold += cold[j] = !membrane_in_memory(f->mem, (uint32_t)l * E + rt->expert[j]);
+    if ((cold[j] = !membrane_in_memory(f->mem, (uint32_t)l * E + rt->expert[j])))
+      ne_cold += (rt->count[j] + chunk - 1) / chunk;
   uint8_t *dv = f->m_dev, *hp = f->m_host;
   const int32_t *dgidx = (const int32_t *)dv, *drow = dgidx + P;
   const float *da = (const float *)(drow + P), *dsg = da + P, *dsu = dsg + P;
@@ -246,32 +251,34 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
             waited += ink2_pf_now() - wt;
         }
     uint8_t *eb = cb + pick_bytes + (uint64_t)s * set_bytes;
-    const void **tg = (const void **)eb, **tu = tg + R, **td = tu + R;
-    int32_t *cnt = (int32_t *)(td + R), *rows = cnt + R;
+    const void **tg = (const void **)eb, **tu = tg + NE, **td = tu + NE;
+    int32_t *cnt = (int32_t *)(td + NE), *rows = cnt + NE;
     uint32_t m = 0;
-    for (uint32_t c = n; c >= 1; c--)
+    if (s == 0)
+      for (uint32_t j = 0; j < R; j++) /* (in memory: its addresses, no wait) */
+        if (!cold[j] && !membrane_wait(f->mem, (uint32_t)l * E + rt->expert[j], f->m_ex[j], err))
+          return false;
+    for (uint32_t c = chunk; c >= 1; c--)
       for (uint32_t j = 0; j < R; j++)
-        if (rt->count[j] == c && cold[j] == (s == 1))
-        {
-          if (s == 0 && !membrane_wait(f->mem, (uint32_t)l * E + rt->expert[j], f->m_ex[j], err))
-            return false; /* (in memory: its addresses, no wait) */
-          tg[m] = f->m_ex[j][0], tu[m] = f->m_ex[j][1], td[m] = f->m_ex[j][2], cnt[m] = (int32_t)c,
-          rows[m] = (int32_t)rt->start[j], m++;
-        }
-    if (m != (s ? n_cold : R - n_cold))
+        if (cold[j] == (s == 1))
+          for (uint32_t off = 0; off < rt->count[j]; off += chunk)
+            if ((rt->count[j] - off < chunk ? rt->count[j] - off : chunk) == c)
+              tg[m] = f->m_ex[j][0], tu[m] = f->m_ex[j][1], td[m] = f->m_ex[j][2], cnt[m] = (int32_t)c,
+              rows[m] = (int32_t)(rt->start[j] + off), m++;
+    if (m != (s ? ne_cold : NE - ne_cold))
       return osmos_fail(err, "an expert's picks past the step's tokens");
     if (!m)
       continue;
     /* the copy: the picks' arrays with the first launch, each launch's entries its own place */
-    const bool first = s == 0 || n_cold == R; /* the first launch: x rounded, the picks' arrays sent with it */
+    const bool first = s == 0 || ne_cold == NE; /* the first launch: x rounded, the picks' arrays sent with it */
     const uint64_t at = first ? 0 : pick_bytes + set_bytes, bytes = pick_bytes + (s + 1) * set_bytes - at;
     memcpy(hp + at, cb + at, bytes);
     const uint8_t *de = dv + pick_bytes + (uint64_t)s * set_bytes;
-    const void **dg = (const void **)de, **du = dg + R, **dd = du + R;
-    const int32_t *dcnt = (const int32_t *)(dd + R), *drows = dcnt + R;
+    const void **dg = (const void **)de, **du = dg + NE, **dd = du + NE;
+    const int32_t *dcnt = (const int32_t *)(dd + NE), *drows = dcnt + NE;
     const Q8Experts q8 = {.act = Q8_ACT_INK2, .gate_type = L->exp_gate->type, .up_type = L->exp_up->type,
                           .down_type = L->exp_down->type, .wg = dg, .wu = du, .wd = dd, .cnt = dcnt, .xrow = drows,
-                          .xin = dgidx, .n = m, .max_cnt = n, .h_cnt = cnt, .d = C, .ff = F, .x = first ? f->xn : NULL,
+                          .xin = dgidx, .n = m, .max_cnt = chunk, .h_cnt = cnt, .d = C, .ff = F, .x = first ? f->xn : NULL,
                           .x_rows = n, .xq = f->q_x, .xqd = f->q_xd, .sg = dsg, .su = dsu, .gcap = g->gate_softcap,
                           .ucap = g->up_softcap, .h = f->eg, .h_rows = P, .hq = f->q_h, .hqd = f->q_hd, .y = f->ed};
     if (hipMemcpyAsync(dv + at, hp + at, bytes, hipMemcpyHostToDevice, f->st) != hipSuccess || !q8_experts(&q8, f->st))
@@ -336,7 +343,7 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
       membrane_ahead(f->mem, unit);
     }
   /* a decode's or a verify's experts on int8 (q8_experts): moe_q8, its own waits */
-  if (n <= MV_MAX_TOKENS && !f->reading && !f->no_int8 && q8_enabled() && L->exp_gate->type == L->exp_up->type &&
+  if (n <= ink2_decode_rows(g) && !f->reading && !f->no_int8 && q8_enabled() && L->exp_gate->type == L->exp_up->type &&
       q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type) && C % 32 == 0 && F % 32 == 0)
     return moe_q8(f, l, n, &rt, hw, f->m_build + moe_stage_align((uint64_t)P * 4), err);
   uint32_t ne = 0;
