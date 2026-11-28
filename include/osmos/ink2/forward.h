@@ -69,10 +69,13 @@ bool ink2_forward_int8(const Ink2Forward *f);
 bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                char err[OSMOS_ERR]);
 const float *ink2_logits(const Ink2Forward *f);
+/* the layer stack's passes the forward has run: one a step, whatever its sequences (ink2_step: every run's rows
+   through each layer together - the weights read once for them all) */
+uint64_t ink2_forward_passes(const Ink2Forward *f);
 
 /* the per-slot checks' (oracle/qwen_dump.cpp's l_out-<slot>, upstream llama.cpp's tensors): a tap, when set, gets
    each cache slot's output - "l_out", the layer's stream after its MoE (its attn_res block's partial: a block's first
-   layer's its own outputs alone), n x n_embd, the GPU's - a step's run of rows at a time */
+   layer's its own outputs alone), n x n_embd, the GPU's - a step's rows at a time (every run's, in run order) */
 typedef void (*ink2_tap_fn)(void *arg, int slot, const char *what, const float *dev, uint32_t n, uint32_t dim);
 void ink2_forward_tap(Ink2Forward *f, ink2_tap_fn fn, void *arg);
 /* the last step's kept rows (osmos/gpu/kept.h): the engine reads and picks a row through it */

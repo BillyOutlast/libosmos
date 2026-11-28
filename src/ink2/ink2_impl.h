@@ -110,6 +110,7 @@ struct Ink2Forward
   GpuBufs bufs;        /* every GPU and pinned buffer of the forward and its drafter, recorded as made (ink2_dalloc,
                           osmos/gpu/bufs.h) - freed from the record, the last made first */
   uint64_t steps; /* ink2_step's calls: the drafter's taps the last one's, every sequence's in it (Ink2Seq.tap_step) */
+  uint64_t passes; /* the layer stack's passes (ink2_forward_passes) */
   const Ink2Weights *w;
   const Ink2Mtp *mtp; /* the drafter, or NULL */
   ink2_tap_fn tap;    /* the per-slot checks' (ink2_forward_tap), or NULL */
