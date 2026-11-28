@@ -220,29 +220,37 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return ok;
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
-{
-  /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
-     confidences than the engine's floor */
-  const float floor_ = ink2_forward_whole(((Eng *)p)->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;
-  if (cum_min < floor_)
-    cum_min = floor_;
-  const uint32_t most = e_block(p);
-  const double t0 = ((Eng *)p)->rp.on ? now_s() : 0;
-  const int got = ink2_seq_draft(((Eng *)p)->f, s, y, most, conf_min, cum_min, drafts, conf, err);
-  if (((Eng *)p)->rp.on)
-    ((Eng *)p)->rp.draft_s += now_s() - t0, ((Eng *)p)->rp.drafts++, ((Eng *)p)->rp.drafted += got > 0 ? (uint64_t)got : 0;
-  return got;
-}
 
-/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+/* the sequences' drafts in passes of INK2_DRAFT_LANES (ink2_seq_draft_all: the drafter once a pass for them all) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
-                           &((Eng *)p)->draft_passes, err);
+  Eng *e = p;
+  /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
+     confidences than the engine's floor */
+  const float floor_ = ink2_forward_whole(e->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;
+  if (cum_min < floor_)
+    cum_min = floor_;
+  Ink2Seq *s[INK2_DRAFT_LANES];
+  for (uint32_t at = 0; at < n; at += INK2_DRAFT_LANES)
+  {
+    const uint32_t k = n - at < INK2_DRAFT_LANES ? n - at : INK2_DRAFT_LANES;
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    const double t0 = e->rp.on ? now_s() : 0;
+    if (!ink2_seq_draft_all(e->f, s, y + at, k, e_block(e), conf_min, cum_min, drafts[at], conf[at], OSMOS_MAX_BLOCK,
+                            counts + at, err))
+      return false;
+    e->draft_passes++;
+    if (e->rp.on)
+    {
+      e->rp.draft_s += now_s() - t0;
+      for (uint32_t i = 0; i < k; i++)
+        e->rp.drafts++, e->rp.drafted += (uint64_t)counts[at + i];
+    }
+  }
+  return true;
 }
 
 static void *s_create(void *p, char err[OSMOS_ERR]) { return ink2_seq_create(((Eng *)p)->f, err); }

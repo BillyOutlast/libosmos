@@ -15,6 +15,8 @@
 #define INK2_MAX_BACK 8
 #define INK2_MAX_RUNS 64 /* a step's sequences at most (ink2_step) */
 #define INK2_EXPERT_READERS 12 /* the experts' membrane's readers: DeepSeek's (FWD_FETCH_THREADS) */
+#define INK2_DRAFT_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, the fold matvec's rows a launch (its weights
+                              read once for them all) */
 
 typedef struct Ink2Forward Ink2Forward;
 typedef struct Ink2Seq Ink2Seq;
@@ -87,6 +89,9 @@ bool ink2_greedy(Ink2Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, cha
 bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
 int ink2_seq_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                    float *conf, char err[OSMOS_ERR]);
+bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
+                        float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                        char err[OSMOS_ERR]);
 
 #endif
 
@@ -150,7 +155,8 @@ ink2_greedy
   rows row0 .. row0 + rows - 1's greatest token (the lowest among equals). false for a row not kept, or rows not
   one run's (their slots not consecutive).
 
-ink2_seq_seed, ink2_seq_draft (built with a drafter: DSpark, the RNN Markov head; src/ink2/hip_ink2_draft.c)
+ink2_seq_seed, ink2_seq_draft, ink2_seq_draft_all (built with a drafter: DSpark, the RNN Markov head;
+src/ink2/hip_ink2_draft.c)
   seed: the drafter's context at positions from .. to - 1 from the sequence's last step's taps (its rows of that
   step) - each drafter layer's mixture of them normed, its ctx keys and values into the sequence's rings. the
   context is the positions seeded since the last gap (a seed past where it reaches starts it over; a load or a
@@ -158,5 +164,9 @@ ink2_seq_seed, ink2_seq_draft (built with a drafter: DSpark, the RNN Markov head
   and mask rows - through the drafter, the target's head on its rows after y, the Markov steps' picks: up to max
   (block - 1 at most) drafts, each kept while its probability is at least conf_min and their product cum_min - the
   count, or -1 with why. the context must reach the sequence's position. neither moves a bit of the sequence's own
-  state; a draft is a proposal (the verify step's bits are the answer's).
+  state; a draft is a proposal (the verify step's bits are the answer's). draft_all: up to INK2_DRAFT_LANES sequences
+  (each once) in one pass - every lane's block through the drafter's matrices together, each lane's attention on its
+  own rings, the head once, the Markov steps' projections and fold once a step for them all - lane i's drafts at
+  drafts / conf + i * stride, its count counts[i], each the bits of drafting it alone (ink2_seq_draft: draft_all of
+  one). false with why.
 */
