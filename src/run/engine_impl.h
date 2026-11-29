@@ -69,6 +69,8 @@ typedef struct OsmosFamily
   bool (*mark_load)(void *seq, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
   bool (*apart)(const void *eng); /* or NULL: whether this engine reads apart though its family need not (Qwen's,
                                      Inkling's: their int8 decode on) - read then honored, a prompt's math at any size */
+  bool (*whole)(const void *eng); /* or NULL: !facts.streams (every routed expert resident in GPU memory) */
+  uint32_t (*round_tokens)(const void *eng); /* or NULL: facts.round_tokens (decode round's most tokens) */
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -123,6 +125,8 @@ struct Osmos
   OsmosLedger *ledger; /* the engine's memory, one count (osmos/mem/ledger.h): its own, every family's build borrowing it */
   uint64_t ram_kept; /* the system's RAM a build leaves free: OsmosOptions' fill, else FIT_RAM_FREE */
   bool apart;        /* reads apart: its family's, or its build's (OsmosFamily's apart) */
+  bool streams;      /* facts.streams: fallback for osmos_whole when fam->whole is NULL */
+  uint32_t round_tokens; /* facts.round_tokens: fallback for osmos_round_tokens when fam->round_tokens is NULL */
 };
 
 struct OsmosSeq

@@ -93,6 +93,8 @@ void osmos_stats(const Osmos *e, OsmosStats *s);
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
+bool osmos_whole(const Osmos *e);
+uint32_t osmos_round_tokens(const Osmos *e);
 const float *osmos_logits(const Osmos *e, uint32_t row);
 bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR]);
@@ -187,6 +189,11 @@ osmos_read
   osmos_reads_apart: whether the family does (its decoded tokens' state then not a prompt's: osmos-serve keeps each
   conversation's state at its prompt's end and reads a turn's earlier answer again, never continues on it). false:
   one math for both (Qwen's), osmos_read osmos_batch.
+
+osmos_whole, osmos_round_tokens
+  whether every routed expert of this build is resident in GPU memory (false when experts stream from SSD), and this
+  build's decode round token limit (a resident MoE build can verify full multi-lane draft blocks without hitting the
+  streamed P < E threshold).
 
 osmos_greedy_except
   row's greatest token among those not in `except` (osmos/text/answer.h's answer_best: ties to the lower id, NaNs

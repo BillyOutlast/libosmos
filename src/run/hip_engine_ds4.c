@@ -164,6 +164,7 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { forward_kept_view(((const Eng *)p)->f, k); }
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->d ? DRAFTER_BLOCK : 0; }
+static bool e_whole(const void *p) { return forward_whole(((const Eng *)p)->f); }
 
 static void *s_create(void *p, char err[OSMOS_ERR]) { return seq_create(((Eng *)p)->f, err); }
 static void s_destroy(void *s) { seq_destroy(s); }
@@ -219,4 +220,6 @@ const OsmosFamily osmos_ds4 = {
     true, /* a prompt's read: the large steps' math at any size (forward_reading) */
     NULL,   NULL, NULL, /* a mark its whole state */
     NULL, /* (its reads apart always) */
+    e_whole,
+    NULL,
 };

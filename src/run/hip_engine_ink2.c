@@ -108,7 +108,8 @@ static void rp_print(const Rounds *rp)
 typedef struct Eng
 {
   OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
-  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
+  uint32_t round_tokens; /* a decode round's most tokens: INK2_LOGIT_ROWS when whole, else (E - 1) / K */
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
   Ink2Forward *f;
   Gguf *mg;        /* the drafter's file, or NULL */
@@ -163,10 +164,14 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!(e->mtp = ink2_mtp_create(e->mg, m->w, ierr)))
       return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
   }
-  const Ink2Options io = {o->max_ctx, osmos_step_tokens(o, INK2_STEP_TOKENS), 0, e->picks, e->mtp, o->budget,
+  const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
+  const Ink2Options io = {o->max_ctx, step, 0, e->picks, e->mtp, o->budget,
                           INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
+  const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
+  const uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  e->round_tokens = ink2_forward_whole(e->f) ? max_r : (stream_r < step ? stream_r : step);
   return e;
 }
 
@@ -204,6 +209,8 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { ink2_kept_view(((const Eng *)p)->f, k); }
 
 static bool e_apart(const void *p) { return ink2_forward_int8(((const Eng *)p)->f); }
+static bool e_whole(const void *p) { return ink2_forward_whole(((const Eng *)p)->f); }
+static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 
 static uint32_t e_block(const void *p)
 {
@@ -291,4 +298,6 @@ const OsmosFamily osmos_ink2 = {
     false, /* f16 alone: one math for every step */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the conv tails and windows (ink2_seq_mark_save) */
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
+    e_whole,
+    e_round_tokens,
 };

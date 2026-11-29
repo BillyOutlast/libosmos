@@ -5,6 +5,17 @@
 
 /* a pass's three blocks on its lanes' DRAFTER_BLOCK rows each (DeepSeek's DSparkBlock: the trunk's layer in small) */
 
+bool drafter_mat(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1, uint32_t r1,
+                 float *y1, uint32_t cols, const float *x, uint32_t n, bool *held)
+{
+  const bool mm = mm_known(type) && mm_fits(type, r0, cols) && (!w1 || mm_fits(type, r1, cols));
+  if (!mm)
+    return mv_strided(type, w0, r0, cols, x, cols, n, y0, r0, NULL) &&
+           (!w1 || mv_strided(type, w1, r1, cols, x, cols, n, y1, r1, NULL));
+  *held = mm_tokens(type, w0, r0, y0, r0, w1, r1, y1, r1, cols, x, cols, n, d->x16, d->overflow, *held, NULL);
+  return *held;
+}
+
 static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes, int b)
 {
   const Geometry *g = d->f->g;
@@ -13,35 +24,40 @@ static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes
   const uint32_t W = (uint32_t)g->window;
   const uint64_t rb = kv_row_bytes(KV_FP8, HD);
   const float *fr = d->f->freqs_win;
-  bool ok = mv_strided(DRAFTER_Q8_0, k->wq_a, QL, D, d->x, D, n, d->qa, QL, NULL) &&
+  bool held_in = false, held_qb = false, held_ob = false;
+  bool ok = drafter_mat(d, DRAFTER_Q8_0, k->wq_a, QL, d->qa, k->wkv, HD, d->kv, D, d->x, n, &held_in) &&
             ops_rms(d->qa, QL, QL, k->q_norm, g->rms_eps, n, d->qa, QL, NULL) &&
-            mv_strided(DRAFTER_Q8_0, k->wq_b, H * HD, QL, d->qa, QL, n, d->q, H * HD, NULL) &&
+            drafter_mat(d, DRAFTER_Q8_0, k->wq_b, H * HD, d->q, NULL, 0, NULL, QL, d->qa, n, &held_qb) &&
             ops_rope(d->q, H, HD, RD, H * HD, fr, d->pos_q, false, n, NULL) &&
-            mv_strided(DRAFTER_Q8_0, k->wkv, HD, D, d->x, D, n, d->kv, HD, NULL) &&
             ops_rms(d->kv, HD, HD, k->kv_norm, g->rms_eps, n, d->kv, HD, NULL) &&
             ops_rope(d->kv, 1, HD, RD, HD, fr, d->pos_q, false, n, NULL) &&
             ops_fp8_round(d->kv, (uint64_t)n * HD, NULL, 0, NULL);
   /* each lane's: the ring's rows before its p0 (every row's window: positions p0 - window .. p0 - 1), then its
      block's own T rows - every row's, no causal mask - as the selected rows */
-  for (uint32_t i = 0; ok && i < lanes; i++)
+  AttnStep ast[DRAFTER_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
   {
     const uint64_t r0 = (uint64_t)i * T;
     const uint8_t *ring = s[i]->dring + (uint64_t)b * W * rb;
-    ok = attn_core_run(d->latent,
-                       &(AttnStep){.q = d->q + r0 * H * HD, .n_tok = T, .pos = d->pos_a + r0, .sink = k->sink,
-                                   .out = d->o + r0 * H * HD,
-                                   .keys = {.k = ring, .v = ring, .rows = d->kv + r0 * HD, .sel = d->sel,
-                                            .npick = d->n_sel, .stride = OPS_MAX_SELECT}},
-                       NULL);
+    ast[i] = (AttnStep){.q = d->q + r0 * H * HD, .n_tok = T, .pos = d->pos_a + r0, .sink = k->sink,
+                        .out = d->o + r0 * H * HD,
+                        .keys = {.k = ring, .v = ring, .rows = d->kv + r0 * HD, .sel = d->sel,
+                                 .npick = d->n_sel, .stride = OPS_MAX_SELECT}};
   }
-  return ok && ops_rope(d->o, H, HD, RD, H * HD, fr, d->pos_q, true, n, NULL) &&
+  ok = ok && attn_core_run_many(d->latent, ast, lanes, NULL);
+  if (ok && mm_fits(DRAFTER_Q8_0, OL, oin))
+    ok = mm_x16_attn(d->o, H * HD, n, H * HD, HD, RD, fr, d->pos_q, d->x16, d->overflow, NULL) &&
+         mm_group(DRAFTER_Q8_0, k->oa_tab, d->oa_cnt, G, n, OL, oin, d->x16, d->f->oa_xoff, H * HD, d->oa,
+                  d->f->oa_yoff, G * OL, NULL);
+  else
+    ok = ok && ops_rope(d->o, H, HD, RD, H * HD, fr, d->pos_q, true, n, NULL) &&
          ops_fp8_round(d->o, (uint64_t)n * H * HD, NULL, 0, NULL) &&
-         mv_group(DRAFTER_Q8_0, k->oa_tab, n * G, OL, oin, d->o, oin, 1, d->oa, NULL) &&
-         mv_strided(DRAFTER_Q8_0, k->wo_b, D, G * OL, d->oa, G * OL, n, d->y, D, NULL);
+         mv_group(DRAFTER_Q8_0, k->oa_tab, n * G, OL, oin, d->o, oin, 1, d->oa, NULL);
+  return ok && drafter_mat(d, DRAFTER_Q8_0, k->wo_b, D, d->y, NULL, 0, NULL, G * OL, d->oa, n, &held_ob);
 }
 
-/* the routed experts (DRAFTER_TOPK a row, their tables gathered on the device from the router's picks: 8-byte
-   pointers as rows of two floats, a copy of their bits) and the shared one */
+/* the routed experts (DRAFTER_TOPK a row: grouped via route_tok + q8_experts where q8 takes them, reading each active
+   expert once per chunk across all lanes' blocks instead of P independent matvecs; else mv_group) and the shared one */
 static bool moe(Drafter *d, const DBlock *k, uint32_t lanes)
 {
   const Geometry *g = d->f->g;
@@ -50,17 +66,33 @@ static bool moe(Drafter *d, const DBlock *k, uint32_t lanes)
   const uint32_t ptr = sizeof(void *) / sizeof(float);
   bool ok = mv_strided(DRAFTER_BF16, k->gate, DRAFTER_EXPERTS, D, d->xf, D, T, d->logits, DRAFTER_EXPERTS, NULL) &&
             ops_router(d->logits, k->gate_bias, DRAFTER_EXPERTS, K, g->expert_scale, T, d->ridx, d->rw, NULL);
-  for (int r = 0; ok && r < 3; r++)
-    ok = ops_gather_rows((float *)(d->tab + (uint64_t)r * LP), (const float *)k->ex[r], d->ridx, P, ptr, NULL);
-  return ok && mv_group(d->ex_type, d->tab, P, FF, D, d->xf, D, K, d->ga, NULL) &&
+  if (ok && q8_takes(d->ex_type) && q8_enabled() && D % 32 == 0 && FF % 32 == 0)
+  {
+    const uint32_t chunk = q8_decode_chunk(T);
+    const Q8Experts q8 = {.act = Q8_ACT_LANE, .gate_type = d->ex_type, .up_type = d->ex_type, .down_type = d->ex_type,
+                          .wg = d->tab, .wu = d->tab + P, .wd = d->tab + 2 * (uint64_t)P, .cnt = d->q_cnt,
+                          .xrow = d->q_xrow, .xin = d->q_gidx, .n = P, .max_cnt = chunk, .by_count = true,
+                          .d = D, .ff = FF, .x = d->xf, .x_rows = T, .xq = d->q_x, .xqd = d->q_xd,
+                          .scale = d->q_wsel, .lim = DRAFTER_SWIGLU_LIMIT, .h = d->hh, .h_rows = P,
+                          .hq = d->q_h, .hqd = d->q_hd, .y = d->ye};
+    ok = route_tok(d->ridx, d->rw, T, K, DRAFTER_EXPERTS, chunk, k->ex_tab, d->q_gidx, d->q_sidx, d->q_wsel,
+                   d->q_cnt, d->q_xrow, d->tab, d->overflow, NULL) &&
+         q8_experts(&q8, NULL) && ops_gather_sum(d->moe, d->ye, d->q_sidx, K, T, D, NULL);
+  }
+  else
+  {
+    for (int r = 0; ok && r < 3; r++)
+      ok = ops_gather_rows((float *)(d->tab + (uint64_t)r * LP), (const float *)k->ex[r], d->ridx, P, ptr, NULL);
+    ok = ok && mv_group(d->ex_type, d->tab, P, FF, D, d->xf, D, K, d->ga, NULL) &&
          mv_group(d->ex_type, d->tab + LP, P, FF, D, d->xf, D, K, d->up, NULL) &&
          ops_swiglu(d->ga, d->up, FF, DRAFTER_SWIGLU_LIMIT, d->rw, P, d->hh, NULL) &&
          mv_group(d->ex_type, d->tab + 2 * LP, P, D, FF, d->hh, FF, 1, d->ye, NULL) &&
-         ops_gather_sum(d->moe, d->ye, d->pair, K, T, D, NULL) &&
-         mv_strided(DRAFTER_Q8_0, k->sh1, FF, D, d->xf, D, T, d->sga, FF, NULL) &&
-         mv_strided(DRAFTER_Q8_0, k->sh3, FF, D, d->xf, D, T, d->sup, FF, NULL) &&
+         ops_gather_sum(d->moe, d->ye, d->pair, K, T, D, NULL);
+  }
+  bool held_sh = false, held_dn = false;
+  return ok && drafter_mat(d, DRAFTER_Q8_0, k->sh1, FF, d->sga, k->sh3, FF, d->sup, D, d->xf, T, &held_sh) &&
          ops_swiglu(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, d->shh, NULL) &&
-         mv_strided(DRAFTER_Q8_0, k->sh2, D, FF, d->shh, FF, T, d->sye, D, NULL) &&
+         drafter_mat(d, DRAFTER_Q8_0, k->sh2, D, d->sye, NULL, 0, NULL, FF, d->shh, T, &held_dn) &&
          ops_add(d->moe, d->sye, (uint64_t)T * D, NULL);
 }
 

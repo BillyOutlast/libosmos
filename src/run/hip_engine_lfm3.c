@@ -174,4 +174,5 @@ const OsmosFamily osmos_lfm3 = {
     true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (lfm3_step_read)  */
     NULL, NULL, NULL, /* no marks: the whole state */
     NULL, /* (its reads apart always) */
+    NULL, NULL,
 };

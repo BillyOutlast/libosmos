@@ -32,7 +32,8 @@ typedef struct Model
 typedef struct Eng
 {
   OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
-  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
+  uint32_t round_tokens; /* a decode round's most tokens: full round when whole, else (E - 1) / K */
   Q4xForward *f;
   Gguf *mg;      /* the drafter's file, or NULL */
   Q4xMtp *mtp;   /* the MTP head, or NULL */
@@ -99,11 +100,16 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
-  const Q4xOptions qo = {o->max_ctx,  osmos_step_tokens(o, Q4X_STEP_TOKENS),
+  const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
+  const Q4xOptions qo = {o->max_ctx,  step,
                          o->stream_ngram, NULL, 0, e->df, o->budget, ledger,
                          o->npu, o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN, o->no_int8};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
+  const uint32_t max_r = OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1);
+  const uint32_t whole_r = max_r < step ? max_r : step;
+  const uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  e->round_tokens = q4x_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
   return e;
 }
 
@@ -129,6 +135,8 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { q4x_kept_view(((const Eng *)p)->f, k); }
 
 static bool e_apart(const void *p) { return q4x_forward_int8(((const Eng *)p)->f); }
+static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
+static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 
 static uint32_t e_block(const void *p)
 {
@@ -211,4 +219,6 @@ const OsmosFamily osmos_q4x = {
     false, /* f16 alone: its small and large steps one math (the same bits on every path) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the states a later token changes (q4x_seq_mark_save) */
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
+    e_whole,
+    e_round_tokens,
 };

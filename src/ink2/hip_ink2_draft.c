@@ -58,8 +58,9 @@ static bool dmat(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0
   Ink2MtpDev *d = &f->md;
   const uint32_t type = ink2_type(t0), cols = (uint32_t)t0->dims[0], r0 = (uint32_t)t0->dims[1],
                  r1 = t1 ? (uint32_t)t1->dims[1] : 0;
-  const bool mm = mm_known(type) && mm_fits(type, r0, cols) &&
-                  (!t1 || (ink2_type(t1) == type && (uint32_t)t1->dims[0] == cols && mm_fits(type, r1, cols)));
+  const bool mm = ink2_mm_takes(f, type, r0, cols) &&
+                  (!t1 || (ink2_type(t1) == type && (uint32_t)t1->dims[0] == cols &&
+                           ink2_mm_takes(f, type, r1, cols)));
   if (!mm)
     return ink2_mv(t0, w0, x, n, y0) && (!t1 || ink2_mv(t1, w1, x, n, y1));
   *held = mm_tokens(type, w0, r0, y0, r0, t1 ? w1 : NULL, r1, y1, r1, cols, x, cols, n, d->x16, d->overflow, *held,
@@ -164,8 +165,9 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
       {(void **)&d->u, (uint64_t)NB * F * 4}, {(void **)&d->hf, (uint64_t)NB * 2 * C * 4},
       {(void **)&d->inv, (uint64_t)NB * 3 * R * 4}, {(void **)&d->vec, (uint64_t)N * 2 * R * 4}, {(void **)&d->p, (uint64_t)N * 3 * R * 4},
       {(void **)&d->state, (uint64_t)N * R * 4}, {(void **)&d->latent, (uint64_t)N * R * 4}, {(void **)&d->corr, (uint64_t)N * VR * 4},
-      {(void **)&d->base, (uint64_t)NB * VR * 4}, {(void **)&d->lg, ink2_mtp_pick_scratch()}, {(void **)&d->probs, NB * 4},
-      {(void **)&d->scr, attn_core_scratch(&ad)}, {(void **)&d->f_rnn, (uint64_t)N * C * 4},
+      {(void **)&d->base, (uint64_t)NB * VR * 4}, {(void **)&d->lg, (uint64_t)N * ink2_mtp_pick_scratch()},
+      {(void **)&d->probs, NB * 4}, {(void **)&d->scr, (uint64_t)N * attn_core_scratch(&ad)},
+      {(void **)&d->f_rnn, (uint64_t)N * C * 4},
       {(void **)&d->pos, NB * 4}, {(void **)&d->prev, N * 4}, {(void **)&d->ids, NB * 4},
       {&d->x16, (uint64_t)X16 * wide * 2}, {(void **)&d->overflow, 4},
   };
@@ -175,7 +177,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   for (int l = 0; l < m->n_layers; l++)
   {
     const AttnCoreDesc ld = mtp_desc(f, l, B);
-    if (!(d->attn[l] = attn_core_create(&ld, d->scr, attn_core_scratch(&ad), err)))
+    if (!(d->attn[l] = attn_core_create(&ld, d->scr, (uint64_t)N * attn_core_scratch(&ad), err)))
       return false;
   }
   d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
@@ -315,19 +317,19 @@ static bool layer(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, int l, uint
        ops_rms(d->kb, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm[l], m->eps, n * KH, d->kb, INK2_MTP_HEAD, NULL) &&
        q4x_df_rope(d->q, n, H, Q, d->pos, m->rope_base, NULL) &&
        q4x_df_rope(d->kb, n, KH, KV, d->pos, m->rope_base, NULL);
-  for (uint32_t i = 0; ok && i < lanes; i++)
+  AttnStep ast[INK2_DRAFT_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
   {
     const int32_t pos = s[i]->pos;
     int32_t from = s[i]->mfrom;
     if ((int64_t)pos - from > (int64_t)s[i]->mrows[l]) /* the ring's newest */
       from = pos - (int32_t)s[i]->mrows[l];
     const uint64_t r0 = (uint64_t)i * B;
-    ok = attn_core_run(d->attn[l],
-                       &(AttnStep){.q = d->q + r0 * Q, .n_tok = B, .pos0 = (uint32_t)pos, .out = d->att + r0 * Q,
-                                   .keys = {.k = s[i]->mk[l], .v = s[i]->mv[l], .key0 = (uint32_t)from,
-                                            .own_k = d->kb + r0 * KV, .own_v = d->vb + r0 * KV}},
-                       NULL);
+    ast[i] = (AttnStep){.q = d->q + r0 * Q, .n_tok = B, .pos0 = (uint32_t)pos, .out = d->att + r0 * Q,
+                        .keys = {.k = s[i]->mk[l], .v = s[i]->mv[l], .key0 = (uint32_t)from,
+                                 .own_k = d->kb + r0 * KV, .own_v = d->vb + r0 * KV}};
   }
+  ok = ok && attn_core_run_many(d->attn[l], ast, lanes, NULL);
   return ok && dmat(f, L->o, d->wo[l], d->ob, NULL, NULL, NULL, d->att, n, &att) &&
          ink2_axpy(d->res, d->ob, (uint64_t)n * C, 1.0f, NULL) &&
          ops_rms(d->res, C, C, d->post_norm[l], m->eps, n, d->nrm, C, NULL) &&
@@ -372,52 +374,34 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
   bool ok = lane_positions(f, s, lanes, B) &&
             hipMemcpy(d->prev, y, (size_t)lanes * 4, hipMemcpyHostToDevice) == hipSuccess &&
             ops_embed(f->w->embed->type, f->embed, C, d->prev, lanes, 1, d->nrm, NULL) &&
-            ops_rms(d->nrm, C, C, f->embed_norm, f->w->geo.rms_eps, lanes, d->x, B * C, NULL);
-  for (uint32_t i = 0; i < lanes; i++)
-    for (uint32_t r = 1; ok && r < B; r++)
-      ok = hipMemcpyAsync(d->x + ((uint64_t)i * B + r) * C, d->mask, (uint64_t)C * 4, hipMemcpyDeviceToDevice,
-                          NULL) == hipSuccess;
+            ops_rms(d->nrm, C, C, f->embed_norm, f->w->geo.rms_eps, lanes, d->x, B * C, NULL) &&
+            ink2_mtp_fill_mask(d->x, d->mask, lanes, B, C, NULL);
   for (int l = 0; ok && l < m->n_layers; l++)
     ok = layer(f, s, lanes, l, B);
-  /* the final norm, the head on every lane's rows (a lane's drafts its rows 1 .. steps), each lane's features: its
-     last context position's taps mixed */
+  /* the final norm, each lane's features (its last context position's taps mixed), the steps' invariant packed
+     beside the draft rows (skipping unused row 0 per lane in the LM head via dead buffer d->x) */
+  const float *mlasts[INK2_DRAFT_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
+    mlasts[i] = s[i]->mlast;
   ok = ok && ink2_axpy(d->res, d->ob, (uint64_t)n * C, 1.0f, NULL) &&
        ops_rms(d->res, C, C, d->norm, m->eps, n, d->nrm, C, NULL) &&
-       dmat(f, f->w->output, f->output, d->base, NULL, NULL, NULL, d->nrm, n, &held);
-  for (uint32_t i = 0; ok && i < lanes; i++)
-    ok = ink2_mtp_mix(s[i]->mlast, K, d->alpha + (size_t)m->n_layers * K, 1, C, d->f_rnn + (uint64_t)i * C, NULL);
-  ok = ok && ops_rms(d->f_rnn, C, C, d->m_dflare, m->eps, lanes, d->f_rnn, C, NULL);
-  /* the steps' invariant: rnn_proj's [hidden | features] columns on each lane's rows (bias added in the step) */
-  for (uint32_t i = 0; ok && i < lanes; i++)
-    for (uint32_t r = 0; ok && r < steps; r++)
-    {
-      float *row = d->hf + ((uint64_t)i * steps + r) * 2 * C;
-      ok = hipMemcpyAsync(row, d->nrm + ((uint64_t)i * B + r + 1) * C, (uint64_t)C * 4, hipMemcpyDeviceToDevice,
-                          NULL) == hipSuccess &&
-           hipMemcpyAsync(row + C, d->f_rnn + (uint64_t)i * C, (uint64_t)C * 4, hipMemcpyDeviceToDevice, NULL) ==
-               hipSuccess;
-    }
-  for (uint32_t r0 = 0; ok && r0 < lanes * steps; r0 += MV_MAX_TOKENS)
-  {
-    const uint32_t k = lanes * steps - r0 < MV_MAX_TOKENS ? lanes * steps - r0 : MV_MAX_TOKENS;
-    ok = mv_run(T_F32, d->w_hf, 3 * R, 2 * C, d->hf + (uint64_t)r0 * 2 * C, k, d->inv + (uint64_t)r0 * 3 * R, NULL);
-  }
-  ok = ok && hipMemsetAsync(d->state, 0, (uint64_t)lanes * R * 4, NULL) == hipSuccess;
-  /* the Markov steps: every lane's together - the state projection and the fold (the head's rank columns, read whole
-     a step) once for them all, each lane's input, update and pick its own */
+       ink2_mtp_mix_ptrs(mlasts, lanes, K, d->alpha + (size_t)m->n_layers * K, C, d->f_rnn, NULL) &&
+       ops_rms(d->f_rnn, C, C, d->m_dflare, m->eps, lanes, d->f_rnn, C, NULL) &&
+       ink2_mtp_pack_hf(d->nrm, d->f_rnn, lanes, B, steps, C, d->hf, d->x, NULL) &&
+       dmat(f, f->w->output, f->output, d->base, NULL, NULL, NULL, d->x, lanes * steps, &held) &&
+       mv_strided(T_F32, d->w_hf, 3 * R, 2 * C, d->hf, 2 * C, lanes * steps, d->inv, 3 * R, NULL) &&
+       hipMemsetAsync(d->state, 0, (uint64_t)lanes * R * 4, NULL) == hipSuccess;
+  /* the Markov steps: every lane's together in batched launches - the state projection and the fold (the head's rank
+     columns, read whole a step) once for them all, each lane's input, update and pick batched across lanes */
   for (uint32_t st = 0; ok && st < steps; st++)
   {
-    for (uint32_t i = 0; ok && i < lanes; i++)
-      ok = ink2_mtp_markov_in(d->state + (uint64_t)i * R, d->w1, st ? d->ids + i * B + st - 1 : d->prev + i, R,
-                              d->vec + (uint64_t)i * 2 * R, NULL);
-    ok = ok && mv_run(T_F32, d->w_sp, 3 * R, 2 * R, d->vec, lanes, d->p, NULL);
-    for (uint32_t i = 0; ok && i < lanes; i++)
-      ok = ink2_mtp_markov_gru(d->p + (uint64_t)i * 3 * R, d->inv + ((uint64_t)i * steps + st) * 3 * R, d->rnn_b, R,
-                               d->state + (uint64_t)i * R, d->latent + (uint64_t)i * R, NULL);
-    ok = ok && mv_run(T_Q8_0, d->fold, VR, R, d->latent, lanes, d->corr, NULL);
-    for (uint32_t i = 0; ok && i < lanes; i++)
-      ok = ink2_mtp_markov_pick(d->base + ((uint64_t)i * B + st + 1) * VR, d->corr + (uint64_t)i * VR, d->fold_b,
-                                f->w->geo.logit_softcap, V, d->lg, d->ids + i * B + st, d->probs + i * B + st, NULL);
+    ok = ink2_mtp_markov_in_many(d->state, d->w1, st ? d->ids + st - 1 : d->prev, st ? B : 1, lanes, R, d->vec, NULL) &&
+         mv_run(T_F32, d->w_sp, 3 * R, 2 * R, d->vec, lanes, d->p, NULL) &&
+         ink2_mtp_markov_gru_many(d->p, d->inv + (uint64_t)st * 3 * R, steps * 3 * R, d->rnn_b, lanes, R, d->state,
+                                  d->latent, NULL) &&
+         mv_run(T_Q8_0, d->fold, VR, R, d->latent, lanes, d->corr, NULL) &&
+         ink2_mtp_markov_pick_many(d->base + (uint64_t)st * VR, steps * VR, d->corr, VR, d->fold_b,
+                                   f->w->geo.logit_softcap, V, lanes, d->lg, d->ids + st, B, d->probs + st, B, NULL);
   }
   int32_t ids[INK2_DRAFT_LANES * INK2_MTP_BLOCK], overflow = 0;
   float p[INK2_DRAFT_LANES * INK2_MTP_BLOCK];

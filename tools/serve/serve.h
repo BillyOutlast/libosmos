@@ -24,9 +24,11 @@ typedef struct Server
   Osmos *e;       /* the model's engine: its drafter when osmos_block is not 0 */
   Slots *slots;    /* or NULL (--no-slots) */
   uint32_t max_tokens, max_ctx;
-  uint32_t round_tokens; /* a decode step's most tokens: (experts - 1) / experts a token; more, a prompt's step */
+  uint32_t round_tokens; /* a decode step's most tokens: osmos_round_tokens after build */
+  bool whole;            /* every routed expert resident in GPU memory (osmos_whole) */
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
   uint32_t draft_max;    /* a lane's most drafts a round (--draft-max; 0: its drafter's block) - the verify's rows */
+  float draft_cum;       /* cumulative draft confidence floor (--draft-cum; 0: engine default) */
   uint64_t ram_kept;     /* the system's RAM kept free (--fill; FIT_RAM_FREE by default): the build's and the slots' */
   char fit_hint[4096];   /* the file a sized build's hint is kept in (build.c; "": none), beside the model */
   int32_t eos[SERVE_MAX_EOS];

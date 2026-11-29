@@ -86,6 +86,7 @@ void forward_kept_view(const Forward *f, KeptView *k);
 bool forward_greedy(Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 const uint64_t *forward_picks(const Forward *f);
 uint64_t forward_budget(const Forward *f);
+bool forward_whole(const Forward *f);
 bool forward_room(const Forward *f, uint64_t *bytes);
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read);
 uint64_t forward_cpu_picks(const Forward *f);

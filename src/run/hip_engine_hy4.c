@@ -118,6 +118,7 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { hy4_kept(((const Eng *)p)->f, k); }
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->drafts; }
+static bool e_whole(const void *p) { return hy4_forward_whole(((const Eng *)p)->f); }
 
 static void *s_create(void *p, char err[OSMOS_ERR]) { return hy4_seq_create(((Eng *)p)->f, err); }
 static void s_destroy(void *s) { hy4_seq_destroy(s); }
@@ -197,4 +198,6 @@ const OsmosFamily osmos_hy4 = {
     true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (hy4_step_read)  */
     NULL, NULL, NULL, /* no marks: the whole state */
     NULL, /* (its reads apart always) */
+    e_whole,
+    NULL,
 };

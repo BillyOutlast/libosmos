@@ -343,6 +343,7 @@ void forward_probe(Forward *f, forward_probe_fn fn, void *arg)
 }
 
 const float *forward_stream(const Forward *f) { return f->b.h; }
+bool forward_whole(const Forward *f) { return f && f->mem && membrane_whole(f->mem); }
 const uint64_t *forward_picks(const Forward *f) { return f->picks; }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {

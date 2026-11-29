@@ -139,4 +139,5 @@ const OsmosFamily osmos_q35 = {
     true, /* a prompt's read the matmul's math, a decode's mv_fp4's: two maths (q35_step_read)  */
     s_mark_bytes, s_mark_save, s_mark_load,
     NULL, /* (its reads apart always) */
+    NULL, NULL,
 };
