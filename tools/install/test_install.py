@@ -71,7 +71,8 @@ class Manifest(unittest.TestCase):
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "hy4-flash",
-                                           "inkling-2-mini"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "inkling-2-mini", "inkling-2-mini-liberated",
+                                           "inkling-2-mini-liberated-s"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K - its maps' fit
         self.assertEqual((v["shards"], v["lsa"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa"))
         self.assertEqual((v["lsa"], v["settings"]), ("osmos1.7b-lsa", {"max_context": 262144, "max_tokens": 4096,
@@ -80,9 +81,19 @@ class Manifest(unittest.TestCase):
         self.assertEqual((v["rig"]["efforts"], v["rig"]["effort"]), (["none", "high"], "high"))  # thinking off, on
         self.assertEqual({m["files"][f]["repo"] for f in v["shards"] + [v["lsa"]]}, {"mrsirg97-rgb/osmos1.7b"})
         self.assertEqual((manifest.pack_id(m, "vibes1.7b"), v["rig"]["aliases"]), ("osmos1.7b", ["vibes1.7b", "vibes"]))  # 0.11.1: renamed
-        self.assertEqual(m["packs"]["inkling-2-mini"]["settings"],  # 0.14.0: sampled at its release's temperature;
-                         {"max_context": 1048576, "max_tokens": 4096, "kv_q8": True, "temperature": 1.0,
-                          "int8": False})  # 0.18.0: its experts f16 at a decode (int8 measured slower: DESIGN.md)
+        mini_settings = {"max_context": 1048576, "max_tokens": 4096, "kv_q8": True, "temperature": 1.0,
+                         "int8": False}  # 0.14.0: temp 1.0; 0.18.0: f16 at decode (DESIGN.md)
+        self.assertEqual(m["packs"]["inkling-2-mini"]["settings"], mini_settings)
+        for pid, shards, alias in (("inkling-2-mini-liberated", ["ink2-mini-lib-1", "ink2-mini-lib-2"], "mini-lib"),
+                                   ("inkling-2-mini-liberated-s", ["ink2-mini-lib-s"], "mini-lib-s")):
+            lp = m["packs"][pid]  # 0.20.1: liberated Inkling-2-Mini (s3bo2a10), native NVFP4/MXFP8 and Q2_0-hybrid
+            self.assertEqual((lp["shards"], lp["drafter"], lp["drafter_kind"], lp["table"], lp["overlay"]),
+                             (shards, ["ink2-mini-mtp"], "mtp", None, None), pid)
+            self.assertEqual(lp["settings"], mini_settings, pid)
+            self.assertEqual((lp["rig"]["aliases"], lp["rig"]["efforts"], lp["rig"]["effort"]),
+                             ([alias], ["low", "high", "max"], "high"), pid)
+            self.assertEqual({m["files"][f]["repo"] for f in lp["shards"]},
+                             {"mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10"}, pid)
         # 0.15.2: each pack's sampling what measured best here (DESIGN.md, "0.15.2"): its release's (cards,
         # generation_config.json) where greedy looped on the stuck session's replay - Mini and Small (entered it),
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
@@ -90,7 +101,8 @@ class Manifest(unittest.TestCase):
         release = {"osmos-evo-1017": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
-                   "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "inkling-2-mini": (1.0, None, None)}
+                   "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "inkling-2-mini": (1.0, None, None),
+                   "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None)}
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -925,6 +937,8 @@ class Host(unittest.TestCase):
         """the shipped manifest's gpu_gib each a measured start under GPU_GIB_MEASURED; a bad one refused"""
         m = manifest.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "packs.json"))
         self.assertEqual(m["packs"]["inkling-2-mini"]["gpu_gib"], 10)  # (0.13.0: its smallest build, experts streamed)
+        self.assertEqual(m["packs"]["inkling-2-mini-liberated"]["gpu_gib"], 10)  # (0.20.1: 8.63 GiB smallest build)
+        self.assertEqual(m["packs"]["inkling-2-mini-liberated-s"]["gpu_gib"], 7)  # (0.20.1: 5.99 GiB smallest build)
         for bad in (0, -1, "23", host.GPU_GIB_MEASURED + 1):
             b = json.loads(json.dumps(m))
             b["packs"]["inkling-2-mini"]["gpu_gib"] = bad
@@ -1330,7 +1344,9 @@ class Rig(unittest.TestCase):
                                "ud-iq2_xxs": "deepseek-1017-ud-l", "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
                                "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",
                            "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b": "osmos1.7b",
-                       "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini"})
+                       "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
+                       "inkling-2-mini-liberated": "inkling-2-mini-liberated",
+                       "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

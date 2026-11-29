@@ -219,7 +219,16 @@
                     "sha256": "45a60945c9a91f506fb050b8c5b1051bfa5faa3503a78da9a2c9d902f4ffdf1f"},
     "ink2-mini-mtp": {"repo": "mrsirg97-rgb/osmos-evo-inkling-mini", "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
                       "path": "mtp/ink2-mini-mtp-q8.gguf", "bytes": 399393696,
-                      "sha256": "5bee2b62fd41797d19a4b2d95c827278650562ae2c4f68d57636c14eef9e8aba"}
+                      "sha256": "5bee2b62fd41797d19a4b2d95c827278650562ae2c4f68d57636c14eef9e8aba"},
+    "ink2-mini-lib-1": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+                        "path": "inkling-2-mini-liberated-s3bo2a10-00001-of-00002.gguf", "bytes": 2527518528,
+                        "sha256": "ef8570010a54959ddcf43e0c8ae32d72957dfc76f160ddaa0a395947b0e330ec"},
+    "ink2-mini-lib-2": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+                        "path": "inkling-2-mini-liberated-s3bo2a10-00002-of-00002.gguf", "bytes": 17035808928,
+                        "sha256": "afd1cc94b7b5f0be4708ea9fb12f7b555acd60e3d2cd198706b5f740099c2468"},
+    "ink2-mini-lib-s": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+                        "path": "inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf", "bytes": 12149669376,
+                        "sha256": "54cf24085630ab356091f381d039f1c2ba1108c534716d12d6bd44b788d4b0ab"}
   },
   "aliases": {"osmos-evo": "osmos-evo-1017", "osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b"},
   "packs": {
@@ -307,6 +316,20 @@
       "shards": ["ink2-mini-1", "ink2-mini-2"], "gpu_gib": 10,
       "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
       "rig": {"id": "inkling-2-mini", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini"]},
+      "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+    },
+    "inkling-2-mini-liberated": {
+      "title": "Inkling-2-Mini-liberated (s3bo2a10: NVFP4 / MXFP8 experts, BF16 dense) with its DSpark head, every expert in memory, 1M context",
+      "shards": ["ink2-mini-lib-1", "ink2-mini-lib-2"], "gpu_gib": 10,
+      "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
+      "rig": {"id": "inkling-2-mini-liberated", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini-lib"]},
+      "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+    },
+    "inkling-2-mini-liberated-s": {
+      "title": "Inkling-2-Mini-liberated-s (s3bo2a10 Q2_0-hybrid: NVFP4 core, Q2_0 outer, Q8_0 dense) with its DSpark head, every expert in memory, 1M context",
+      "shards": ["ink2-mini-lib-s"], "gpu_gib": 7,
+      "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
+      "rig": {"id": "inkling-2-mini-liberated-s", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini-lib-s"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
     }
   }

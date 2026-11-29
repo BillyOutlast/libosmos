@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.20.1]: liberated Inkling-2-Mini packs & upstream `inkling2_loop` support
+
+Adds two new packs for `mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10` (both using 1M context, `--kv-q8`, `temperature: 1.0`, `int8: false`, and the base `ink2-mini-mtp-q8.gguf` DSpark drafter) and full engine/API support for upstream llama.cpp's `inkling2_loop` GGUF dialect. Zero regressions on existing packs.
+
+- **New packs (`tools/install/packs.json`):**
+  - **`inkling-2-mini-liberated`** (`rig` id `inkling-2-mini-liberated`, alias `mini-lib`, `gpu_gib: 10`): native `NVFP4 / MXFP8` experts and `BF16` dense weights converted bit-exact via `tools/convert/ink2_ref_gguf.py` (`--check 0,6,19,20,23`: 0 differing values; 8.63 GiB smallest build, 20.46 GiB full resident). Measured (`performance` profile): `decode_bench.py` 2K plain **28.7 / 64.7 / 85.8 tok/s** (2.99x) and drafted **33.7 / 80.0 / 102.9 tok/s** (3.05x, 66–81% MTP acceptance, 0 hash diffs across S=1/4/8 and drafted == plain); `agent_bench.py --fast --plain` 12/12 turns drafted == plain bit-for-bit (13.3 s wall).
+  - **`inkling-2-mini-liberated-s`** (`rig` id `inkling-2-mini-liberated-s`, alias `mini-lib-s`, `gpu_gib: 7`): `Q2_0-hybrid` (`Q2_0` outer layers 0–5 & 18–23, `NVFP4` looped core layers 6–17, `Q8_0` dense/embed/head; 12.15 GB file, 5.99 GiB smallest build, 14.10 GiB full resident). Measured (`performance` profile): `decode_bench.py` 2K plain **35.4 / 63.7 / 84.1 tok/s** and drafted **41.0 / 74.1 / 96.4 tok/s** (70–77% MTP acceptance, 0 hash diffs across S=1/4/8 and drafted == plain); `throughput_bench.py` drafted clean decode **46.5** (S=1) / **57.0 tok/s** (S=4), in-place first token p50 **2.14 s** (S=1); `agent_bench.py --fast --plain` 12/12 turns drafted == plain bit-for-bit (**11.7 s** wall).
+  - **`int8` A/B on `Q2_0-hybrid`:** while `int8` on led pure 128-token `decode_bench.py` (44.5 / 77.2 / 105.6 vs 41.0 / 74.1 / 96.4 drafted), `int8: false` (`--no-int8`) won on realistic multi-turn workloads (`throughput_bench.py` S=1 **46.5 vs 45.9**, S=4 **57.0 vs 54.3 tok/s**; in-place TTFT **2.14 vs 2.62 s**; MTP acceptance 58%/65% vs 56%/62%; `agent_bench.py --fast` **11.7 vs 13.1 s**) and avoids `reads apart` answer re-reads and extra int8 activation quantization noise on top of `Q2_0`.
+- **Upstream `inkling2_loop` GGUF dialect & `attn_rel_bias.weight` fix:**
+  - Added `INK2_KEYS_UPSTREAM_LOOP` in `include/osmos/ink2/weights.h`, `src/ink2/geo.c`, `src/ink2/weights.c`, and `src/ink2/hip_ink2_resident.c` (physical `block_count`, `loop.{count,start,end,gate_rank,varying}` with variable loops refused fail-closed, per-layer `blk.L.loop_msg_query.weight` and `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.weight`), dispatched `inkling2_loop` in `src/run/hip_engine.c`, and registered `inkling2_loop` on Inkling's chat dialect in `tools/api/dialect.c`.
+  - Fixed latent missing transpose of upstream `attn_rel_bias.weight` (`[extent, d_rel]` -> `[d_rel, extent]`) in `src/ink2/hip_ink2_resident.c` (`up_rel_proj()`, verified `maxdiff = 0` against reference).
+- **Tests:** expanded `tests/test_ink2_mini_weights.c` (upstream `inkling2_loop` geometry, fused `Q2_0`/`NVFP4` layers, and 9 fail-closed mutation checks), `tests/api/test_api.py` (`InklingLoopApi`), and `tools/install/test_install.py` (pack set, `gpu_gib`, sampling, files, `rig` ids & unique aliases).
+
 ## [0.20.0]: multi-lane throughput — batched decode, batched drafters, and bit-exact multi-stream scaling
 
 Every pack's answers are unchanged, bit for bit: across 1, 2, 4, and 8 concurrent streams, plain and drafted match each

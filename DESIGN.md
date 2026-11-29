@@ -7603,3 +7603,32 @@ strict bit-for-bit determinism (identical answers across every stream count, dra
   `osmos-evo-inkling` S=4 plain 15.1 -> 16.6 (+10.2%, S=2 drafted +5.5%). 4×8 agents wall: `osmos1.7b` 88.6 -> 78.2 s,
   `inkling-2-mini` 201.4 -> 162.2 s (-19.5%), `qwen38-ud-iq3_xxs` 187.7 -> 178.0 s, `hy4-flash` 418.7 -> 383.1 s
   (-8.5%), `osmos-evo-1017` 433.7 s (109.2 GiB).
+
+### 0.20.1: liberated Inkling-2-Mini packs & upstream `inkling2_loop` dialect (2026-11-29)
+
+Added two packs for `mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10` (`inkling-2-mini-liberated` native NVFP4/MXFP8
+and `inkling-2-mini-liberated-s` Q2_0-hybrid), both at 1M context with `--kv-q8`, `temperature: 1.0`, `int8: false`,
+and the untouched base `ink2-mini-mtp-q8.gguf` DSpark drafter.
+
+- **Upstream `inkling2_loop` GGUF dialect & `attn_rel_bias.weight` transpose fix.** `inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf`
+  uses upstream llama.cpp's merged `inkling2_loop` architecture (`block_count = 24` physical layers rather than 48 cache
+  slots, `loop.{count,start,end,gate_rank,varying}`, per-layer `blk.L.loop_msg_query.weight [2304, 4]` in `[q, k, v, ffn]`
+  order, and `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.weight`). Comparing every tensor against the reference Inkling-2-Mini
+  GGUF verified `maxdiff = 0` on convs (with full-layer `up_conv_static` reverse+transpose), clips, loop controllers,
+  split-half fused `ffn_gate_up_exps.weight`, and `attn_rel_bias.weight.T` — exposing a latent missing transpose in
+  `hip_ink2_resident.c` (`up_rel_proj()` now transposes `[extent, d_rel]` -> `[d_rel, extent]` for both `INK2_KEYS_UPSTREAM`
+  and `INK2_KEYS_UPSTREAM_LOOP`).
+- **Measured `gpu_gib` and resident footprints (`--kv-q8 --no-int8`, 1M context, DSpark drafter):**
+  - `inkling-2-mini-liberated`: smallest build **8.63 GiB** (`gpu_gib: 10`), full resident **20.46 GiB** (identical to `inkling-2-mini`).
+  - `inkling-2-mini-liberated-s`: smallest build **5.99 GiB** (`gpu_gib: 7`), full resident **14.10 GiB** (-6.36 GiB vs full Mini).
+- **Measured `int8` A/B on `inkling-2-mini-liberated-s` (`Q2_0-hybrid.gguf`, `performance` profile):**
+  - `decode_bench.py` (2K prompt, 128 decode, S=1/4/8): `int8: true` plain 36.0 / 66.1 / 91.3, drafted 44.5 / 77.2 / 105.6 tok/s
+    (67–73% acc); `int8: false` plain 35.4 / 63.7 / 84.1, drafted 41.0 / 74.1 / 96.4 tok/s (70–77% acc). Both 0 hash diffs.
+  - `throughput_bench.py` (4 multi-conv turns of 2K–4K, answers up to 384, drafted): `int8: false` won clean decode at S=1
+    (**46.5** vs 45.9 tok/s) and S=4 (**57.0** vs 54.3 tok/s), higher MTP acceptance (58%/65% vs 56%/62%), and cut in-place
+    first-token p50 **2.62 -> 2.14 s** (S=1) and **3.05 -> 2.88 s** (S=4) by eliminating `reads apart` answer re-reads.
+  - `agent_bench.py --fast --plain` (4×3): `int8: false` **11.7 s** vs `int8: true` 13.1 s (-10.7%), 12/12 turns drafted == plain.
+  - Shipped `"int8": false` on both packs.
+- **Measured `inkling-2-mini-liberated` (`performance` profile):** `decode_bench.py` 2K plain **28.7 / 64.7 / 85.8 tok/s**
+  (2.99x), drafted **33.7 / 80.0 / 102.9 tok/s** (3.05x, 66–81% acc, 0 hash diffs); `agent_bench.py --fast --plain` 13.3 s
+  wall, 12/12 turns drafted == plain bit-for-bit.
