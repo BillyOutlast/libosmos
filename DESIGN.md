@@ -7559,3 +7559,47 @@ A full audit across serving (`tools/api`, `tools/serve`), host memory/loading/te
   `hy4-flash` session 33.0 -> 33.5 tok/s and agents 428.3 -> 418.7 s, `osmos-evo-inkling` session 17.7 -> 23.8 tok/s
   (+34.5% over 0.18.0), `osmos1.7b` decode 95.3 -> 96.5 tok/s and agents 92.0 -> 88.6 s (-4.4%), `inkling-2-mini` agents
   204.5 -> 201.4 s.
+
+### 0.20.0: multi-lane throughput — plain batching, batched drafters, and deterministic draft budgeting (2026-11-28)
+
+Scaling `osmos-serve --parallel N` across 1, 2, 4, and 8 concurrent streams on all six model families while keeping
+strict bit-for-bit determinism (identical answers across every stream count, drafted == plain, 0 hash diffs against
+0.19.0 baselines) and zero S=1 regressions.
+
+- **Plain multi-lane decode.** Unified int8 MoE decode across every family at any batch size (dropping token-count
+  switches to f16 that changed bits), pipelined `q8.h` input loads with width-tuned `osmos_waves_per_eu` occupancy
+  (Q4x register spills 842 -> 20; wrapped behind `#if defined(__HIP__)` in `kernels/port.h` for CUDA builds), added
+  `attn_core_run_many()` across all attention cores (with zero-spill `fa_split_many_kernel` on Ink2) and per-family
+  batched multi-run kernels across LFM3/LSA, Q4x (DeltaNet/QSA, `Q4X_SIDE_STEP` 16 -> 64), Hy4 (unified MLA
+  split/merge), DS4 (multi-run latent + indexer), and Ink2 (multi-sequence layer loop, batched convs and projections).
+- **Measured and reverted.** Two attention experiments regressed and were reverted: raising MLA `WAVES` to 16 for
+  `N > 1` in `kernels/attn_core_mla.h` cost +1.2 ms/layer on Hy4 (restoring `if constexpr (N == 1)` recovered 32.58 ->
+  31.4 ms); larger tiles / `kManyMax > 16` in `kernels/attn_core_latent.h` regressed DS4 latent attention and were
+  reverted to `kManyMax = 16`.
+- **Multi-lane drafting & drafter kernels.** Added `oseq_draft_all()` so Ink2, Hy4, and DS4 run one batched pass across
+  all active lanes. Upgraded all three drafters to WMMA / grouped kernels while preserving exact draft bits
+  (`test_engine_draft_all_gpu`):
+  - *Ink2:* `dmat()` switched to `ink2_mm_takes()` (eliminating 7x redundant reads of Mini's 1.2 GB BF16 LM head,
+    cutting 8-lane draft pass 43 -> 16.8 ms) plus batched Markov steps (`kernels/ink2_mtp.hip`).
+  - *Hy4 DFly2:* Q8_0 layers switched to `mm_tokens` with fused `q_a+kv_a` and `ffn_gate+ffn_up` (8-lane 5 layers
+    23.47 -> 18.46 ms, -21.3%; S=1 15.1 -> 14.3 ms).
+  - *DS4 DSpark:* Q8_0 dense/LM head on `mm_tokens`, `wo_a` on `mm_x16_attn` + `mm_group` (eliminating 48x weight
+    reads), and 128 `IQ2_XS` routed experts on `route_tok` + `q8_experts` (DS4 S=8 2K drafted 50.1 -> 56.9 tok/s,
+    +13.6%; S=1 23.2 -> 23.9 tok/s).
+- **Deterministic multi-lane draft policy.** Added `osmos_whole()` and `osmos_round_tokens()` (unlocking full verify
+  budgets on resident Mini, previously capped at 15 tokens), `draft_rank_alloc()` (cumulative-confidence-ranked token
+  allocation across lanes, breadth-first then lane-order tie-break, NaN fail-closed), and `draft_lane_cum_min(lanes,
+  whole, base)`. Swept `cum_min` on real A1 prompts (marginal ROI `p* = R * dT` rises with lane count and sharply on
+  7 GB/s SSD-streamed MoE where rejected drafts trigger cold reads): S=1 keeps `base` unchanged; `whole` peaks at 0.30
+  (Q4x S=8: 0.10 108.9, **0.30 110.8**, 0.50 106.8); `!whole` peaks at 0.55 for 2-3 lanes (DS4 S=2: 0.10 33.9, **0.55
+  35.8**, 0.70 35.3) and 0.70 for 4+ lanes (DS4 S=8: plain 52.3, 0.10 48.8, **0.70 56.9**; Small S=4: plain 19.2,
+  **0.70 21.8**).
+- **Verification (performance profile).** 117/117 GPU tests (including `test_multi_runs_gpu`,
+  `test_engine_draft_all_gpu`, `test_engine_ledger_gpu`), 102/102 API tests, 80/80 installer tests, all host tests,
+  ASan/UBSan/LSan, TSan, 9/9 `session_bench.py --fast` replays (72/72 steps drafted == plain == 0.18.0 baseline), and
+  5/5 full 4×8 `agent_bench.py` runs pass with 0 hash diffs. S=8 `throughput_bench.py` clean decode: `osmos1.7b`
+  238.8 -> 343.5 (+43.9%), `inkling-2-mini` drafted 44.6 -> 57.0 (+28.0%), `hy4-flash` drafted 29.4 -> 35.1 (+19.5%),
+  `qwen38-ud-iq3_xxs` drafted 64.7 -> 70.6 (+9.2%), `osmos-evo-1017` drafted 32.1 -> 34.6 (+8.0%, S=2 +12.7%),
+  `osmos-evo-inkling` S=4 plain 15.1 -> 16.6 (+10.2%, S=2 drafted +5.5%). 4×8 agents wall: `osmos1.7b` 88.6 -> 78.2 s,
+  `inkling-2-mini` 201.4 -> 162.2 s (-19.5%), `qwen38-ud-iq3_xxs` 187.7 -> 178.0 s, `hy4-flash` 418.7 -> 383.1 s
+  (-8.5%), `osmos-evo-1017` 433.7 s (109.2 GiB).
