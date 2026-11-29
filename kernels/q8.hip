@@ -58,21 +58,6 @@ bool by_lanes(const void* const* w, const int32_t* cnt, const int32_t* xrow, con
 // 3 .. 4, 5 .. max_cnt - each over the first n / (its least) matrices alone (a count past lo among them: the picks are
 // n at most). a shared expert summed at its count's width, not max_cnt's (real verifies share: Hy4's 6-token ones 57%
 // of their picks in shared experts). a token's sums its own at any width: the same bits either way
-template <quant::Type T, int LO>
-bool range(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n,
-           uint32_t nt, uint32_t rows, uint32_t cols, const int8_t* q, const float* d, float* y, uint32_t ys,
-           hipStream_t s) {
-  const uint32_t m = n / (LO + 1);
-  if (!m) return true;
-  switch (nt) {
-#define TOK(t) \
-  case t: return by_lanes<T, t, LO>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s);
-    TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
-#undef TOK
-    default: return false;
-  }
-}
-
 template <quant::Type T>
 bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n, uint32_t max_cnt,
                uint32_t rows, uint32_t cols, const int8_t* q, const float* d, float* y, uint32_t ys, bool exact,
@@ -80,10 +65,23 @@ bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, co
   if (cols % quant::Block<T>::values) return false;  // whole blocks of the type (Qwen's down: 640 of IQ4_NL)
   bool ok = true;
   if (exact && by_count) {
-    ok = range<T, 0>(w, cnt, xrow, xin, n, 1, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 2) ok = ok && range<T, 1>(w, cnt, xrow, xin, n, 2, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 3) ok = ok && range<T, 2>(w, cnt, xrow, xin, n, max_cnt < 4 ? max_cnt : 4, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 5) ok = ok && range<T, 4>(w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, s);
+    ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 2 && n >= 2) ok = ok && by_lanes<T, 2, 1>(w, cnt, xrow, xin, n / 2, rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 3 && n >= 3) {
+      const uint32_t m = n / 3;
+      ok = ok && (max_cnt == 3 ? by_lanes<T, 3, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s)
+                               : by_lanes<T, 4, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s));
+    }
+    if (max_cnt >= 5 && n >= 5) {
+      const uint32_t m = n / 5;
+      switch (max_cnt) {
+#define TOK(nt) \
+  case nt: return ok && by_lanes<T, nt, 4>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s);
+        TOK(5) TOK(6) TOK(7) TOK(8)
+#undef TOK
+        default: return false;
+      }
+    }
     return ok;
   }
   if (exact) {
@@ -124,29 +122,33 @@ bool gate_up_lanes(const q8::GateUp& g, hipStream_t s) {
                                      : launch_gate_up<T, NT, 16, E, q8::kActLane>(g, s);
 }
 
-template <quant::Type T, int LO>
-bool gate_up_range(const q8::GateUp& g, uint32_t nt, hipStream_t s) {
-  q8::GateUp r = g;
-  r.n = g.n / (LO + 1);
-  if (!r.n) return true;
-  switch (nt) {
-#define TOK(t) \
-  case t: return gate_up_lanes<T, t, LO>(r, s);
-    TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
-#undef TOK
-    default: return false;
-  }
-}
-
 template <quant::Type T>
 bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_count, hipStream_t s) {
   if (g.cols % quant::Block<T>::values) return false;
   bool ok = true;
   if (exact && by_count) {  // (by_tokens' ranges)
-    ok = gate_up_range<T, 0>(g, 1, s);
-    if (max_cnt >= 2) ok = ok && gate_up_range<T, 1>(g, 2, s);
-    if (max_cnt >= 3) ok = ok && gate_up_range<T, 2>(g, max_cnt < 4 ? max_cnt : 4, s);
-    if (max_cnt >= 5) ok = ok && gate_up_range<T, 4>(g, max_cnt, s);
+    ok = gate_up_lanes<T, 1, 0>(g, s);
+    if (max_cnt >= 2 && g.n >= 2) {
+      q8::GateUp r = g;
+      r.n = g.n / 2;
+      ok = ok && gate_up_lanes<T, 2, 1>(r, s);
+    }
+    if (max_cnt >= 3 && g.n >= 3) {
+      q8::GateUp r = g;
+      r.n = g.n / 3;
+      ok = ok && (max_cnt == 3 ? gate_up_lanes<T, 3, 2>(r, s) : gate_up_lanes<T, 4, 2>(r, s));
+    }
+    if (max_cnt >= 5 && g.n >= 5) {
+      q8::GateUp r = g;
+      r.n = g.n / 5;
+      switch (max_cnt) {
+#define TOK(nt) \
+  case nt: return ok && gate_up_lanes<T, nt, 4>(r, s);
+        TOK(5) TOK(6) TOK(7) TOK(8)
+#undef TOK
+        default: return false;
+      }
+    }
     return ok;
   }
   if (exact) {

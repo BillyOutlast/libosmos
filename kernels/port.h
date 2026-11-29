@@ -10,6 +10,7 @@
 
 #if defined(__HIP__)
 
+#define osmos_waves_per_eu(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))
 #define osmos_sleep(n) __builtin_amdgcn_s_sleep(n)
 // an F32 kept in a register as it is: no fused v_fma_mixlo_f16 across a product and its f16 conversion
 #define osmos_keep(x) asm("" : "+v"(x))
@@ -71,6 +72,7 @@ __device__ inline float osmos_row_sum(float v) {
 
 #else  // CUDA
 
+#define osmos_waves_per_eu(...)
 #define osmos_sleep(n) __nanosleep(64u * (n))  // s_sleep's unit: 64 clocks (a back-off, not a time)
 #define osmos_keep(x) asm volatile("" : "+f"(x))
 #define osmos_keep3(a, b, c) asm volatile("" : "+f"(a), "+f"(b), "+f"(c))

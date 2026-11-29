@@ -30,18 +30,11 @@
 
 uint32_t ink2_type(const GgufTensor *t) { return t->type == QUANT_Q5_K ? QUANT_Q5_KR : t->type; }
 
-/* the drafter's y [n][rows] = W x: mv_run, MV_MAX_TOKENS tokens a launch */
+/* the drafter's y [n][rows] = W x: mv_strided (wide tiles past MV_MAX_TOKENS, each token's sums its own) */
 bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
 {
   const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0];
-  const uint32_t type = ink2_type(t);
-  for (uint32_t at = 0; at < n; at += MV_MAX_TOKENS)
-  {
-    const uint32_t k = n - at < MV_MAX_TOKENS ? n - at : MV_MAX_TOKENS;
-    if (!mv_run(type, w, rows, cols, x + (uint64_t)at * cols, k, y + (uint64_t)at * rows, NULL))
-      return false;
-  }
-  return true;
+  return mv_strided(ink2_type(t), w, rows, cols, x, cols, n, y, rows, NULL);
 }
 
 /* the model's y [n][rows] = W x by the matrix's type and shape alone, never the step's: WMMA's sums are not the

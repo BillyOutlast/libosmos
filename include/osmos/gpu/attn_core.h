@@ -158,6 +158,10 @@ typedef struct AttnStep
    positions' term, a key0 off a tile */
 bool attn_core_run(const AttnCore *c, const AttnStep *s, void *stream);
 
+#define ATTN_MAX_STEPS 16 /* attn_core_run_many's most steps in one launch (chunked past it) */
+/* n_steps independent sequences' steps on the same core, bit-for-bit the same outputs as attn_core_run on each */
+bool attn_core_run_many(const AttnCore *c, const AttnStep *steps, uint32_t n_steps, void *stream);
+
 #ifdef __cplusplus
 }
 #endif

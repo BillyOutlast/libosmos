@@ -16,8 +16,9 @@ template <quant::Type T> constexpr int kBlocksPer = quant::Block<T>::values / LA
 template <quant::Type T> constexpr uint64_t row_bytes(uint32_t cols) {
   return (uint64_t) (cols / quant::Block<T>::values) * quant::Block<T>::bytes;
 }
-// a SIMD's waves the kernels ask for: 16 (gfx1151's 1536 VGPRs a SIMD at <= 96 a lane): past 96 registers fewer
-// waves, the memory's latency less hidden. the arithmetic and its order are the source's: no bit moves
+// a SIMD's waves the kernels ask for: 16 (gfx1151's 1536 VGPRs a SIMD at <= 96 a lane) when small; wider token
+// batches need > 96 VGPRs for pipelined x loads and (gate_up's) dual decoded blocks, where forcing 16 causes scratch
+// spills in the inner K loop (12 -> <= 128 VGPRs, 8 -> <= 192 VGPRs). the arithmetic and its order are unchanged
 constexpr int kFullWaves = 16;
 
 __device__ inline int dot4(int a, int b, int c) { return osmos_sudot4(a, b, c); }
@@ -397,10 +398,10 @@ __device__ inline float activate(float g, float u, const ActArgs& a, uint32_t r)
 // rounded once for all its experts); the rows past the count read as the count's last - summed, never stored - so no
 // table entry past it is read
 template <int NT>
-__device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, uint64_t* xr) {
+__device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, uint32_t* xr) {
   for (int t = 0; t < NT; t++) {
     const uint32_t r = r0 + ((uint32_t) t < cnt ? (uint32_t) t : cnt - 1);
-    xr[t] = xin ? (uint64_t) (uint32_t) xin[r] : r;
+    xr[t] = xin ? (uint32_t) xin[r] : r;
   }
 }
 
@@ -413,8 +414,12 @@ template <int LO, int NT>
 __device__ inline bool selected(int32_t c) {
   return LO < 0 || (c > LO && c <= NT);
 }
+template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : 12;
+template <quant::Type T, int NT>
+constexpr int kGateUpWaves = NT <= 2 ? kFullWaves : (kQuarters<T> && NT >= 4 ? 8 : 12);
+
 template <quant::Type T, int NT, int L, int LO = kSelAll>
-__global__ __launch_bounds__(kWave* kWavesPerBlock) __attribute__((amdgpu_waves_per_eu(kFullWaves)))
+__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGroupWaves<NT>)
 void group_tok_kernel(const uint8_t* const* __restrict__ w,
                                                                            const int32_t* __restrict__ cnt,
                                                                            const int32_t* __restrict__ xrow,
@@ -424,6 +429,7 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
                                                                            const float* __restrict__ d,
                                                                            float* __restrict__ y, uint32_t ys) {
   constexpr int G = kWave / L;
+  constexpr int P = NT < 4 ? NT : 4;
   const int lane = threadIdx.x % kWave, ll = lane % L;
   const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
   if constexpr (LO != kSelAll) {
@@ -433,18 +439,32 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
   }
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
-  uint64_t xr[NT];
+  uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
   float acc[NT];
   for (int t = 0; t < NT; t++) acc[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
     Codes c;
     codes<T>(rb + (s / kBlocksPer<T>) * quant::Block<T>::bytes, (int) (s % kBlocksPer<T>), c);
-    for (int t = 0; t < NT; t++) {
-      const int4* xp = (const int4*) (q + xr[t] * cols + (uint64_t) s * LANE_Q8_VALUES);
-      const int4 a = xp[0], b = xp[1];
-      const int x[kWords] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-      acc[t] = fmaf(d[xr[t] * nblk + s], block_sum<T>(c, x), acc[t]);
+#pragma unroll
+    for (int t0 = 0; t0 < NT; t0 += P) {
+      int4 a[P], b[P];
+      float xd[P];
+#pragma unroll
+      for (int i = 0; i < P; i++) {
+        if (t0 + i < NT) {
+          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
+          a[i] = xp[0], b[i] = xp[1];
+          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < P; i++) {
+        if (t0 + i < NT) {
+          const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
+          acc[t0 + i] = fmaf(xd[i], block_sum<T>(c, x), acc[t0 + i]);
+        }
+      }
     }
   }
   for (int t = 0; t < NT; t++) {
@@ -460,7 +480,7 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
 // weights are applied at the sum) - swiglu_lane_kernel's operation on the sums
 // q8_group_tok gives, its two outputs never written. LO as group_tok_kernel's
 template <quant::Type T, int NT, int L, int LO = kSelAll, int ACT = kActLane>
-__global__ __launch_bounds__(kWave* kWavesPerBlock) __attribute__((amdgpu_waves_per_eu(kFullWaves)))
+__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGateUpWaves<T, NT>)
 void gate_up_kernel(const uint8_t* const* __restrict__ wg,
                                                                          const uint8_t* const* __restrict__ wu,
                                                                          const int32_t* __restrict__ cnt,
@@ -471,6 +491,7 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
                                                                          const float* __restrict__ d, ActArgs act,
                                                                          float* __restrict__ h, uint32_t hs) {
   constexpr int G = kWave / L;
+  constexpr int P = NT < 2 ? NT : 2;
   const int lane = threadIdx.x % kWave, ll = lane % L;
   const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
   if constexpr (LO != kSelAll) {
@@ -481,22 +502,36 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
   const uint8_t *rg = wg[m] + off, *ru = wu[m] + off;
-  uint64_t xr[NT];
+  uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
   float ag[NT], au[NT];
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
     Codes cg, cu;
     const uint64_t at = (s / kBlocksPer<T>) * quant::Block<T>::bytes;
-    codes<T>(rg + at, (int) (s % kBlocksPer<T>), cg);
-    codes<T>(ru + at, (int) (s % kBlocksPer<T>), cu);
-    for (int t = 0; t < NT; t++) {
-      const int4* xp = (const int4*) (q + xr[t] * cols + (uint64_t) s * LANE_Q8_VALUES);
-      const int4 a = xp[0], b = xp[1];
-      const int x[kWords] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-      const float xd = d[xr[t] * nblk + s];
-      ag[t] = fmaf(xd, block_sum<T>(cg, x), ag[t]);
-      au[t] = fmaf(xd, block_sum<T>(cu, x), au[t]);
+    const int sub = (int) (s % kBlocksPer<T>);
+    codes<T>(rg + at, sub, cg);
+    codes<T>(ru + at, sub, cu);
+#pragma unroll
+    for (int t0 = 0; t0 < NT; t0 += P) {
+      int4 a[P], b[P];
+      float xd[P];
+#pragma unroll
+      for (int i = 0; i < P; i++) {
+        if (t0 + i < NT) {
+          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
+          a[i] = xp[0], b[i] = xp[1];
+          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < P; i++) {
+        if (t0 + i < NT) {
+          const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
+          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x), ag[t0 + i]);
+          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x), au[t0 + i]);
+        }
+      }
     }
   }
   for (int t = 0; t < NT; t++) {

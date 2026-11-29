@@ -6,6 +6,14 @@
 
 #define MV_MAX_TOKENS 8
 #define MV_MAX_GROUP 65535
+#define MV_JOINT_MAX 6
+
+typedef struct MvOut
+{
+  float *y;      /* token t's slice at y + t * ys */
+  uint32_t rows; /* this slice's rows in the concatenated W (in order) */
+  uint32_t ys;   /* row stride of y (>= rows) */
+} MvOut;
 
 bool mv_run(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t n_tok, float *y,
             void *stream);
@@ -16,6 +24,10 @@ bool mv_group_tok(uint32_t type, const void *const *w, const int32_t *cnt, const
                   void *stream);
 bool mv_strided(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t x_stride,
                 uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
+/* concatenated matrices of one type and cols on the same x in one launch, each written to its own y buffer:
+   exact bits of calling mv_strided on each slice alone */
+bool mv_joint(uint32_t type, const void *w, uint32_t cols, const float *x, uint32_t x_stride, uint32_t n_tok,
+              const MvOut *out, uint32_t n_out, void *stream);
 /* NVFP4 (ggml 40) over 1 .. 4 tokens, the tensor's own scale on each sum (kernels/mv_fp4.hip): its own order of sums,
    not mv_strided's. cols whole 64-value blocks, xs a multiple of 4 */
 bool mv_fp4(const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t xs, uint32_t n, float *y,

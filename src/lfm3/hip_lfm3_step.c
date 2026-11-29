@@ -70,27 +70,35 @@ static bool conv(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint3
   const Lfm3Geometry *g = &f->w->geo;
   const Lfm3Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd;
-  bool ok = mat(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read);
-  for (uint32_t r = 0; ok && r < runs; r++)
-    ok = lfm3_shortconv(f->bcx + (uint64_t)run[r].off * 3 * D, run[r].len, D, (uint32_t)g->conv_taps,
-                        lfm3_fv(f, L->conv), run[r].s->conv[l], LFM3_CONV_SLOTS, run[r].s->cur,
-                        f->u + (uint64_t)run[r].off * D, f->st);
-  return ok && mat(f, L->out_proj, D, D, f->u, n, f->y, read);
+  Lfm3ConvRun cr[LFM3_MAX_RUNS];
+  for (uint32_t r = 0; r < runs; r++)
+    cr[r] = (Lfm3ConvRun){f->bcx + (uint64_t)run[r].off * 3 * D, run[r].s->conv[l],
+                          f->u + (uint64_t)run[r].off * D, run[r].len, run[r].s->cur};
+  return mat(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read) &&
+         lfm3_shortconv_runs(cr, runs, D, (uint32_t)g->conv_taps, lfm3_fv(f, L->conv), LFM3_CONV_SLOTS, f->st) &&
+         mat(f, L->out_proj, D, D, f->u, n, f->y, read);
 }
 
-/* a run's K and V rows into its cache: a full layer's at their positions, a sliding layer's ring at pos % ring - a
-   step's rows past the ring's end wrapped to its start */
-static bool kv_put(Lfm3Forward *f, const Lfm3Run *r, const float *vf, int l, bool sliding, uint32_t kv)
+/* every run's K and V rows into its cache in one launch: a full layer's at their positions, a sliding layer's ring at
+   pos % ring - a step's rows past the ring's end wrapped to its start */
+static bool kv_put_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, const float *vf, int l, bool sliding,
+                        uint32_t kv)
 {
   const uint64_t row = q4x_kv_row_bytes(kv);
-  const float *k = f->kr + (uint64_t)r->off * kv, *v = vf + (uint64_t)r->off * kv;
-  uint8_t *kc = r->s->kc[l], *vc = r->s->vc[l];
-  const uint32_t p = (uint32_t)r->s->pos, at = sliding ? p % f->ring : p;
-  const uint32_t first = sliding && at + r->len > f->ring ? f->ring - at : r->len;
-  bool ok = q4x_kv_put(k, v, first, kv, kc + at * row, vc + at * row, f->st);
-  if (ok && first < r->len)
-    ok = q4x_kv_put(k + (uint64_t)first * kv, v + (uint64_t)first * kv, r->len - first, kv, kc, vc, f->st);
-  return ok;
+  Q4xKvPutRun pr[2 * LFM3_MAX_RUNS];
+  uint32_t n_pr = 0;
+  for (uint32_t i = 0; i < runs; i++)
+  {
+    const Lfm3Run *r = &run[i];
+    const float *k = f->kr + (uint64_t)r->off * kv, *v = vf + (uint64_t)r->off * kv;
+    uint8_t *kc = r->s->kc[l], *vc = r->s->vc[l];
+    const uint32_t p = (uint32_t)r->s->pos, at = sliding ? p % f->ring : p;
+    const uint32_t first = sliding && at + r->len > f->ring ? f->ring - at : r->len;
+    pr[n_pr++] = (Q4xKvPutRun){k, v, kc + at * row, vc + at * row, first};
+    if (first < r->len)
+      pr[n_pr++] = (Q4xKvPutRun){k + (uint64_t)first * kv, v + (uint64_t)first * kv, kc, vc, r->len - first};
+  }
+  return q4x_kv_put_runs(pr, n_pr, kv, f->st);
 }
 
 /* a full layer's blocks closed up to `want` (each its 512 keys indexed): its index vectors to the host, Ward there
@@ -190,6 +198,87 @@ static bool lsa_attention(Lfm3Forward *f, const Lfm3Run *R, int l, const float *
   return close_blocks(f, s, l, (P + n) / LSA_WINDOW, closed, true);
 }
 
+/* batched LSA on a full layer's decode step (!read): indexes all runs' keys in one launch, all sparse runs' queries
+   in one launch, runs exact double-precision LSA reads across sequences in one batch, and attends via attn_core_run_many;
+   runs still below sparse_from are appended to dsteps for batched dense attention */
+static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, const float *gt, AttnStep *dsteps,
+                            uint32_t *n_dense)
+{
+  const Lfm3Geometry *g = &f->w->geo;
+  const uint32_t H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads, hd = (uint32_t)g->head_dim;
+  const uint32_t q = H * hd, kv = KV * hd;
+  const LsaDims fd = lfm3_free_dims(g);
+  LsaIndexRun kidx[LFM3_MAX_RUNS], qidx[LFM3_MAX_RUNS];
+  uint32_t sparse_run[LFM3_MAX_RUNS], n_qidx = 0;
+  for (uint32_t r = 0; r < runs; r++)
+    kidx[r] = (LsaIndexRun){f->kr + (uint64_t)run[r].off * kv, run[r].s->ik[l] + (uint64_t)run[r].s->pos * LSA_DIM,
+                            run[r].len};
+  bool ok = lsa_index_runs_gpu(kidx, runs, kv, KV, 1, hd, &fd, f->wk[l], true, f->st);
+  for (uint32_t r = 0; ok && r < runs; r++)
+  {
+    const Lfm3Run *R = &run[r];
+    Lfm3Seq *s = R->s;
+    const uint32_t P = (uint32_t)s->pos, nr = R->len;
+    const uint64_t o = R->off;
+    if (P + nr <= f->sparse_from)
+    {
+      ok = close_blocks(f, s, l, (P + nr) / LSA_WINDOW, s->closed, true);
+      if (ok)
+        dsteps[(*n_dense)++] = (AttnStep){.q = f->qr + o * q,
+                                          .n_tok = nr,
+                                          .pos0 = P,
+                                          .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = f->max_ctx},
+                                          .gate = gt + o * H,
+                                          .out = f->att + o * q};
+      continue;
+    }
+    const uint32_t want = (P + nr - 1) / LSA_WINDOW;
+    ok = close_blocks(f, s, l, want, s->closed, false);
+    const uint32_t closed = want > s->closed ? want : s->closed;
+    ok = ok && close_blocks(f, s, l, (P + nr) / LSA_WINDOW, closed, true);
+    qidx[n_qidx] = (LsaIndexRun){f->qr + o * q, f->iqb + o * LSA_DIM, nr};
+    sparse_run[n_qidx++] = r;
+  }
+  if (!ok || !n_qidx)
+    return ok;
+  ok = lsa_index_runs_gpu(qidx, n_qidx, q, KV, H / KV, hd, &fd, f->wq[l], false, f->st);
+  uint64_t *ksc = f->sub_n >= 2 ? (uint64_t *)f->lsa_sc : lsa_scratch_keys(f->lsa_s);
+  const uint32_t kcap = f->sub_n >= 2 ? f->sub_n / 2 : 1;
+  LsaReadRun rb[LSA_RUNS_MAX];
+  AttnStep ast[LSA_RUNS_MAX];
+  uint32_t nb = 0;
+  for (uint32_t si = 0; ok && si < n_qidx; si++)
+  {
+    const Lfm3Run *R = &run[sparse_run[si]];
+    Lfm3Seq *s = R->s;
+    const uint32_t P = (uint32_t)s->pos;
+    for (uint32_t t = 0; ok && t < R->len; t++)
+    {
+      const uint64_t at = (uint64_t)R->off + t;
+      rb[nb] = (LsaReadRun){f->iqb + at * LSA_DIM, s->cent[l], s->mem[l], P + t, (P + t) / LSA_WINDOW,
+                            f->lists + at * LSA_READ_MAX, (uint32_t *)f->counts + at};
+      ast[nb] = (AttnStep){.q = f->qr + at * q,
+                           .n_tok = 1,
+                           .pos0 = P + t,
+                           .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = P + t + 1,
+                                    .lists = f->lists + at * LSA_READ_MAX, .counts = f->counts + at,
+                                    .stride = LSA_READ_MAX},
+                           .gate = gt + at * H,
+                           .out = f->att + at * q};
+      if (++nb == LSA_RUNS_MAX)
+      {
+        ok = lsa_read_runs_gpu(rb, nb, ksc, kcap, f->max_buckets, f->st) &&
+             attn_core_run_many(f->attn[0], ast, nb, f->st);
+        nb = 0;
+      }
+    }
+  }
+  if (ok && nb)
+    ok = lsa_read_runs_gpu(rb, nb, ksc, kcap, f->max_buckets, f->st) &&
+         attn_core_run_many(f->attn[0], ast, nb, f->st);
+  return ok;
+}
+
 static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read)
 {
   const Lfm3Geometry *g = &f->w->geo;
@@ -197,37 +286,72 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = H * hd, kv = KV * hd;
   const bool sliding = g->kind[l] == LFM3_SLIDING;
-  /* q, k, v and the gate on xn: a token's one joint launch (their outputs in jo, one after another), else each */
-  const bool joint = n == 1 && !read && f->j_attn[l];
-  float *qf = joint ? f->jo : f->qf, *kf = joint ? f->jo + q : f->kf, *vf = joint ? f->jo + q + kv : f->vf;
-  float *gt = joint ? f->jo + q + 2 * kv : f->g;
+  /* q, k, v and the gate on xn: n == 1 into contiguous f->jo (zero JointOut SGPR overhead at U=8), n > 1 via mv_joint */
+  const bool joint = !read && f->j_attn[l];
+  const bool joint1 = joint && n == 1;
+  float *qf = joint1 ? f->jo : f->qf, *kf = joint1 ? f->jo + q : f->kf, *vf = joint1 ? f->jo + q + kv : f->vf;
+  float *gt = joint1 ? f->jo + q + 2 * kv : f->g;
+  const MvOut aout[4] = {{f->qf, q, q}, {f->kf, kv, kv}, {f->vf, kv, kv}, {f->g, H, H}};
   const bool xn16 = !joint && x16_once(f, L->q, q, D, f->xn, n, read); /* (q, k, v and the gate on one f16) */
-  bool ok = joint ? mv_strided(L->q->type, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
-                  : mat16(f, L->q, q, D, f->xn, n, qf, read, xn16) && mat16(f, L->k, kv, D, f->xn, n, kf, read, xn16) &&
-                        mat16(f, L->v, kv, D, f->xn, n, vf, read, xn16) && mat16(f, L->gate, H, D, f->xn, n, gt, read, xn16);
-  for (uint32_t r = 0; ok && r < runs; r++)
+  bool ok = joint1  ? mv_strided(L->q->type, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
+            : joint ? mv_joint(L->q->type, f->j_attn[l], D, f->xn, D, n, aout, 4, f->st)
+                    : mat16(f, L->q, q, D, f->xn, n, f->qf, read, xn16) &&
+                          mat16(f, L->k, kv, D, f->xn, n, f->kf, read, xn16) &&
+                          mat16(f, L->v, kv, D, f->xn, n, f->vf, read, xn16) &&
+                          mat16(f, L->gate, H, D, f->xn, n, f->g, read, xn16);
+  const float *qn = lfm3_fv(f, L->q_norm), *kn = lfm3_fv(f, L->k_norm);
+  if (ok && sliding)
   {
-    const Lfm3Run *R = &run[r];
-    const uint64_t o = R->off;
-    ok = q4x_qk(qf + o * q, kf + o * kv, R->len, H, KV, hd, sliding ? &f->rope_swa : &f->rope_full[R->s->stage],
-                lfm3_fv(f, L->q_norm), lfm3_fv(f, L->k_norm), g->rms_eps, R->s->pos, f->qr + o * q, NULL,
-                f->kr + o * kv, f->st) &&
-         kv_put(f, R, vf, l, sliding, kv);
-    uint32_t dense = R->len; /* the run's first tokens the dense attention's (LSA's reads the rest) */
-    if (ok && f->lsa && g->kind[l] == LFM3_FULL)
-      ok = lsa_attention(f, R, l, gt, read, &dense);
-    if (!dense)
-      continue;
-    /* the layer kind's core: a prompt's (a read) the matrix cores' over its dense rows, a decode's flash decoding */
-    const AttnStep st = {.q = f->qr + o * q,
-                         .n_tok = read ? dense : R->len,
-                         .pos0 = (uint32_t)R->s->pos,
-                         .keys = {.k = R->s->kc[l], .v = R->s->vc[l], .n_keys = sliding ? f->ring : f->max_ctx},
-                         .gate = gt + o * H,
-                         .out = f->att + o * q,
-                         .read = read};
-    ok = ok && attn_core_run(f->attn[sliding], &st, f->st);
+    Q4xQkRun qr[LFM3_MAX_RUNS];
+    for (uint32_t r = 0; r < runs; r++)
+    {
+      const uint64_t o = run[r].off;
+      qr[r] = (Q4xQkRun){qf + o * q, kf + o * kv, f->qr + o * q, NULL, f->kr + o * kv, run[r].len, run[r].s->pos};
+    }
+    ok = q4x_qk_runs(qr, runs, H, KV, hd, &f->rope_swa, qn, kn, g->rms_eps, f->st);
   }
+  else
+  {
+    for (uint32_t stg = 0; ok && stg < f->stages; stg++)
+    {
+      Q4xQkRun qr[LFM3_MAX_RUNS];
+      uint32_t nr = 0;
+      for (uint32_t r = 0; r < runs; r++)
+        if (run[r].s->stage == stg)
+        {
+          const uint64_t o = run[r].off;
+          qr[nr++] = (Q4xQkRun){qf + o * q, kf + o * kv, f->qr + o * q, NULL, f->kr + o * kv, run[r].len,
+                                run[r].s->pos};
+        }
+      if (nr)
+        ok = q4x_qk_runs(qr, nr, H, KV, hd, &f->rope_full[stg], qn, kn, g->rms_eps, f->st);
+    }
+  }
+  ok = ok && kv_put_runs(f, run, runs, vf, l, sliding, kv);
+  AttnStep dsteps[LFM3_MAX_RUNS];
+  uint32_t n_dense = 0;
+  if (ok && f->lsa && g->kind[l] == LFM3_FULL && !read)
+    ok = lsa_decode_runs(f, run, runs, l, gt, dsteps, &n_dense);
+  else
+    for (uint32_t r = 0; ok && r < runs; r++)
+    {
+      const Lfm3Run *R = &run[r];
+      const uint64_t o = R->off;
+      uint32_t dense = R->len; /* the run's first tokens the dense attention's (LSA's reads the rest) */
+      if (f->lsa && g->kind[l] == LFM3_FULL)
+        ok = lsa_attention(f, R, l, gt, read, &dense);
+      if (ok && dense)
+        dsteps[n_dense++] = (AttnStep){.q = f->qr + o * q,
+                                       .n_tok = read ? dense : R->len,
+                                       .pos0 = (uint32_t)R->s->pos,
+                                       .keys = {.k = R->s->kc[l], .v = R->s->vc[l],
+                                                .n_keys = sliding ? f->ring : f->max_ctx},
+                                       .gate = gt + o * H,
+                                       .out = f->att + o * q,
+                                       .read = read};
+    }
+  if (ok && n_dense)
+    ok = attn_core_run_many(f->attn[sliding], dsteps, n_dense, f->st);
   return ok && mat(f, L->out, D, q, f->att, n, f->y, read);
 }
 
@@ -240,13 +364,16 @@ static bool layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint
   const Lfm3Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   const float *next = l + 1 < g->n_layers ? lfm3_fv(f, f->w->layer[l + 1].attn_norm) : NULL;
-  const bool joint = n == 1 && !read && f->j_ffn[l];
-  float *ga = joint ? f->jo : f->ga, *up = joint ? f->jo + ff : f->up;
+  const bool joint = !read && f->j_ffn[l];
+  const bool joint1 = joint && n == 1;
+  float *ga = joint1 ? f->jo : f->ga, *up = joint1 ? f->jo + ff : f->up;
+  const MvOut fout[2] = {{f->ga, ff, ff}, {f->up, ff, ff}};
   return (g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read) : attention(f, run, runs, l, n, read)) &&
          ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm), g->rms_eps, D, n, f->xn,
                          f->st) &&
-         (joint ? mv_strided(L->ffn_gate->type, f->j_ffn[l], 2 * ff, D, f->xn, D, 1, f->jo, 2 * ff, f->st)
-                : ffn_in(f, L, ff, D, n, ga, up, read)) &&
+         (joint1  ? mv_strided(L->ffn_gate->type, f->j_ffn[l], 2 * ff, D, f->xn, D, 1, f->jo, 2 * ff, f->st)
+          : joint ? mv_joint(L->ffn_gate->type, f->j_ffn[l], D, f->xn, D, n, fout, 2, f->st)
+                  : ffn_in(f, L, ff, D, n, ga, up, read)) &&
          ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) && mat(f, L->ffn_down, D, ff, f->act, n, f->y, read) &&
          ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, f->xn, f->st);
 }
@@ -326,13 +453,15 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     if (ok && f->tap && (ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess))
       f->tap(f->tap_arg, l, "residual", f->h, n, D);
   }
-  /* the kept rows' residuals gathered, then the final norm and the head on them alone */
-  for (uint32_t row = 0; ok && row < n; row++)
-    if (f->slot[row] >= 0)
-      ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D, (uint64_t)D * F,
-                          hipMemcpyDeviceToDevice, f->st) == hipSuccess;
+  /* the kept rows' residuals gathered (skipped when every row is kept in place), then final norm and tied head */
+  const float *h_kept = kept == n ? f->h : f->hk;
+  if (kept && kept < n)
+    for (uint32_t row = 0; ok && row < n; row++)
+      if (f->slot[row] >= 0)
+        ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D, (uint64_t)D * F,
+                            hipMemcpyDeviceToDevice, f->st) == hipSuccess;
   if (ok && kept)
-    ok = ops_rms(f->hk, D, D, lfm3_fv(f, f->w->out_norm), g->rms_eps, kept, f->xf, D, f->st) &&
+    ok = ops_rms(h_kept, D, D, lfm3_fv(f, f->w->out_norm), g->rms_eps, kept, f->xf, D, f->st) &&
          mv_strided(f->head_type, f->head, V, D, f->xf, D, kept, f->logits, V, f->st);
   /* f->overflow is only written by mm_x16 during reads: skip its D2H on decode steps */
   ok = ok && (!read || overflow_read(&f->ovf, f->st)) && hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;

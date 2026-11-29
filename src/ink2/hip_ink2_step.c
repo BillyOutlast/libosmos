@@ -152,61 +152,74 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
         GPU(ink2_mat(f, L->v_conv_proj, d->v_conv_proj, xv, n, dyn_v));
       }
     }
-    /* a decode's split attention: its fold writes the out matrix's f16 too (an mm one's) - a step of one run's (more:
-       the out matrix converts the rows itself, the same values) */
-    const bool att16 = runs == 1 && n <= ATTN_TILE && L->out->dims[0] == (uint64_t)H * D &&
+    /* a decode's split attention: its fold writes the out matrix's f16 too (an mm one's) */
+    bool all_split = true;
+    for (uint32_t r = 0; r < runs; r++)
+      if (lens[r] > ATTN_TILE)
+        all_split = false;
+    const bool att16 = all_split && n <= f->x16_rows && L->out->dims[0] == (uint64_t)H * D &&
                        ink2_mm_takes(f, ink2_type(L->out), (uint32_t)L->out->dims[1], H * D);
-    for (uint32_t r = 0; r < runs; r++) /* a sequence's own: its convs' tails, its keys, its attention */
+    AttnStep steps[INK2_MAX_RUNS];
+    const Ink2PrepShared psh = {H, KV, D, R, taps, d->q_clip, d->rel_clip, d->k_conv, d->v_conv,
+                                g->q_clip, g->rel_clip, g->k_clip, g->rms_eps, conv_res,
+                                full ? dyn_scale : conv_scale, full ? g->log_alpha : 0.0f, (float)g->log_floor,
+                                full, f->v8};
+    for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX) /* each sequence's conv tails, keys, prep */
     {
-      Ink2Seq *s = seqs[r];
-      const uint32_t nr = lens[r], a = at[r], pos = (uint32_t)s->pos;
-      /* the keys: a full layer's every row to its position, a sliding layer's window (its last window - 1 and these) */
-      Ink2Tail *tk = &s->kw[slot], *tv = &s->vw[slot];
-      uint32_t n_keys = pos + nr;
-      if (full)
-        tk->held = tv->held = pos; /* the rows to its position, then these */
-      else
+      const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
+      Ink2PrepRun pruns[INK2_RUNS_MAX];
+      Ink2Tail *cks[INK2_RUNS_MAX], *cvs[INK2_RUNS_MAX];
+      for (uint32_t i = 0; i < nr_b; i++)
       {
-        GPU(ink2_tail_room(tk, nr) && ink2_tail_room(tv, nr));
-        /* the window's keys from a position a multiple of ATTN_TILE: a query's tiles the same in every step */
-        const uint32_t want = tk->held < (uint32_t)g->window - 1 ? tk->held : (uint32_t)g->window - 1;
-        n_keys = want + (pos - want) % ATTN_TILE + nr;
+        const uint32_t r = r0 + i;
+        Ink2Seq *s = seqs[r];
+        const uint32_t nr = lens[r], a = at[r], pos = (uint32_t)s->pos;
+        /* the keys: a full layer's every row to its position, a sliding layer's window (its last window - 1 and these) */
+        Ink2Tail *tk = &s->kw[slot], *tv = &s->vw[slot];
+        uint32_t n_keys = pos + nr;
+        if (full)
+          tk->held = tv->held = pos; /* the rows to its position, then these */
+        else
+        {
+          GPU(ink2_tail_room(tk, nr) && ink2_tail_room(tv, nr));
+          /* the window's keys from a position a multiple of ATTN_TILE: a query's tiles the same in every step */
+          const uint32_t want = tk->held < (uint32_t)g->window - 1 ? tk->held : (uint32_t)g->window - 1;
+          n_keys = want + (pos - want) % ATTN_TILE + nr;
+        }
+        /* the convs, clips, v's norm and the caches' rows in one launch (ink2_attn_prep_runs); a conv tail past its room
+           takes its rows after (ink2_tail_put) */
+        Ink2Tail *ck = &s->conv[slot][INK2_CONV_K], *cv = &s->conv[slot][INK2_CONV_V];
+        const float *hk = ink2_tail_last(ck, taps - 1), *hv = ink2_tail_last(cv, taps - 1);
+        float *keep_k = ink2_tail_claim(ck, nr), *keep_v = ink2_tail_claim(cv, nr);
+        void *store_k = ink2_tail_claim(tk, nr), *store_v = ink2_tail_claim(tv, nr);
+        if (!store_k || !store_v)
+          return osmos_fail(err, "a layer's keys past its cache's room");
+        float *kr = f->k + (uint64_t)a * KV * D, *vr = f->v + (uint64_t)a * KV * D;
+        const uint64_t dyn_at = (uint64_t)a * KV * taps;
+        cks[i] = ck, cvs[i] = cv;
+        pruns[i] = (Ink2PrepRun){nr, pos, f->q + (uint64_t)a * H * D, f->rel + (uint64_t)a * H * R,
+                                 kr, dyn_k ? dyn_k + dyn_at : NULL, hk, vr, dyn_v ? dyn_v + dyn_at : NULL, hv,
+                                 f->kc + (uint64_t)a * KV * D, keep_k, f->vc + (uint64_t)a * KV * D, keep_v,
+                                 store_k, store_v};
+        const void *keys = full ? tk->d : ink2_tail_last(tk, n_keys), *vals = full ? tv->d : ink2_tail_last(tv, n_keys);
+        /* key 0's position: a full layer's 0, a window's its first's (a tile's start); a decode's units split */
+        const uint32_t pos0 = full ? 0 : pos + nr - n_keys;
+        steps[r] = (AttnStep){f->q + (uint64_t)a * H * D, nr, pos, NULL,
+                              {keys, vals, pos0, n_keys, NULL, NULL, NULL, NULL, 0, NULL, 0, false, false, NULL, NULL},
+                              f->rel + (uint64_t)a * H * R, d->rel_proj, f->sink + (uint64_t)a * H,
+                              f->gate + (uint64_t)a * H * D, f->att + (uint64_t)a * H * D, att16 ? f->x16 : NULL,
+                              att16 ? f->overflow : NULL, att16 ? a : 0, false};
       }
-      /* the convs, clips, v's norm and the caches' rows in one launch (ink2_attn_prep); a conv tail past its room
-         takes its rows after (ink2_tail_put) */
-      Ink2Tail *ck = &s->conv[slot][INK2_CONV_K], *cv = &s->conv[slot][INK2_CONV_V];
-      const float *hk = ink2_tail_last(ck, taps - 1), *hv = ink2_tail_last(cv, taps - 1);
-      float *keep_k = ink2_tail_claim(ck, nr), *keep_v = ink2_tail_claim(cv, nr);
-      void *store_k = ink2_tail_claim(tk, nr), *store_v = ink2_tail_claim(tv, nr);
-      if (!store_k || !store_v)
-        return osmos_fail(err, "a layer's keys past its cache's room");
-      float *kr = f->k + (uint64_t)a * KV * D, *vr = f->v + (uint64_t)a * KV * D;
-      const uint64_t dyn_at = (uint64_t)a * KV * taps;
-      const Ink2Prep prep = {nr, H, KV, D, R, taps, f->q + (uint64_t)a * H * D, f->rel + (uint64_t)a * H * R,
-                             d->q_clip, d->rel_clip, g->q_clip, g->rel_clip, g->k_clip, g->rms_eps, conv_res,
-                             full ? dyn_scale : conv_scale,
-                             (Ink2Tau){pos, full ? g->log_alpha : 0.0f, (float)g->log_floor}, full, f->v8,
-                             {kr, d->k_conv, dyn_k ? dyn_k + dyn_at : NULL, hk, f->kc + (uint64_t)a * KV * D, keep_k,
-                              store_k},
-                             {vr, d->v_conv, dyn_v ? dyn_v + dyn_at : NULL, hv, f->vc + (uint64_t)a * KV * D, keep_v,
-                              store_v}};
-      GPU(ink2_attn_prep(&prep, f->st));
-      GPU((keep_k || ink2_tail_put(ck, kr, nr)) && (keep_v || ink2_tail_put(cv, vr, nr)));
-      const void *keys = full ? tk->d : ink2_tail_last(tk, n_keys), *vals = full ? tv->d : ink2_tail_last(tv, n_keys);
-      /* key 0's position: a full layer's 0, a window's its first's (a tile's start); a decode's units split */
-      const uint32_t pos0 = full ? 0 : pos + nr - n_keys;
-      ink2_pf(f, PF_IN);
-      /* the layer kind's core (its rows: a full layer's Q8 keys, Q5 or Q8 values - Ink2Options' values_q8; a window's
-         f16): the run's queries at pos, its keys from pos0 */
-      const AttnStep step = {f->q + (uint64_t)a * H * D, nr, pos, NULL,
-                             {keys, vals, pos0, n_keys, NULL, NULL, NULL, NULL, 0, NULL, 0, false, false, NULL, NULL},
-                             f->rel + (uint64_t)a * H * R, d->rel_proj, f->sink + (uint64_t)a * H,
-                             f->gate + (uint64_t)a * H * D, f->att + (uint64_t)a * H * D, att16 ? f->x16 : NULL,
-                             att16 ? f->overflow : NULL, 0, false};
-      const bool attended = attn_core_run(f->attn[full], &step, f->st);
-      GPU(attended);
-      ink2_pf(f, full ? PF_FULL : PF_ATTN);
+      GPU(ink2_attn_prep_runs(&psh, pruns, nr_b, f->st));
+      for (uint32_t i = 0; i < nr_b; i++)
+        GPU((pruns[i].kkeep || ink2_tail_put(cks[i], pruns[i].kx, pruns[i].n_tok)) &&
+            (pruns[i].vkeep || ink2_tail_put(cvs[i], pruns[i].vx, pruns[i].n_tok)));
     }
+    ink2_pf(f, PF_IN);
+    /* the layer kind's core (its rows: a full layer's Q8 keys, Q5 or Q8 values - Ink2Options' values_q8; a window's
+       f16): all runs' split decode together */
+    GPU(attn_core_run_many(f->attn[full], steps, runs, f->st));
+    ink2_pf(f, full ? PF_FULL : PF_ATTN);
     GPU(ink2_mat2(f, L->out, d->out, f->o, NULL, NULL, NULL, f->att, n, att16));
     /* r: the output's conv, plus h within a block (a block's first layer's h a block state of its own) */
     if (boundary)
@@ -217,11 +230,24 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
                            (uint64_t)C * 4, n, hipMemcpyDeviceToDevice, f->st) == hipSuccess);
       nb++;
     }
-    for (uint32_t r = 0; r < runs; r++) /* each sequence's out conv on its tail */
+    for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX) /* each sequence's out conv on its tail */
     {
-      const uint64_t aC = (uint64_t)at[r] * C;
-      GPU(ink2_conv_put(&seqs[r]->conv[slot][INK2_CONV_OUT], f->o + aC, lens[r], C, taps, d->out_conv, 0, NULL,
-                        conv_res, conv_scale, boundary ? NULL : f->h + aC, f->r + aC, f->st));
+      const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
+      Ink2ConvRun cruns[INK2_RUNS_MAX];
+      Ink2Tail *cts[INK2_RUNS_MAX];
+      for (uint32_t i = 0; i < nr_b; i++)
+      {
+        const uint32_t r = r0 + i;
+        const uint64_t aC = (uint64_t)at[r] * C;
+        Ink2Tail *ct = &seqs[r]->conv[slot][INK2_CONV_OUT];
+        const float *hist = ink2_tail_last(ct, taps - 1);
+        float *keep = ink2_tail_claim(ct, lens[r]);
+        cts[i] = ct;
+        cruns[i] = (Ink2ConvRun){f->o + aC, hist, boundary ? NULL : f->h + aC, f->r + aC, keep, lens[r]};
+      }
+      GPU(ink2_conv_keep_runs(cruns, nr_b, C, taps, d->out_conv, conv_res, conv_scale, f->st));
+      for (uint32_t i = 0; i < nr_b; i++)
+        GPU(cruns[i].keep || ink2_tail_put(cts[i], cruns[i].x, cruns[i].n_tok));
     }
     GPU(ink2_attn_res(d->ffn_res_q, 1, f->blocks, nb, maxb, f->r, n, C, g->rms_eps, res_scale, f->tmp, f->res_sc,
                       f->st));
@@ -245,20 +271,28 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     ink2_pf(f, PF_MOE);
     /* the layer's output, r + the MoE's conv: the next layer's h - the experts' sums in the conv's launch, or
        (its tail past its room) summed first, the tail's rows */
-    for (uint32_t r = 0; r < runs; r++) /* each sequence's FFN conv on its tail; its picks from at[r] * K */
+    for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX) /* each sequence's FFN conv on its tail; its picks from at[r] * K */
     {
-      Ink2Tail *cf = &seqs[r]->conv[slot][INK2_CONV_FFN];
-      const uint32_t nr = lens[r];
-      const uint64_t aC = (uint64_t)at[r] * C, aK = (uint64_t)at[r] * K;
-      const float *hist = ink2_tail_last(cf, taps - 1);
-      float *keep = ink2_tail_claim(cf, nr);
-      if (keep)
-        GPU(ink2_moe_conv(f->ed, f->m_a + aK, f->m_row + aK, K, nr, C, taps, d->ffn_out_conv, hist, conv_res,
-                          conv_scale, f->r + aC, f->h + aC, keep, f->st));
-      else
-        GPU(ink2_moe_sum(f->moe + aC, f->ed, f->m_a + aK, f->m_row + aK, K, nr, C, f->st) &&
-            ink2_conv_put(cf, f->moe + aC, nr, C, taps, d->ffn_out_conv, 0, NULL, conv_res, conv_scale, f->r + aC,
-                          f->h + aC, f->st));
+      const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
+      Ink2MoeConvRun mruns[INK2_RUNS_MAX];
+      uint32_t nm = 0;
+      for (uint32_t i = 0; i < nr_b; i++)
+      {
+        const uint32_t r = r0 + i;
+        Ink2Tail *cf = &seqs[r]->conv[slot][INK2_CONV_FFN];
+        const uint32_t nr = lens[r];
+        const uint64_t aC = (uint64_t)at[r] * C, aK = (uint64_t)at[r] * K;
+        const float *hist = ink2_tail_last(cf, taps - 1);
+        float *keep = ink2_tail_claim(cf, nr);
+        if (keep)
+          mruns[nm++] = (Ink2MoeConvRun){f->m_a + aK, f->m_row + aK, hist, f->r + aC, f->h + aC, keep, nr};
+        else
+          GPU(ink2_moe_sum(f->moe + aC, f->ed, f->m_a + aK, f->m_row + aK, K, nr, C, f->st) &&
+              ink2_conv_put(cf, f->moe + aC, nr, C, taps, d->ffn_out_conv, 0, NULL, conv_res, conv_scale, f->r + aC,
+                            f->h + aC, f->st));
+      }
+      if (nm)
+        GPU(ink2_moe_conv_runs(f->ed, K, mruns, nm, C, taps, d->ffn_out_conv, conv_res, conv_scale, f->st));
     }
     if (f->tap)
       f->tap(f->tap_arg, slot, "l_out", f->h, n, C);
@@ -287,8 +321,8 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     if (f->mtp) /* the final normed hidden: the last tap */
       GPU(ink2_mtp_tap(f, f->mtp->n_taps - 1, f->xn, n, 0));
   }
-  const float *xk = f->xn + (uint64_t)first[0] * C; /* the kept rows together: one run's in place, else gathered */
-  if (runs > 1 && kept)
+  const float *xk = f->xn + (uint64_t)first[0] * C; /* the kept rows together: one run's or all kept in place, else gathered */
+  if (runs > 1 && kept && kept < n)
   {
     for (uint32_t r = 0, to = 0; r < runs; to += lens[r] - first[r], r++)
       if (lens[r] > first[r])

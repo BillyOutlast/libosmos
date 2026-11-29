@@ -27,9 +27,10 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kQ5_K:
     case quant::kQ5_KR: return {2, 1};
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};
-    // an F32 router and its guess's BF16 copy: one token 4 chunks in flight a lane, 2 to 6 tokens (a verify's) 2
-    case quant::kF32:
-    case quant::kBF16: return nt == 1 ? Tune{1, 4} : Tune{1, 2};
+    // an F32 router and its guess's BF16 copy: one token 4 chunks in flight a lane, 2 to 4 tokens 2; BF16 past 4
+    // tokens drops to U=1 (mv_sweep_ru: -8% to -25% on gfx1151, halved x/w live set with mv::step's split load)
+    case quant::kF32: return nt == 1 ? Tune{1, 4} : Tune{1, 2};
+    case quant::kBF16: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     // Qwen3.8's expert types read for several tokens (an expert two or more of a step's tokens picked). one token:
     // tune_group1's
     case quant::kIQ4_NL:
@@ -43,14 +44,16 @@ constexpr Tune tune(quant::Type t, int nt) {
   }
 }
 
-// the wide tile: R rows a wave, NW tokens a block
+// the wide tile: R rows a wave, NW tokens a block (gfx1151 sweep: 3x12 keeps VGPRs under the 96-VGPR occupancy cliff
+// and beats 4x8 by 12-41% across Q8_0/Q3_K/BF16; 3x16 wins where ceil(n/16)*4 < ceil(n/12)*3, e.g. n=13..16, 25..32)
 struct Wide {
   int r, nw;
 };
-constexpr Wide kWide = {4, 8};
+constexpr Wide kWide12 = {3, 12}, kWide16 = {3, 16};
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
+constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 * 4 < (n_tok + 11) / 12 * 3; }
 
 constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
 
@@ -96,12 +99,13 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
                uint32_t ys, hipStream_t s) {
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && (xs < cols || ys < rows)) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
-  if (n_tok > MV_MAX_TOKENS) {  // a prompt's: mv.h's wide tiles, each token's sums its own alone
+  if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
     if constexpr (T == quant::kF32) {
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
       return mv::wide_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
     }
-    return mv::wide_launch<T, kWide.r, kWide.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    if (use_wide16(n_tok)) return mv::wide_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
   }
   switch (n_tok) {
     case 1: return launch<T, 1>(w, rows, cols, x, xs, y, ys, s);
@@ -116,9 +120,56 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   }
 }
 
+template <quant::Type T, int NT>
+bool launch_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const mv::JointOut& out,
+                  hipStream_t s) {
+  constexpr Tune k = tune(T, NT);
+  if constexpr (T == quant::kF32)
+    if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r)
+      return mv::joint_launch<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
+  if constexpr (T == quant::kBF16 && NT == 1)
+    if (cols == 2048) return mv::joint_launch<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+  if constexpr (T == quant::kQ8_0 && NT == 1)
+    if ((uint64_t) rows * cols >= kQ8Wide) return mv::joint_launch<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+  if constexpr (T == quant::kQ8_0 && NT > 1)
+    if ((uint64_t) rows * cols >= kQ8Wide) {
+      if (rows >= cols) {
+        if constexpr (NT <= 4) return mv::joint_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+      } else if constexpr (NT <= 4) return mv::joint_launch<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
+      else if constexpr (NT == 5) return mv::joint_launch<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
+      else if constexpr (NT == 6) return mv::joint_launch<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
+    }
+  return mv::joint_launch<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
+}
+
+template <quant::Type T>
+bool by_tokens_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                     const mv::JointOut& out, hipStream_t s) {
+  if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
+  if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
+  if (n_tok > MV_MAX_TOKENS) {
+    if constexpr (T == quant::kF32)
+      return mv::wide_joint_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    if (use_wide16(n_tok)) return mv::wide_joint_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    return mv::wide_joint_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
+  }
+  switch (n_tok) {
+    case 1: return launch_joint<T, 1>(w, rows, cols, x, xs, out, s);
+    case 2: return launch_joint<T, 2>(w, rows, cols, x, xs, out, s);
+    case 3: return launch_joint<T, 3>(w, rows, cols, x, xs, out, s);
+    case 4: return launch_joint<T, 4>(w, rows, cols, x, xs, out, s);
+    case 5: return launch_joint<T, 5>(w, rows, cols, x, xs, out, s);
+    case 6: return launch_joint<T, 6>(w, rows, cols, x, xs, out, s);
+    case 7: return launch_joint<T, 7>(w, rows, cols, x, xs, out, s);
+    case 8: return launch_joint<T, 8>(w, rows, cols, x, xs, out, s);
+    default: return false;
+  }
+}
+
 }  // namespace
 
 static_assert(MV_MAX_TOKENS == 8, "by_tokens instantiates 1 .. 8");
+static_assert(mv::kJointMax == MV_JOINT_MAX, "JointOut capacity matches MV_JOINT_MAX");
 
 template <quant::Type T>
 bool group(const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x, uint32_t x_mat,
@@ -292,4 +343,47 @@ extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t
     case quant::kNVFP4: return by_tokens<quant::kNVFP4>(w, rows, cols, x, xs, n_tok, y, ys, s);
     default: return false;
   }
+}
+
+extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                         const MvOut* out, uint32_t n_out, void* stream) {
+  if (!w || !cols || !x || !n_tok || !out || !n_out || n_out > MV_JOINT_MAX) return false;
+  mv::JointOut jo{};
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < n_out; i++) {
+    if (!out[i].y || !out[i].rows || out[i].ys < out[i].rows || total + out[i].rows > UINT32_MAX) return false;
+    jo.y[i] = out[i].y;
+    jo.off[i] = (uint32_t) total;
+    total += out[i].rows;
+    jo.end[i] = (uint32_t) total;
+    jo.ys[i] = out[i].ys;
+  }
+  jo.n = n_out;
+  const uint32_t rows = (uint32_t) total;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+    case quant::kF32: return by_tokens_joint<quant::kF32>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kBF16: return by_tokens_joint<quant::kBF16>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ8_0: return by_tokens_joint<quant::kQ8_0>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ6_K: return by_tokens_joint<quant::kQ6_K>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ5_K: return by_tokens_joint<quant::kQ5_K>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ4_K: return by_tokens_joint<quant::kQ4_K>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ4_0: return by_tokens_joint<quant::kQ4_0>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ3_K: return by_tokens_joint<quant::kQ3_K>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kQ5_1: return by_tokens_joint<quant::kQ5_1>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kMXFP8: return by_tokens_joint<quant::kMXFP8>(w, rows, cols, x, xs, n_tok, jo, s);
+    case quant::kIQ4_NL: return by_tokens_joint<quant::kIQ4_NL>(w, rows, cols, x, xs, n_tok, jo, s);
+    default: break;
+  }
+  const QTypeInfo* qi = qtype_info(type);
+  if (!qi || !qi->values || !qi->bytes || cols % qi->values || cols % quant::kChunk || xs % quant::kChunk ||
+      (n_tok > 1 && xs < cols))
+    return false;
+  const uint64_t rb = (uint64_t) (cols / qi->values) * qi->bytes;
+  const uint8_t* wp = (const uint8_t*) w;
+  for (uint32_t i = 0; i < n_out; i++) {
+    if (!mv_strided(type, wp, out[i].rows, cols, x, xs, n_tok, out[i].y, out[i].ys, stream)) return false;
+    wp += (uint64_t) out[i].rows * rb;
+  }
+  return true;
 }

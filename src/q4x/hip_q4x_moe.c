@@ -326,11 +326,13 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
          q4x_hc_norm(b->h, q4x_fv(f, L->ple_norm_query), n, hc, D, g->rms_eps, b->qn, NULL, NULL) &&
          q4x_ple_gate(b->kn, b->qn, b->val, n, hc, D, b->pg, b->gated, NULL) &&
          q4x_hc_norm(b->gated, q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, b->nrm, NULL, NULL);
-  for (uint32_t i = 0; ok && i < runs; i++) /* a sequence's conv history over its own tokens */
+  Q4xConvRun cr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {
     const uint64_t t0 = r[i].t0 * (uint64_t)hd;
-    ok = q4x_conv(b->nrm + t0, r[i].n, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram, q4x_fv(f, L->ple_conv),
-                  r[i].s->ple_hist, Q4X_SLOTS, r[i].s->cur, b->conv + t0, NULL);
+    cr[i] = (Q4xConvRun){b->nrm + t0, r[i].s->ple_hist, b->conv + t0, r[i].n, r[i].s->cur};
   }
-  return ok && q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
+  return ok && q4x_conv_runs(cr, runs, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram, q4x_fv(f, L->ple_conv),
+                             Q4X_SLOTS, NULL) &&
+         q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
 }

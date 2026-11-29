@@ -8,6 +8,7 @@
 
 #include "block.h"
 #include "launch.h"
+#include "mv.h"
 #include "round.h"
 #include "mla_row.h"
 
@@ -203,13 +204,79 @@ __global__ __launch_bounds__(kThreads) void mla_kv_kernel(const float* kva, cons
   for (uint32_t i = threadIdx.x; i < rope_dim / 2; i += kThreads) rope_pair(in + latent, rope_out, i, pos[t], freqs);
 }
 
-// the per-head matvecs' table (mv_group_tok's): entry e = token t, head h (e = t heads + h) - head h's matrix,
-// one row of x and of y each
-__global__ void head_table_kernel(const uint8_t* base, uint64_t head_bytes, uint32_t heads, uint32_t n,
-                                  const void** w, int32_t* cnt, int32_t* xrow) {
-  const uint32_t e = blockIdx.x * kThreads + threadIdx.x;
-  if (e >= n) return;
-  w[e] = base + (uint64_t) (e % heads) * head_bytes, cnt[e] = 1, xrow[e] = (int32_t) e;
+// per-head Q8_0 matvec reading each head's matrix ONCE across NT tokens (1..MV_MAX_TOKENS), eliminating the
+// head_table_kernel launch and the n_tok-fold redundant reads of k_b / v_b; bit-exact with mv::rows_of
+template <int NT, int R, int U>
+__global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_kernel(
+    const uint8_t* __restrict__ base, uint64_t head_bytes, uint32_t rows, uint32_t cols, const float* __restrict__ x,
+    uint32_t xh, uint32_t xs, float* __restrict__ y, uint32_t yh, uint32_t ys) {
+  const uint32_t h = blockIdx.y;
+  mv::rows_of<quant::kQ8_0, NT, R, U>(base + (uint64_t) h * head_bytes, rows, cols, x + (uint64_t) h * xh, xs,
+                                      y + (uint64_t) h * yh, ys);
+}
+
+template <int NT>
+bool launch_heads_mv(const uint8_t* base, uint64_t head_bytes, uint32_t heads, uint32_t rows, uint32_t cols,
+                     const float* x, uint32_t xh, uint32_t xs, float* y, uint32_t yh, uint32_t ys, hipStream_t s) {
+  constexpr int R = NT > 4 ? 2 : 1;
+  constexpr uint32_t per_block = mv::kWavesPerBlock * R;
+  heads_mv_kernel<NT, R, 1><<<dim3((rows + per_block - 1) / per_block, heads), mv::kWave * mv::kWavesPerBlock, 0, s>>>(
+      base, head_bytes, rows, cols, x, xh, xs, y, yh, ys);
+  return ok();
+}
+
+template <uint32_t N>
+struct KvBatch {
+  Hy4KvRun r[N];
+};
+
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void mla_kv_runs_kernel(KvBatch<N> b, const float* norm_w, uint32_t latent,
+                                                               uint32_t rope_dim, float eps, const float* freqs,
+                                                               uint32_t slots, bool q8) {
+  __shared__ float lds[kThreads];
+  __shared__ float lat[HY4_MLA_MAX_LATENT];
+  const Hy4KvRun& run = b.r[blockIdx.y];
+  const uint32_t t = blockIdx.x, row = latent + rope_dim;
+  if (t >= run.n_tok) return;
+  const float* in = run.kva + (uint64_t) t * row;
+  const int32_t p = run.pos[t];
+  uint8_t* out = (uint8_t*) run.cache +
+                 (uint64_t) (slots ? (uint32_t) p % slots : (uint32_t) p) * mla_row_bytes(latent, rope_dim, q8);
+  float ss = 0;
+  for (uint32_t d = threadIdx.x; d < latent; d += kThreads) ss = fmaf(in[d], in[d], ss);
+  ss = block_sum<kThreads>(ss, lds);
+  const float r = 1.0f / sqrtf(ss / (float) latent + eps);
+  float* rope_out = (float*) (out + (q8 ? (uint64_t) latent / 32 * 34 : (uint64_t) latent * 4));
+  if (!q8) {
+    for (uint32_t d = threadIdx.x; d < latent; d += kThreads) ((float*) out)[d] = norm_w[d] * (in[d] * r);
+  } else {
+    for (uint32_t d = threadIdx.x; d < latent; d += kThreads) lat[d] = norm_w[d] * (in[d] * r);
+    __syncthreads();
+    for (uint32_t bl = threadIdx.x; bl < latent / 32; bl += kThreads) {
+      float amax = 0;
+      for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(lat[bl * 32 + i]));
+      const float dd = amax / 127.0f, id = dd != 0.0f ? 1.0f / dd : 0.0f;
+      uint8_t* blk = out + (uint64_t) bl * 34;
+      const __half h = __float2half(dd);
+      *(__half*) blk = h;
+      for (int i = 0; i < 32; i++) blk[2 + i] = (uint8_t) (int8_t) roundf(lat[bl * 32 + i] * id);
+    }
+  }
+  for (uint32_t i = threadIdx.x; i < rope_dim / 2; i += kThreads) rope_pair(in + latent, rope_out, i, p, freqs);
+}
+
+template <uint32_t N>
+bool launch_mla_kv_n(const Hy4KvRun* runs, uint32_t m, const float* norm_w, uint32_t latent, uint32_t rope_dim,
+                     float eps, const float* freqs, uint32_t slots, bool q8, hipStream_t s) {
+  KvBatch<N> b{};
+  uint32_t max_tok = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
+  }
+  mla_kv_runs_kernel<N><<<dim3(max_tok, m), kThreads, 0, s>>>(b, norm_w, latent, rope_dim, eps, freqs, slots, q8);
+  return ok();
 }
 
 // each head's rope part of q (its last rope_dim) roped at pos[t] into qa's (its last rope_dim)
@@ -703,6 +770,229 @@ __global__ __launch_bounds__(kThreads) void ix_wide_write_kernel(const float* sc
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) out[want] = (int32_t) own, n_sel[t] = (int32_t) top;
 }
+
+template <uint32_t N>
+struct RowsAtBatch {
+  Hy4RowsAtRun r[N];
+};
+
+template <uint32_t N>
+__global__ void rows_at_runs_kernel(RowsAtBatch<N> b, uint32_t len, uint32_t slots) {
+  const Hy4RowsAtRun& run = b.r[blockIdx.z];
+  const uint32_t t = blockIdx.y;
+  if (t >= run.n_tok) return;
+  const uint64_t r = slots ? (uint32_t) run.pos[t] % slots : (uint32_t) run.pos[t];
+  for (uint32_t i = blockIdx.x * kThreads + threadIdx.x; i < len; i += gridDim.x * kThreads)
+    run.dst[r * len + i] = run.src[(uint64_t) t * len + i];
+}
+
+template <uint32_t N>
+bool launch_rows_at_n(const Hy4RowsAtRun* runs, uint32_t m, uint32_t len, uint32_t slots, hipStream_t s) {
+  RowsAtBatch<N> b{};
+  uint32_t max_tok = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
+  }
+  const uint32_t bx = (len + kThreads - 1) / kThreads;
+  rows_at_runs_kernel<N><<<dim3(bx < 64 ? bx : 64, max_tok, m), kThreads, 0, s>>>(b, len, slots);
+  return ok();
+}
+
+template <uint32_t N>
+struct IxPoolBatch {
+  Hy4IxPoolRun r[N];
+};
+
+template <uint32_t N>
+__global__ __launch_bounds__(kIxDim) void ix_pool_at_runs_kernel(IxPoolBatch<N> b, uint32_t slots,
+                                                                 const uint8_t* w_value, const uint8_t* w_gate,
+                                                                 const float* ape, const float* norm_w, uint32_t dim,
+                                                                 uint32_t pool, uint32_t rope_dim, float eps,
+                                                                 const float* freqs) {
+  __shared__ float ks[kIxPoolMax][kIxDim], out[kIxDim], lds[kIxDim];
+  const Hy4IxPoolRun& run = b.r[blockIdx.y];
+  if (blockIdx.x >= run.n_tok) return;
+  const int32_t p = run.pos[blockIdx.x];
+  if (((uint32_t) p + 1) % pool) return;
+  const uint32_t g = (uint32_t) p / pool, i = threadIdx.x;
+  const bool live = i < dim;
+  for (uint32_t s = 0; s < pool; s++) {
+    const uint64_t pp = (uint64_t) g * pool + s;
+    ks[s][i] = live ? run.keys[(slots ? pp % slots : pp) * dim + i] : 0.0f;
+  }
+  __syncthreads();
+  float v[kIxPoolMax], gt[kIxPoolMax], m = -INFINITY;
+  const uint64_t row_bytes = dim / kQ8Block * kQ8Bytes;
+  for (uint32_t s = 0; live && s < pool; s++) {
+    float av = 0, ag = 0;
+    for (uint32_t j = 0; j < dim; j++) {
+      av = fmaf(q8_value(w_value + i * row_bytes, j), ks[s][j], av);
+      ag = fmaf(q8_value(w_gate + i * row_bytes, j), ks[s][j], ag);
+    }
+    v[s] = av, gt[s] = ag + ape[(uint64_t) s * dim + i];
+    m = fmaxf(m, gt[s]);
+  }
+  float z = 0, x = 0;
+  for (uint32_t s = 0; live && s < pool; s++) z += (gt[s] = expf(gt[s] - m));
+  for (uint32_t s = 0; live && s < pool; s++) x += v[s] * (gt[s] / z);
+  const float ss = block_sum<kIxDim>(live ? x * x : 0.0f, lds);
+  const float r = 1.0f / sqrtf(ss / (float) dim + eps);
+  __shared__ float roped[kIxDim];
+  if (live) out[i] = roped[i] = norm_w[i] * (x * r);
+  __syncthreads();
+  if (freqs && i < rope_dim / 2) rope_pair(out + dim - rope_dim, roped + dim - rope_dim, i, (int32_t) (g * pool), freqs);
+  __syncthreads();
+  if (live) run.groups[(uint64_t) g * dim + i] = roped[i];
+}
+
+template <uint32_t N>
+bool launch_ix_pool_at_n(const Hy4IxPoolRun* runs, uint32_t m, uint32_t slots, const void* w_value, const void* w_gate,
+                         const float* ape, const float* norm_w, uint32_t dim, uint32_t pool, uint32_t rope_dim,
+                         float eps, const float* freqs, hipStream_t s) {
+  IxPoolBatch<N> b{};
+  uint32_t max_tok = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
+  }
+  ix_pool_at_runs_kernel<N><<<dim3(max_tok, m), kIxDim, 0, s>>>(
+      b, slots, (const uint8_t*) w_value, (const uint8_t*) w_gate, ape, norm_w, dim, pool, rope_dim, eps, freqs);
+  return ok();
+}
+
+struct IxSelItem {
+  Hy4IxSelectRun r;
+  uint64_t score_off;
+};
+
+template <uint32_t N>
+struct IxSelBatch {
+  IxSelItem r[N];
+};
+
+// batched F32 indexer scoring across m runs (blockIdx.y = run): exact ix_score_kernel bit order
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void ix_score_runs_kernel(IxSelBatch<N> b, uint32_t heads, uint32_t dim,
+                                                                 uint32_t pool, uint32_t top, float* scores) {
+  __shared__ __attribute__((aligned(16))) float qs[kIxRow * 16], ks[kIxTile][kIxRow];
+  __shared__ float ws[16], ds[kIxTile][16];
+  const IxSelItem& item = b.r[blockIdx.y];
+  const Hy4IxSelectRun& run = item.r;
+  const uint32_t g0 = blockIdx.x * kIxTile;
+  uint32_t most = 0;
+  for (uint32_t t = 0; t < run.n_tok; t++) {
+    const uint32_t own = (uint32_t) run.pos[t] / pool;
+    if (own >= top && own > most) most = own;
+  }
+  if (g0 >= most) return;
+  const uint32_t nk = most - g0 < kIxTile ? most - g0 : kIxTile;
+  for (uint32_t i = threadIdx.x; i < nk * dim; i += kThreads)
+    ks[i / dim][i % dim] = run.groups[(uint64_t) (g0 + i / dim) * dim + i % dim];
+  float* sc_base = scores + item.score_off;
+  for (uint32_t t = 0; t < run.n_tok; t++) {
+    const uint32_t own = (uint32_t) run.pos[t] / pool;
+    if (own < top || g0 >= own) continue;
+    const uint32_t n = own - g0 < kIxTile ? own - g0 : kIxTile;
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < heads * dim; i += kThreads)
+      qs[i / dim * kIxRow + i % dim] = run.q[(uint64_t) t * heads * dim + i];
+    for (uint32_t h = threadIdx.x; h < heads; h += kThreads) ws[h] = run.w[(uint64_t) t * heads + h];
+    __syncthreads();
+    for (uint32_t e = threadIdx.x; e < n * heads; e += kThreads) {
+      const uint32_t gl = e / heads, h = e % heads;
+      float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+      const float4 *qh = (const float4*) (qs + h * kIxRow), *kg = (const float4*) ks[gl];
+      for (uint32_t i = 0; i < dim / 4; i++) {
+        const float4 a = qh[i], bb = kg[i];
+        d0 = fmaf(a.x, bb.x, d0), d1 = fmaf(a.y, bb.y, d1), d2 = fmaf(a.z, bb.z, d2), d3 = fmaf(a.w, bb.w, d3);
+      }
+      ds[gl][h] = (d0 + d1) + (d2 + d3);
+    }
+    __syncthreads();
+    if (threadIdx.x < n) {
+      float sc = 0;
+      for (uint32_t h = 0; h < heads; h++) sc = fmaf(ws[h], fmaxf(ds[threadIdx.x][h], 0.0f), sc);
+      sc_base[(uint64_t) t * run.max_groups + g0 + threadIdx.x] = sc;
+    }
+  }
+}
+
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void ix_select_runs_kernel(IxSelBatch<N> b, uint32_t pool, uint32_t top,
+                                                                  const float* scores) {
+  __shared__ uint32_t lds[kThreads];
+  const IxSelItem& item = b.r[blockIdx.y];
+  const Hy4IxSelectRun& run = item.r;
+  const uint32_t t = blockIdx.x;
+  if (t >= run.n_tok) return;
+  const uint32_t own = (uint32_t) run.pos[t] / pool;
+  int32_t* out = run.sel + (uint64_t) t * top;
+  if (own < top) {
+    for (uint32_t g = threadIdx.x; g <= own; g += kThreads) out[g] = (int32_t) g;
+    if (threadIdx.x == 0) run.n_sel[t] = (int32_t) own + 1;
+    return;
+  }
+  const float* sc = scores + item.score_off + (uint64_t) t * run.max_groups;
+  __syncthreads();
+  const uint32_t want = top - 1;
+  __shared__ uint32_t hist[256], st_prefix, st_need;
+  if (threadIdx.x == 0) st_prefix = 0, st_need = want;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (uint32_t bi = threadIdx.x; bi < 256; bi += kThreads) hist[bi] = 0;
+    __syncthreads();
+    const uint32_t pre = st_prefix, mask = shift == 24 ? 0u : ~0u << (shift + 8);
+    for (uint32_t g = threadIdx.x; g < own; g += kThreads) {
+      const uint32_t k = order_key(sc[g]);
+      if ((k & mask) == (pre & mask)) atomicAdd(&hist[(k >> shift) & 255], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t acc = 0, bi = 255;
+      for (;; bi--) {
+        if (acc + hist[bi] >= st_need || bi == 0) break;
+        acc += hist[bi];
+      }
+      st_prefix = pre | bi << shift, st_need -= acc;
+    }
+    __syncthreads();
+  }
+  const uint32_t prefix = st_prefix;
+  uint32_t over = 0;
+  {
+    uint32_t c = 0;
+    for (uint32_t g = threadIdx.x; g < own; g += kThreads) c += order_key(sc[g]) > prefix;
+    block_scan(c, lds, &over);
+  }
+  const uint32_t ties = want - over;
+  uint32_t written = 0, tied = 0;
+  for (uint32_t g0 = 0; g0 < own; g0 += kThreads) {
+    const uint32_t g = g0 + threadIdx.x;
+    const uint32_t key = g < own ? order_key(sc[g]) : 0;
+    const uint32_t eq = g < own && key == prefix;
+    uint32_t eq_total = 0, take_total = 0;
+    const uint32_t eq_before = block_scan(eq, lds, &eq_total);
+    const uint32_t take = g < own && (key > prefix || (eq && tied + eq_before < ties));
+    const uint32_t at = block_scan(take, lds, &take_total);
+    if (take) out[written + at] = (int32_t) g;
+    written += take_total, tied += eq_total;
+  }
+  if (threadIdx.x == 0) out[want] = (int32_t) own, run.n_sel[t] = (int32_t) top;
+}
+
+template <uint32_t N>
+bool launch_ix_select_n(const IxSelItem* items, uint32_t m, uint32_t max_tok, uint32_t max_groups_scored,
+                        uint32_t heads, uint32_t dim, uint32_t pool, uint32_t top, float* scores, hipStream_t s) {
+  IxSelBatch<N> b{};
+  for (uint32_t i = 0; i < m; i++) b.r[i] = items[i];
+  if (max_groups_scored > 0) {
+    ix_score_runs_kernel<N><<<dim3((max_groups_scored + kIxTile - 1) / kIxTile, m), kThreads, 0, s>>>(
+        b, heads, dim, pool, top, scores);
+    if (!ok()) return false;
+  }
+  ix_select_runs_kernel<N><<<dim3(max_tok, m), kThreads, 0, s>>>(b, pool, top, scores);
+  return ok();
+}
 }  // namespace
 
 extern "C" uint64_t hy4_hc_scratch(uint32_t n_tok) { return (uint64_t) n_tok * (2 * HY4_HC_MAX + 1) * kHcParts; }
@@ -771,28 +1061,57 @@ extern "C" bool hy4_mla_kv(const float* kva, const float* norm_w, uint32_t laten
   return ok();
 }
 
-/* the table's entries, chunked under mv_group_tok's most */
+extern "C" bool hy4_mla_kv_runs(const Hy4KvRun* runs, uint32_t n_runs, const float* norm_w, uint32_t latent,
+                                uint32_t rope_dim, float eps, const float* freqs, uint32_t slots, bool q8,
+                                void* stream) {
+  if (!runs || !n_runs || !norm_w || !freqs || !latent || latent > HY4_MLA_MAX_LATENT || !rope_dim || rope_dim % 2 ||
+      (q8 && latent % 32))
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].kva || !runs[i].pos || !runs[i].cache || !runs[i].n_tok) return false;
+  if (n_runs == 1)
+    return hy4_mla_kv(runs[0].kva, norm_w, latent, rope_dim, eps, freqs, runs[0].pos, runs[0].n_tok, runs[0].cache,
+                      slots, q8, stream);
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += HY4_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < HY4_RUNS_MAX ? n_runs - r0 : HY4_RUNS_MAX;
+    const bool ok_l = m == 1   ? hy4_mla_kv(runs[r0].kva, norm_w, latent, rope_dim, eps, freqs, runs[r0].pos,
+                                            runs[r0].n_tok, runs[r0].cache, slots, q8, stream)
+                      : m <= 8 ? launch_mla_kv_n<8>(runs + r0, m, norm_w, latent, rope_dim, eps, freqs, slots, q8, s)
+                               : launch_mla_kv_n<HY4_RUNS_MAX>(runs + r0, m, norm_w, latent, rope_dim, eps, freqs,
+                                                               slots, q8, s);
+    if (!ok_l) return false;
+  }
+  return true;
+}
+
+/* per-head Q8_0 matvec: chunked in steps of MV_MAX_TOKENS (8) so each head's weights are read ONCE per 8 tokens */
 static bool heads_mv(const void* base, uint64_t head_bytes, uint32_t heads, uint32_t n_tok, uint32_t rows,
-                     uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys, const void** w, int32_t* cnt,
-                     int32_t* xrow, hipStream_t s) {
-  const uint32_t n = heads * n_tok;
-  head_table_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, s>>>((const uint8_t*) base, head_bytes, heads, n, w,
-                                                                       cnt, xrow);
-  if (!ok()) return false;
-  for (uint32_t e = 0; e < n; e += MV_MAX_GROUP)
-    if (!mv_group_tok(QTYPE_Q8_0, w + e, cnt + e, xrow + e, n - e < MV_MAX_GROUP ? n - e : MV_MAX_GROUP, 1, rows, cols,
-                      x, xs, y, ys, s))
-      return false;
+                     uint32_t cols, const float* x, uint32_t xh, float* y, uint32_t yh, hipStream_t s) {
+  const uint32_t xs = heads * xh, ys = heads * yh;
+  for (uint32_t t0 = 0; t0 < n_tok; t0 += MV_MAX_TOKENS) {
+    const uint32_t nt = n_tok - t0 < MV_MAX_TOKENS ? n_tok - t0 : MV_MAX_TOKENS;
+    const float* xt = x + (uint64_t) t0 * xs;
+    float* yt = y + (uint64_t) t0 * ys;
+    bool ok_l = false;
+    switch (nt) {
+      case 1: ok_l = launch_heads_mv<1>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 2: ok_l = launch_heads_mv<2>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 3: ok_l = launch_heads_mv<3>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 4: ok_l = launch_heads_mv<4>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 5: ok_l = launch_heads_mv<5>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 6: ok_l = launch_heads_mv<6>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 7: ok_l = launch_heads_mv<7>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      case 8: ok_l = launch_heads_mv<8>((const uint8_t*) base, head_bytes, heads, rows, cols, xt, xh, xs, yt, yh, ys, s); break;
+      default: return false;
+    }
+    if (!ok_l) return false;
+  }
   return true;
 }
 
 extern "C" uint64_t hy4_mla_table_bytes(uint32_t n_tok, uint32_t heads) {
   return (uint64_t) n_tok * heads * (sizeof(void*) + 2 * sizeof(int32_t));
-}
-
-static void table_of(void* table, uint32_t n_tok, uint32_t heads, const void*** w, int32_t** cnt, int32_t** xrow) {
-  const uint64_t n = (uint64_t) n_tok * heads;
-  *w = (const void**) table, *cnt = (int32_t*) ((char*) table + n * sizeof(void*)), *xrow = *cnt + n;
 }
 
 extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint32_t nope, uint32_t latent,
@@ -802,12 +1121,8 @@ extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint3
       rope_dim % 2 || (nope + rope_dim) % 8 || !n_tok)
     return false;
   const hipStream_t s = st(stream);
-  const void** w;
-  int32_t *cnt, *xrow;
-  table_of(table, n_tok, heads, &w, &cnt, &xrow);
   const uint32_t qk = nope + rope_dim, row = latent + rope_dim;
-  if (!heads_mv(k_b, (uint64_t) latent * nope / kQ8Block * kQ8Bytes, heads, n_tok, latent, nope, q, qk, qa, row, w,
-                cnt, xrow, s))
+  if (!heads_mv(k_b, (uint64_t) latent * nope / kQ8Block * kQ8Bytes, heads, n_tok, latent, nope, q, qk, qa, row, s))
     return false;
   q_rope_kernel<<<dim3(heads, n_tok), 64, 0, s>>>(q, heads, qk, row, rope_dim, freqs, pos, qa);
   return ok();
@@ -819,11 +1134,8 @@ extern "C" bool hy4_mla_out(const float* o_lat, const void* v_b, const float* ga
       v_dim % 8 || !n_tok)
     return false;
   const hipStream_t s = st(stream);
-  const void** w;
-  int32_t *cnt, *xrow;
-  table_of(table, n_tok, heads, &w, &cnt, &xrow);
   if (!heads_mv(v_b, (uint64_t) v_dim * latent / kQ8Block * kQ8Bytes, heads, n_tok, v_dim, latent, o_lat, latent, out,
-                v_dim, w, cnt, xrow, s))
+                v_dim, s))
     return false;
   const uint64_t n = (uint64_t) n_tok * heads * v_dim;
   gate_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, s>>>(out, gate, n);
@@ -853,6 +1165,31 @@ extern "C" bool hy4_ix_pool_at(const float* keys, uint32_t slots, const void* w_
   return ok();
 }
 
+extern "C" bool hy4_ix_pool_at_runs(const Hy4IxPoolRun* runs, uint32_t n_runs, uint32_t slots, const void* w_value,
+                                    const void* w_gate, const float* ape, const float* norm_w, uint32_t dim,
+                                    uint32_t pool, uint32_t rope_dim, float eps, const float* freqs, void* stream) {
+  if (!runs || !n_runs || !w_value || !w_gate || !ape || !norm_w || !dim || dim > kIxDim || dim % kQ8Block || !pool ||
+      pool > kIxPoolMax || rope_dim % 2 || rope_dim > dim || (slots && (slots < pool || slots % pool)))
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].keys || !runs[i].pos || !runs[i].groups || !runs[i].n_tok) return false;
+  if (n_runs == 1)
+    return hy4_ix_pool_at(runs[0].keys, slots, w_value, w_gate, ape, norm_w, dim, pool, rope_dim, eps, freqs,
+                          runs[0].pos, runs[0].n_tok, runs[0].groups, stream);
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += HY4_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < HY4_RUNS_MAX ? n_runs - r0 : HY4_RUNS_MAX;
+    const bool ok_l = m == 1   ? hy4_ix_pool_at(runs[r0].keys, slots, w_value, w_gate, ape, norm_w, dim, pool, rope_dim,
+                                                eps, freqs, runs[r0].pos, runs[r0].n_tok, runs[r0].groups, stream)
+                      : m <= 8 ? launch_ix_pool_at_n<8>(runs + r0, m, slots, w_value, w_gate, ape, norm_w, dim, pool,
+                                                        rope_dim, eps, freqs, s)
+                               : launch_ix_pool_at_n<HY4_RUNS_MAX>(runs + r0, m, slots, w_value, w_gate, ape, norm_w,
+                                                                   dim, pool, rope_dim, eps, freqs, s);
+    if (!ok_l) return false;
+  }
+  return true;
+}
+
 __global__ void rows_at_kernel(float* dst, const float* src, const int32_t* pos, uint32_t len, uint32_t slots) {
   const uint32_t t = blockIdx.y;
   const uint64_t r = slots ? (uint32_t) pos[t] % slots : (uint32_t) pos[t];
@@ -866,6 +1203,23 @@ extern "C" bool hy4_rows_at(float* dst, const float* src, const int32_t* pos, ui
   const uint32_t bx = (len + kThreads - 1) / kThreads;
   rows_at_kernel<<<dim3(bx < 64 ? bx : 64, n), kThreads, 0, st(stream)>>>(dst, src, pos, len, slots);
   return ok();
+}
+
+extern "C" bool hy4_rows_at_runs(const Hy4RowsAtRun* runs, uint32_t n_runs, uint32_t len, uint32_t slots,
+                                 void* stream) {
+  if (!runs || !n_runs || !len) return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].dst || !runs[i].src || !runs[i].pos || !runs[i].n_tok) return false;
+  if (n_runs == 1) return hy4_rows_at(runs[0].dst, runs[0].src, runs[0].pos, runs[0].n_tok, len, slots, stream);
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += HY4_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < HY4_RUNS_MAX ? n_runs - r0 : HY4_RUNS_MAX;
+    const bool ok_l = m == 1   ? hy4_rows_at(runs[r0].dst, runs[r0].src, runs[r0].pos, runs[r0].n_tok, len, slots, stream)
+                      : m <= 8 ? launch_rows_at_n<8>(runs + r0, m, len, slots, s)
+                               : launch_rows_at_n<HY4_RUNS_MAX>(runs + r0, m, len, slots, s);
+    if (!ok_l) return false;
+  }
+  return true;
 }
 
 extern "C" bool hy4_ix_query(float* q, float* w, uint32_t heads, uint32_t dim, uint32_t rope_dim, const float* freqs,
@@ -926,6 +1280,58 @@ extern "C" bool hy4_ix_select(const float* q, const float* w, const float* group
   return ok();
 }
 
+extern "C" bool hy4_ix_select_runs(const Hy4IxSelectRun* runs, uint32_t n_runs, uint32_t heads, uint32_t dim,
+                                   uint32_t pool, uint32_t top, float* scores, uint64_t score_floats, bool read,
+                                   void* spread_scratch, void* stream) {
+  if (!runs || !n_runs || !scores || !heads || heads > 16 || !dim || dim > kIxDim || !pool || top < 2) return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].q || !runs[i].w || !runs[i].groups || !runs[i].pos || !runs[i].sel || !runs[i].n_sel ||
+        !runs[i].n_tok || !runs[i].max_groups)
+      return false;
+  if (n_runs == 1 || read) {
+    for (uint32_t i = 0; i < n_runs; i++)
+      if (!hy4_ix_select(runs[i].q, runs[i].w, runs[i].groups, heads, dim, pool, top, runs[i].pos, runs[i].n_tok,
+                         runs[i].max_groups, scores, runs[i].sel, runs[i].n_sel, read, spread_scratch, stream))
+        return false;
+    return true;
+  }
+  const hipStream_t s = st(stream);
+  constexpr uint32_t kMaxBatchedGroups = 16384;
+  uint32_t i = 0;
+  while (i < n_runs) {
+    IxSelItem items[HY4_RUNS_MAX];
+    uint32_t m = 0, max_tok = 0, max_groups_scored = 0;
+    uint64_t used = 0;
+    while (i < n_runs && m < HY4_RUNS_MAX && runs[i].max_groups <= kMaxBatchedGroups) {
+      const bool needs_score = runs[i].max_groups >= top;
+      const uint64_t need = needs_score ? (uint64_t) runs[i].n_tok * runs[i].max_groups : 0;
+      if (need > score_floats) break;
+      if (m > 0 && used + need > score_floats) break;
+      items[m] = {runs[i], used};
+      used += need;
+      if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+      if (needs_score && runs[i].max_groups > max_groups_scored) max_groups_scored = runs[i].max_groups;
+      m++, i++;
+    }
+    if (m == 0) {
+      if (!hy4_ix_select(runs[i].q, runs[i].w, runs[i].groups, heads, dim, pool, top, runs[i].pos, runs[i].n_tok,
+                         runs[i].max_groups, scores, runs[i].sel, runs[i].n_sel, read, spread_scratch, stream))
+        return false;
+      i++;
+      continue;
+    }
+    const bool ok_l = m == 1   ? hy4_ix_select(items[0].r.q, items[0].r.w, items[0].r.groups, heads, dim, pool, top,
+                                               items[0].r.pos, items[0].r.n_tok, items[0].r.max_groups, scores,
+                                               items[0].r.sel, items[0].r.n_sel, read, spread_scratch, stream)
+                      : m <= 8 ? launch_ix_select_n<8>(items, m, max_tok, max_groups_scored, heads, dim, pool, top,
+                                                       scores, s)
+                               : launch_ix_select_n<HY4_RUNS_MAX>(items, m, max_tok, max_groups_scored, heads, dim,
+                                                                  pool, top, scores, s);
+    if (!ok_l) return false;
+  }
+  return true;
+}
+
 extern "C" bool hy4_mla_qrope(const float* q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim,
                               const float* freqs, const int32_t* pos, uint32_t n_tok, float* qa, void* stream) {
   if (!q || !freqs || !pos || !qa || !heads || !n_tok || !rope_dim || rope_dim % 2 || rope_dim > qk || rope_dim > row)
@@ -964,25 +1370,69 @@ extern "C" bool hy4_dfly_sel(const int32_t* snap, const int32_t* snap_n, int32_t
   return ok();
 }
 
+struct DflySelBatch {
+  Hy4DflySelRun r[HY4_RUNS_MAX];
+};
+__global__ void dfly_sel_runs_kernel(DflySelBatch b, uint32_t pool, uint32_t rows, uint32_t cap) {
+  const uint32_t j = threadIdx.x;
+  if (j >= rows) return;
+  const Hy4DflySelRun& run = b.r[blockIdx.x];
+  const int32_t n = *run.snap_n, own = (run.anchor - 1) / (int32_t) pool,
+                last = (run.anchor + (int32_t) j) / (int32_t) pool;
+  int32_t* out = run.sel + (uint64_t) j * cap;
+  for (int32_t i = 0; i < n; i++) out[i] = run.snap[i];
+  int32_t k = n;
+  for (int32_t g = own + 1; g <= last; g++) out[k++] = g;
+  run.n_sel[j] = k;
+}
+
+extern "C" bool hy4_dfly_sel_runs(const Hy4DflySelRun* runs, uint32_t n_runs, uint32_t pool, uint32_t top,
+                                  uint32_t rows, uint32_t cap, void* stream) {
+  if (!runs || !n_runs || !pool || !rows || rows > HY4_DFLY_MAX_ROWS || cap < top + (rows + pool - 1) / pool + 1)
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].snap || !runs[i].snap_n || runs[i].anchor < 1 || !runs[i].sel || !runs[i].n_sel) return false;
+  if (n_runs == 1)
+    return hy4_dfly_sel(runs[0].snap, runs[0].snap_n, runs[0].anchor, pool, top, rows, cap, runs[0].sel, runs[0].n_sel,
+                        stream);
+  const hipStream_t ss = st(stream);
+  for (uint32_t a = 0; a < n_runs; a += HY4_RUNS_MAX) {
+    const uint32_t c = n_runs - a < HY4_RUNS_MAX ? n_runs - a : HY4_RUNS_MAX;
+    DflySelBatch b{};
+    for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+    dfly_sel_runs_kernel<<<c, 64, 0, ss>>>(b, pool, rows, cap);
+    if (!ok()) return false;
+  }
+  return true;
+}
+
 // a row's greatest logit (the lowest index among equal ones) and its softmax probability: max, then sum exp(x - max)
 // by a fixed tree, p = 1 / sum
 constexpr int kPickThreads = 1024;
 __global__ __launch_bounds__(kPickThreads) void dfly_pick_kernel(const float* x, uint32_t n, int32_t* id, float* p) {
   __shared__ float lds[kPickThreads];
   __shared__ int ldi[kPickThreads];
+  const float* row = x + (uint64_t) blockIdx.x * n;
   float m = -INFINITY;
   int mi = 0;
   for (uint32_t i = threadIdx.x; i < n; i += kPickThreads)
-    if (x[i] > m) m = x[i], mi = (int) i;
+    if (row[i] > m) m = row[i], mi = (int) i;
   const int best = block_argmax<kPickThreads>(&m, mi, lds, ldi);
   float s = 0;
-  for (uint32_t i = threadIdx.x; i < n; i += kPickThreads) s += expf(x[i] - m);
+  for (uint32_t i = threadIdx.x; i < n; i += kPickThreads) s += expf(row[i] - m);
   s = block_sum<kPickThreads>(s, lds);
-  if (threadIdx.x == 0) *id = best, *p = 1.0f / s;
+  if (threadIdx.x == 0) id[blockIdx.x] = best, p[blockIdx.x] = 1.0f / s;
 }
 
 extern "C" bool hy4_dfly_pick(const float* logits, uint32_t n, int32_t* id, float* p, void* stream) {
   if (!logits || !n || !id || !p) return false;
   dfly_pick_kernel<<<1, kPickThreads, 0, st(stream)>>>(logits, n, id, p);
+  return ok();
+}
+
+extern "C" bool hy4_dfly_pick_many(const float* logits, uint32_t n, uint32_t rows, int32_t* id, float* p,
+                                   void* stream) {
+  if (!logits || !n || !rows || !id || !p) return false;
+  dfly_pick_kernel<<<rows, kPickThreads, 0, st(stream)>>>(logits, n, id, p);
   return ok();
 }

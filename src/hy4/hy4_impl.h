@@ -37,6 +37,9 @@ typedef struct Hy4Joint
   {
     uint32_t type, rows, off;
     const void *w;
+    uint32_t n_mem;
+    uint8_t mem[HY4_JOINT_MAX];
+    uint32_t m_rows[HY4_JOINT_MAX];
   } run[HY4_JOINT_MAX];
   uint32_t off[HY4_JOINT_MAX]; /* member k's output offset (members in the builder's order) */
 } Hy4Joint;
@@ -191,8 +194,9 @@ bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_
 bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n);
 /* layer l's blocks on the step's streams */
 bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read);
-/* a joint's launches over a token's x into out (its members at their offsets) */
+/* a joint's launches over a token's x into out (its members at their offsets), or n tokens into each member's buffer */
 bool hy4_joint(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, float *out);
+bool hy4_joint_n(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
 
 /* y = W x for a matrix by its pointer and type (hy4_mat's math) */
 bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t n,

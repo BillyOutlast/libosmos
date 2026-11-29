@@ -129,10 +129,11 @@ __device__ inline fa_h8 kv5_vals(const Kv5Raw& r) {  // (kv8_vals' f16 product: 
 // folded into the running one in order. SPLIT: a block a unit (blockIdx.z, from unit u0), its partial (m, l, o)
 // written to part for the fold - a decode's units in parallel, the prompt's fold's bits
 template <int G, int RT, class KV, bool SPLIT, int W = G * RT>
-__global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, const float* rel, const float* sink,
-                                                     const float* gate, uint32_t n_tok, const KV* k,
-                                                     const KV* v, uint32_t n_keys, uint32_t pos0,
-                                                     const float* rel_proj, float* out, uint32_t u0, float* part) {
+__device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const float* q, const float* rel,
+                                                              const float* sink, const float* gate, uint32_t n_tok,
+                                                              const KV* k, const KV* v, uint32_t n_keys, uint32_t pos0,
+                                                              const float* rel_proj, float* out, uint32_t u0,
+                                                              float* part) {
   // W waves: the prompt's G RT (a row tile's heads); a split decode's as many as its (token, head) rows fill - a wave
   // without rows still holds its registers, so a decode's token runs one wave, not G (more blocks resident)
   static_assert(SPLIT || W == G * RT, "the prompt's waves its row tiles' heads");
@@ -143,11 +144,15 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
   // a one-wave decode over a full layer's Q8 records: its keys straight from each lane's own record into the scores'
   // B fragments (a lane its key's, as LDS would hand them) - no K tile in LDS, so more blocks resident
   constexpr bool kKD = sizeof(KV) == 1 && SPLIT && W == 1;
+  // a split decode at few waves holds large prefetch arrays in registers; keeping Q's f16 in LDS frees 64 VGPRs/lane
+  // and eliminates scratch spills while staying well under 32 KB LDS
+  constexpr bool kQLds = SPLIT && W <= 4;
   __shared__ __attribute__((aligned(32))) _Float16 ks[kKD ? 8 : kStage * kFaRow], vt[kFaHead * kVKey];
   __shared__ __attribute__((aligned(32))) _Float16 ps[W][kFaTile * kFaKey];
+  __shared__ __attribute__((aligned(32))) _Float16 qs[kQLds ? W : 1][kQLds ? kFaTile * kFaRow : 8];
   // a block RT row tiles of 16 tokens; a wave (row tile, query head) - every K / V tile shared by the block's waves
   const uint32_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, half = lane >> 4, col = lane % kFaTile;
-  const uint32_t tb = blockIdx.x * kFaTile * RT, t0 = tb + wave / G * kFaTile, kvh = blockIdx.y, H = a.heads;
+  const uint32_t tb = SPLIT ? 0u : blockIdx.x * kFaTile * RT, t0 = tb + wave / G * kFaTile, kvh = blockIdx.y, H = a.heads;
   const uint32_t h = kvh * G + wave % G, base = n_keys - n_tok;  // token t is key base + t
   // a row's token and query head: the prompt's a wave's head, its rows 16 tokens; a split decode's rows (token, head)
   // pairs, wave w's the w * 16th on (a token's G heads in G rows: one wave for a decode's token, not G of one row each)
@@ -155,20 +160,30 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
   auto rtok = [&](uint32_t r) -> uint32_t { return SPLIT ? (wave * kFaTile + r) / G : t0 + r; };
   auto rhead = [&](uint32_t r) -> uint32_t { return SPLIT ? kvh * G + (wave * kFaTile + r) % G : h; };
   const bool active = !SPLIT || wave * kFaTile < n_tok * G;
-  fa_h16 qa[kFaHead / kFaTile];
+  fa_h16 qa[kQLds ? 1 : kFaHead / kFaTile];
   {
     const uint32_t t = rtok(col);
     const float* qr = q + ((uint64_t) t * H + rhead(col)) * kFaHead;
-    for (int g = 0; g < kFaHead / kFaTile; g++)
-      for (int e = 0; e < kFaTile; e++) qa[g][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
+    if constexpr (kQLds) {
+      if (active) {
+        for (int g = half; g < kFaHead / kFaTile; g += 2) {
+          fa_h16 qg;
+          for (int e = 0; e < kFaTile; e++) qg[e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
+          *(fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile) = qg;
+        }
+      }
+    } else {
+      for (int g = 0; g < kFaHead / kFaTile; g++)
+        for (int e = 0; e < kFaTile; e++) qa[g][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
+    }
   }
   // the running softmax: the sink a logit of its own, its value zero (gm, gl, go); the unit's from nothing (m, l, o)
   float m[8], l[8];
   // the running fold's (gm, gl) a row's in LDS: read at a unit's end alone (every 16 tiles), not 16 registers a lane
   // (a row's 16 lanes the same values; its lane 0 writes) - fewer spills
-  __shared__ float gml[W][kFaTile][2];
-  auto gm = [&](int j) -> float& { return gml[wave][2 * j + half][0]; };
-  auto gl = [&](int j) -> float& { return gml[wave][2 * j + half][1]; };
+  __shared__ float gml[SPLIT ? 1 : W][kFaTile][2];
+  auto gm = [&](int j) -> float& { return gml[SPLIT ? 0 : wave][2 * j + half][0]; };
+  auto gl = [&](int j) -> float& { return gml[SPLIT ? 0 : wave][2 * j + half][1]; };
   // the unit's (m, l, o) in registers; the prompt's running fold's o in its out rows (each lane its own elements: zero
   // first, a unit's end its read and write, the end its division) - not 64 more registers a wave, so fewer spills
   fa_f8 o[kFaHead / kFaTile] = {};
@@ -178,8 +193,11 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
       if (rtok(2 * j + half) < n_tok)
         for (int nt = 0; nt < kFaHead / kFaTile; nt++) out[out_at(rtok(2 * j + half), nt)] = 0.0f;
   for (int j = 0; j < 8; j++) {
-    const uint32_t t = rtok(2 * j + half);
-    gm(j) = t < n_tok ? sink[(uint64_t) t * H + rhead(2 * j + half)] : 0.0f, gl(j) = 1.0f, m[j] = -INFINITY, l[j] = 0.0f;
+    if constexpr (!SPLIT) {
+      const uint32_t t = rtok(2 * j + half);
+      gm(j) = t < n_tok ? sink[(uint64_t) t * H + rhead(2 * j + half)] : 0.0f, gl(j) = 1.0f;
+    }
+    m[j] = -INFINITY, l[j] = 0.0f;
   }
   // the block's key range (its first row tile's lowest to its last's highest); a wave's own rows masked within it
   const uint32_t last = tb + kFaTile * RT - 1 < n_tok - 1 ? tb + kFaTile * RT - 1 : n_tok - 1;
@@ -283,7 +301,12 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
         for (int e = 0; e < kVec; e++) kb16[e] = lo[e], kb16[kVec + e] = hi[e];
       } else
         kb16 = *(const fa_h16*) (ks + (sub * kFaTile + col) * kFaRow + g * kFaTile);
-      sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[g], kb16, sacc);
+      fa_h16 qg;
+      if constexpr (kQLds)
+        qg = *(const fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile);
+      else
+        qg = qa[g];
+      sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qg, kb16, sacc);
     }
     if constexpr (kKD)
       if (kb + kFaTile <= khi) fetch_k(kb + kFaTile);
@@ -319,18 +342,27 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
     const uint32_t tlo = rtok(0), thi = rtok(kFaTile - 1) < n_tok - 1 ? rtok(kFaTile - 1) : n_tok - 1;
     const int64_t c_lo = (int64_t) (base + tlo) - kb, c_last = (int64_t) (base + thi) - kb;
     const int cmin = c_lo > 0 ? (int) c_lo : 0, cmax = c_last < kFaTile - 2 ? (int) c_last : kFaTile - 2;
+    if (cmin <= cmax) {
 #pragma unroll
-    for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
-      for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
-      const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
-      const fa_f8 prev = o[nt];
-      o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv, prev);
-      for (int c = cmin; c <= cmax; c++) {
-        fa_h16 bc = bv;
-        for (int e = c + 1; e < kFaTile; e++) bc[e] = (_Float16) 0.0f;
-        const fa_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bc, prev);
-        for (int j = 0; j < 8; j++)
-          if ((int64_t) (base + rtok(2 * j + half)) == (int64_t) kb + c) o[nt][j] = d[j];
+      for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
+        for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
+        const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
+        const fa_f8 prev = o[nt];
+        o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv, prev);
+        for (int c = cmin; c <= cmax; c++) {
+          fa_h16 bc = bv;
+          for (int e = c + 1; e < kFaTile; e++) bc[e] = (_Float16) 0.0f;
+          const fa_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bc, prev);
+          for (int j = 0; j < 8; j++)
+            if ((int64_t) (base + rtok(2 * j + half)) == (int64_t) kb + c) o[nt][j] = d[j];
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
+        for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
+        const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
+        o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv, o[nt]);
       }
     }
     __builtin_amdgcn_wave_barrier();
@@ -366,23 +398,69 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
   }
 }
 
-// a split decode's units folded in order into the sink's start (fa_kernel's fold): a block a (token, head), a
-// thread a value dim
-__global__ void fa_fold_kernel(const float* part, uint32_t units, uint32_t n_tok, uint32_t H, const float* sink,
-                               const float* gate, float* out, _Float16* x16, int32_t* overflow) {
-  const uint32_t t = blockIdx.x / H, h = blockIdx.x % H, d = threadIdx.x, cols = H * kFaHead;
-  if (t >= n_tok) return mm::x16_put(x16, t, h * kFaHead + d, cols, 0.0f, overflow);  // a pad row of x16's tile
-  float gm = sink[(uint64_t) t * H + h], gl = 1.0f, go = 0.0f;
-  for (uint32_t u = 0; u < units; u++) {
-    const float* pp = part + (((uint64_t) u * n_tok + t) * H + h) * (kFaHead + 2);
+template <int G, int RT, class KV, int W = G * RT>
+__global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, const float* rel, const float* sink,
+                                                    const float* gate, uint32_t n_tok, const KV* k, const KV* v,
+                                                    uint32_t n_keys, uint32_t pos0, const float* rel_proj, float* out) {
+  fa_body<G, RT, KV, false, W>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0, rel_proj, out, 0, nullptr);
+}
+
+template <class KV>
+struct FaRun {
+  const float *q, *rel;
+  const KV *k, *v;
+  float* part;
+  uint32_t n_tok, n_keys, pos0, u0, units;
+};
+
+template <class KV, uint32_t N>
+struct FaBatch {
+  FaRun<KV> r[N];
+};
+
+template <int G, class KV, int W, uint32_t N>
+__global__ __launch_bounds__(W * 32) void fa_split_many_kernel(AttnArgs a, FaBatch<KV, N> b, const float* rel_proj) {
+  const FaRun<KV>& run = b.r[blockIdx.x];
+  if (blockIdx.z >= run.units) return;
+  fa_body<G, 1, KV, true, W>(a, run.q, run.rel, nullptr, nullptr, run.n_tok, run.k, run.v, run.n_keys, run.pos0,
+                             rel_proj, nullptr, run.u0, run.part);
+}
+
+struct FaFoldRun {
+  const float *part, *sink, *gate;
+  float* out;
+  uint32_t units, n_tok, tok0, x16_row0;
+};
+
+template <uint32_t N>
+struct FaFoldBatch {
+  FaFoldRun r[N];
+  uint32_t n_runs, total_tok;
+};
+
+// a split decode's (one or many runs') units folded in order into the sink's start (fa_kernel's fold): a block a
+// (token, head), a thread a value dim; blocks past b.total_tok zero x16's trailing tile pad rows from pad_row0 on
+template <uint32_t N>
+__global__ void fa_fold_many_kernel(FaFoldBatch<N> b, uint32_t H, _Float16* x16, int32_t* overflow, uint32_t pad_row0) {
+  const uint32_t ti = blockIdx.x / H, h = blockIdx.x % H, d = threadIdx.x, cols = H * kFaHead;
+  if (ti >= b.total_tok)
+    return mm::x16_put(x16, pad_row0 + (ti - b.total_tok), h * kFaHead + d, cols, 0.0f, overflow);
+  uint32_t ri = 0;
+  if (b.n_runs > 1)
+    while (ri + 1 < b.n_runs && ti >= b.r[ri + 1].tok0) ri++;
+  const FaFoldRun& run = b.r[ri];
+  const uint32_t t = ti - run.tok0;
+  float gm = run.sink[(uint64_t) t * H + h], gl = 1.0f, go = 0.0f;
+  for (uint32_t u = 0; u < run.units; u++) {
+    const float* pp = run.part + (((uint64_t) u * run.n_tok + t) * H + h) * (kFaHead + 2);
     float ca, cb;
     fa_fold_coef(gm, gl, pp[0], pp[1], ca, cb);
     go = go * ca + pp[2 + d] * cb;
   }
   const uint64_t i = ((uint64_t) t * H + h) * kFaHead + d;
-  const float o = go / gl * (gate ? sigmoid(gate[i]) : 1.0f);
-  out[i] = o;
-  if (x16) mm::x16_put(x16, t, h * kFaHead + d, cols, o, overflow);
+  const float o = go / gl * (run.gate ? sigmoid(run.gate[i]) : 1.0f);
+  run.out[i] = o;
+  if (x16) mm::x16_put(x16, run.x16_row0 + t, h * kFaHead + d, cols, o, overflow);
 }
 
 }  // namespace attn

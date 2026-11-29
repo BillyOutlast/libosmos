@@ -67,8 +67,9 @@ bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool 
   const uint32_t C = (uint32_t)f->w->geo.n_embd;
   const GgufTensor *t[7] = {L->q, L->gate, L->rel, L->k, L->v, full ? L->k_conv_proj : NULL,
                             full ? L->v_conv_proj : NULL};
-  if (n > MM_BATCH_TOKENS || !batchable(f, t, 7, C))
+  if (n > MM_BATCH_TOKENS || !batchable(f, t, 5, C))
     return false;
+  const bool dyn_batched = !full || batchable(f, t, 7, C);
   void *x16k = apart ? bx16_at(f, 0) : f->x16, *x16v = apart ? bx16_at(f, 1) : f->x16;
   const OpsRmsPart norms[3] = {{aq, q_norm, f->xn, f->x16, C, C, C, 0},
                                {ak, k_norm, f->kn, x16k, C, C, C, 0},
@@ -79,13 +80,20 @@ bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool 
   float *y[7] = {f->q, f->gate, f->rel, f->k, f->v, dyn_k, dyn_v};
   MmPart p[7];
   uint32_t count = 0;
-  for (int i = 0; i < 7; i++)
+  const int lim = dyn_batched ? 7 : 5;
+  for (int i = 0; i < lim; i++)
     if (t[i])
     {
       const uint32_t rows = (uint32_t)t[i]->dims[1];
       p[count++] = (MmPart){w[i], rows, x[i], y[i], rows};
     }
   *ok = *ok && mm_batch(ink2_type(L->q), C, p, count, n, f->st);
+  if (full && !dyn_batched)
+  {
+    const float *xk = apart ? f->kn : f->xn, *xv = apart ? f->vn : f->xn;
+    *ok = *ok && ink2_mat(f, L->k_conv_proj, d->k_conv_proj, xk, n, dyn_k) &&
+          ink2_mat(f, L->v_conv_proj, d->v_conv_proj, xv, n, dyn_v);
+  }
   return true;
 }
 

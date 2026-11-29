@@ -254,17 +254,19 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read)
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)g->ff_exp * (uint32_t)g->n_shexp;
-  /* the matrices on xn: a token's one joint (its outputs in jo_ffn), else each its own */
-  const bool joint = n == 1 && !read;
+  /* the matrices on xn: a token's one joint (its outputs in jo_ffn), n > 1 decode mv_joint straight into each buffer */
+  const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
   const Hy4Joint *J = &f->j_ffn[l];
-  float *logit = joint ? f->jo_ffn + J->off[0] : f->logit_r, *rin = joint ? f->jo_ffn + J->off[1] : f->rin;
-  float *ga = joint ? f->jo_ffn + J->off[2] : f->ga, *up = joint ? f->jo_ffn + J->off[3] : f->up;
+  float *logit = joint1 ? f->jo_ffn + J->off[0] : f->logit_r, *rin = joint1 ? f->jo_ffn + J->off[1] : f->rin;
+  float *ga = joint1 ? f->jo_ffn + J->off[2] : f->ga, *up = joint1 ? f->jo_ffn + J->off[3] : f->up;
+  float *dsts[4] = {logit, rin, ga, up};
   bool on_xn = false;
   double t = f->pf.on > 1 ? hy4_now() : 0;
-  const bool on_x = joint ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
-                          : hy4_mat(f, L->router, E, D, f->xn, n, logit, read) &&
-                                hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
-                                hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
+  const bool on_x = joint1    ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
+                    : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
+                              : hy4_mat(f, L->router, E, D, f->xn, n, logit, read) &&
+                                    hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
+                                    hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
   const int32_t *sidx = f->sidx;
   return on_x && hy4_part_done(f, 15, &t) &&
          ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,

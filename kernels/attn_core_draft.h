@@ -157,6 +157,179 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
   return ok();
 }
 
+// Multi-sequence batched Inkling MTP attention: runs up to kManyMax independent sequences in one part + merge pair,
+// using each sequence's exact span/qpb partitioning for 0-ULP bit-exactness with run().
+constexpr uint32_t kManyMax = 16;
+
+struct MtpItem {
+  const float *q, *kb, *vb;
+  const _Float16 *kr, *vr;
+  float *part, *out;
+  uint32_t n_q, span, spans, qpb, n_qb;
+  int32_t pos0, lo, ctx_from;
+};
+
+template <uint32_t N>
+struct MtpBatch {
+  MtpItem it[N];
+};
+
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void attn_part_many_kernel(MtpBatch<N> b, uint32_t ring_rows, uint32_t heads,
+                                                                  uint32_t kv_heads, uint32_t window, uint32_t max_qb) {
+  __shared__ float qv[kRows][kHead], tile[kTile * kHead], sc[kRows][kTile], scale[kRows];
+  const uint32_t bi = blockIdx.z / max_qb, qb = blockIdx.z % max_qb;
+  const MtpItem& it = b.it[bi];
+  if (blockIdx.y >= it.spans || qb >= it.n_qb) return;
+  const uint32_t g = blockIdx.x, grp = heads / kv_heads, q0 = qb * it.qpb, row = kv_heads * kHead,
+                 rows = (q0 + it.qpb < it.n_q ? it.qpb : it.n_q - q0) * grp;
+  const uint32_t nctx = (uint32_t) (it.pos0 - it.lo), nk = nctx + it.n_q, j0 = blockIdx.y * it.span,
+                 j1 = j0 + it.span < nk ? j0 + it.span : nk;
+  for (uint32_t i = threadIdx.x; i < rows * kHead; i += kThreads) {
+    const uint32_t r = i / kHead, qi = q0 + r / grp, h = g * grp + r % grp;
+    qv[r][i % kHead] = it.q[((uint64_t) qi * heads + h) * kHead + i % kHead];
+  }
+  constexpr uint32_t kPer = kTile * kHead / kThreads;
+  const uint32_t lk = threadIdx.x / (kHead / kPer), ld = threadIdx.x % (kHead / kPer) * kPer;
+  auto stage = [&](const _Float16* ring, const float* blk, uint32_t t0, bool transpose) {
+    const uint32_t j = t0 + lk;
+    float x[kPer];
+    if (j >= j1) {
+      for (uint32_t i = 0; i < kPer; i++) x[i] = 0.0f;
+    } else if (j < nctx) {
+      const _Float16* p = ring + (uint64_t) ((uint32_t) (it.lo + (int32_t) j) % ring_rows) * row + g * kHead + ld;
+      for (uint32_t i = 0; i < kPer; i++) x[i] = (float) p[i];
+    } else {
+      const float* p = blk + (uint64_t) (j - nctx) * row + g * kHead + ld;
+      for (uint32_t i = 0; i < kPer; i++) x[i] = p[i];
+    }
+    for (uint32_t i = 0; i < kPer; i++) tile[transpose ? (ld + i) * kTile + lk : lk * kHead + ld + i] = x[i];
+  };
+  const uint32_t kl = threadIdx.x % kTile, kg = threadIdx.x / kTile;
+  const uint32_t dl = threadIdx.x % kHead, dh = threadIdx.x / kHead;
+  float m = -INFINITY, l = 0.0f, acc[kRows / kValHalves];
+  for (uint32_t k = 0; k < kRows / kValHalves; k++) acc[k] = 0.0f;
+  for (uint32_t t0 = j0; t0 < j1; t0 += kTile) {
+    __syncthreads();
+    stage(it.kr, it.kb, t0, true);
+    __syncthreads();
+    const uint32_t j = t0 + kl;
+    for (uint32_t r = kg; r < rows; r += kKeyGroups) {
+      float dot = 0.0f;
+      for (uint32_t d = 0; d < kHead; d++) dot += qv[r][d] * tile[d * kTile + kl];
+      const int32_t qp = it.pos0 + (int32_t) (q0 + r / grp),
+                    from = window && qp - (int32_t) window + 1 > it.ctx_from ? qp - (int32_t) window + 1 : it.ctx_from;
+      sc[r][kl] = j >= j1 || (j < nctx && it.lo + (int32_t) j < from) ? -INFINITY : dot / sqrtf((float) kHead);
+    }
+    __syncthreads();
+    stage(it.vr, it.vb, t0, false);
+    if (threadIdx.x < rows) {
+      const uint32_t r = threadIdx.x;
+      float tm = m;
+      for (uint32_t i = 0; i < kTile; i++) tm = fmaxf(tm, sc[r][i]);
+      const float a = tm == -INFINITY ? 1.0f : expf(m - tm);
+      float sum = 0.0f;
+      for (uint32_t i = 0; i < kTile; i++) {
+        const float w = sc[r][i] == -INFINITY ? 0.0f : expf(sc[r][i] - tm);
+        sc[r][i] = w, sum += w;
+      }
+      l = l * a + sum, m = tm, scale[r] = a;
+    }
+    __syncthreads();
+    for (uint32_t k = 0, r = dh; r < rows; k++, r += kValHalves) {
+      float o = acc[k] * scale[r];
+      for (uint32_t i = 0; i < kTile; i++) o += sc[r][i] * tile[i * kHead + dl];
+      acc[k] = o;
+    }
+  }
+  for (uint32_t k = 0, r = dh; r < rows; k++, r += kValHalves) {
+    const uint32_t qi = q0 + r / grp, h = g * grp + r % grp;
+    it.part[(((uint64_t) qi * heads + h) * it.spans + blockIdx.y) * (kHead + 2) + 2 + dl] = acc[k];
+  }
+  if (threadIdx.x < rows) {
+    const uint32_t r = threadIdx.x, qi = q0 + r / grp, h = g * grp + r % grp;
+    float* pp = it.part + (((uint64_t) qi * heads + h) * it.spans + blockIdx.y) * (kHead + 2);
+    pp[0] = m, pp[1] = l;
+  }
+}
+
+template <uint32_t N>
+__global__ void attn_merge_many_kernel(MtpBatch<N> b, uint32_t heads) {
+  const MtpItem& it = b.it[blockIdx.y];
+  if (blockIdx.x >= it.n_q * heads) return;
+  const uint32_t d = threadIdx.x;
+  const float* pp = it.part + (uint64_t) blockIdx.x * it.spans * (kHead + 2);
+  float M = -INFINITY;
+  for (uint32_t c = 0; c < it.spans; c++) M = fmaxf(M, pp[c * (kHead + 2)]);
+  float L = 0.0f, O = 0.0f;
+  for (uint32_t c = 0; c < it.spans; c++) {
+    const float m = pp[c * (kHead + 2)];
+    if (m == -INFINITY) continue;
+    const float w = expf(m - M);
+    L += pp[c * (kHead + 2) + 1] * w, O += pp[c * (kHead + 2) + 2 + d] * w;
+  }
+  it.out[(uint64_t) blockIdx.x * kHead + d] = O / L;
+}
+
+template <uint32_t N>
+inline bool launch_many(const MtpItem* items, uint32_t m, uint32_t max_spans, uint32_t max_qb, uint32_t max_nq,
+                        uint32_t ring_rows, uint32_t heads, uint32_t kv_heads, uint32_t window, hipStream_t ss) {
+  MtpBatch<N> b{};
+  for (uint32_t i = 0; i < m; i++) b.it[i] = items[i];
+  attn_part_many_kernel<N><<<dim3(kv_heads, max_spans, max_qb * m), kThreads, 0, ss>>>(
+      b, ring_rows, heads, kv_heads, window, max_qb);
+  if (!ok()) return false;
+  attn_merge_many_kernel<N><<<dim3(max_nq * heads, m), kHead, 0, ss>>>(b, heads);
+  return ok();
+}
+
+inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
+                     uint64_t scratch_bytes_avail, hipStream_t ss) {
+  if (!scratch) return false;
+  const uint64_t per_step = scratch_bytes(d.max_tokens, d.heads, d.kv_heads);
+  const uint32_t cap = per_step ? (uint32_t) (scratch_bytes_avail / per_step) : 0;
+  if (!cap) return false;
+  const uint32_t chunk = cap < kManyMax ? cap : kManyMax;
+  const uint32_t most = (kSpans + d.kv_heads - 1) / d.kv_heads;
+  for (uint32_t a = 0; a < n_steps; a += chunk) {
+    const uint32_t m = n_steps - a < chunk ? n_steps - a : chunk;
+    if (m == 1) {
+      const AttnStep& s = steps[a];
+      if (!run(s.q, s.n_tok, (int32_t) s.pos0, s.keys.own_k, s.keys.own_v, (const uint16_t*) s.keys.k,
+               (const uint16_t*) s.keys.v, d.slots, (int32_t) s.keys.key0, d.heads, d.kv_heads, d.window, scratch,
+               s.out, ss))
+        return false;
+      continue;
+    }
+    MtpItem items[kManyMax];
+    uint32_t max_spans = 0, max_qb = 0, max_nq = 0;
+    for (uint32_t i = 0; i < m; i++) {
+      const AttnStep& s = steps[a + i];
+      const int32_t pos0 = (int32_t) s.pos0, ctx_from = (int32_t) s.keys.key0;
+      if (ctx_from < 0 || ctx_from > pos0 || (uint64_t) (pos0 - ctx_from) > d.slots ||
+          s.n_tok * (d.heads / d.kv_heads) > kRows)
+        return false;
+      const int32_t lo = d.window && pos0 - (int32_t) d.window + 1 > ctx_from ? pos0 - (int32_t) d.window + 1 : ctx_from;
+      const uint32_t nk = (uint32_t) (pos0 - lo) + s.n_tok, tiles = (nk + kTile - 1) / kTile,
+                     per = (tiles + most - 1) / most, spans = (tiles + per - 1) / per;
+      const uint32_t want = (kSpans + d.kv_heads * spans - 1) / (d.kv_heads * spans),
+                     split = want < s.n_tok ? want : s.n_tok, qpb = (s.n_tok + split - 1) / split,
+                     n_qb = (s.n_tok + qpb - 1) / qpb;
+      items[i] = {s.q, s.keys.own_k, s.keys.own_v, (const _Float16*) s.keys.k, (const _Float16*) s.keys.v,
+                  (float*) ((uint8_t*) scratch + (uint64_t) i * per_step), s.out, s.n_tok, per * kTile, spans, qpb,
+                  n_qb, pos0, lo, ctx_from};
+      if (spans > max_spans) max_spans = spans;
+      if (n_qb > max_qb) max_qb = n_qb;
+      if (s.n_tok > max_nq) max_nq = s.n_tok;
+    }
+    const bool r = m <= 8 ? launch_many<8>(items, m, max_spans, max_qb, max_nq, d.slots, d.heads, d.kv_heads, d.window, ss)
+                          : launch_many<kManyMax>(items, m, max_spans, max_qb, max_nq, d.slots, d.heads, d.kv_heads,
+                                                  d.window, ss);
+    if (!r) return false;
+  }
+  return true;
+}
+
 }  // namespace attn_mtp
 
 namespace attn_df {

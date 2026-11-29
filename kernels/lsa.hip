@@ -254,7 +254,229 @@ __global__ __launch_bounds__(LSA_DIM) void index_kernel(const float* __restrict_
   out[(uint64_t) t * LSA_DIM + d] = bf16 ? bf16_round(v) : v;
 }
 
+template <uint32_t N>
+struct IndexBatch {
+  LsaIndexRun r[N];
+};
+
+template <uint32_t N>
+__global__ __launch_bounds__(LSA_DIM) void index_runs_kernel(IndexBatch<N> b, uint32_t row_stride, uint32_t kv_heads,
+                                                             uint32_t group, uint32_t head_dim, LsaDims dims,
+                                                             uint32_t in, const float* __restrict__ W, bool bf16) {
+  __shared__ float x[LSA_IN_MAX];
+  __shared__ double y[LSA_DIM];
+  __shared__ double norm;
+  const LsaIndexRun& run = b.r[blockIdx.y];
+  const uint32_t t = blockIdx.x, d = threadIdx.x;
+  if (t >= run.n) return;
+  const uint32_t n0 = dims.hi0 - dims.lo0, free = n0 + (dims.hi1 - dims.lo1);
+  const float* row = run.src + (uint64_t) t * row_stride;
+  for (uint32_t i = d; i < in; i += LSA_DIM) {
+    const uint32_t h = i / free, j = i % free, dim = j < n0 ? dims.lo0 + j : dims.lo1 + (j - n0);
+    float v = 0.0f;
+    for (uint32_t g = 0; g < group; g++) v += row[(h * group + g) * head_dim + dim];
+    x[i] = v;
+  }
+  __syncthreads();
+  double s = 0.0;
+  for (uint32_t i = 0; i < in; i++) s = __dadd_rn(s, __dmul_rn((double) x[i], (double) W[(uint64_t) i * LSA_DIM + d]));
+  y[d] = s;
+  __syncthreads();
+  if (d == 0) {
+    double n = 0.0;
+    for (int k = 0; k < LSA_DIM; k++) n = __dadd_rn(n, __dmul_rn(y[k], y[k]));
+    n = sqrt(n);
+    norm = n > 1e-12 ? n : 1e-12;
+  }
+  __syncthreads();
+  const float v = (float) (y[d] / norm);
+  run.out[(uint64_t) t * LSA_DIM + d] = bf16 ? bf16_round(v) : v;
+}
+
+template <uint32_t N>
+struct ReadBatch {
+  LsaReadRun r[N];
+};
+
+// exact double-precision bucket scores across m independent LSA reads (blockIdx.y the run)
+template <uint32_t N>
+__global__ __launch_bounds__(LSA_DIM) void scores_runs_kernel(ReadBatch<N> b, uint64_t* __restrict__ keys,
+                                                              uint32_t stride) {
+  __shared__ float tile[LSA_DIM][LSA_DIM + 1];
+  const LsaReadRun& run = b.r[blockIdx.y];
+  uint32_t nb = run.p / LSA_WINDOW * LSA_BUCKETS;
+  nb = nb < run.blocks * LSA_BUCKETS ? nb : run.blocks * LSA_BUCKETS;
+  const uint32_t t = threadIdx.x, b0 = blockIdx.x * LSA_DIM;
+  if (b0 >= nb) return;
+  for (uint32_t i = 0; i < LSA_DIM; i++)
+    tile[i][t] = b0 + i < nb ? run.cent[(uint64_t) (b0 + i) * LSA_DIM + t] : 0.0f;
+  __syncthreads();
+  if (b0 + t >= nb) return;
+  double s = 0.0;
+  for (int d = 0; d < LSA_DIM; d++) s = __dadd_rn(s, __dmul_rn((double) tile[t][d], (double) run.iq[d]));
+  keys[(uint64_t) blockIdx.y * stride + b0 + t] = ordered(s);
+}
+
+// per-token exact 64-bit radix select, bitonic sort, and gather across m independent reads (1 block per read):
+// identical picks, tie-breaking (lowest bucket), order, and output list to lsa_read_gpu / host lsa_read
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void select_runs_kernel(ReadBatch<N> b, const uint64_t* __restrict__ keys,
+                                                               uint32_t stride) {
+  __shared__ uint32_t hist[256], lds[kThreads], sb[kThreads];
+  __shared__ uint64_t sk[kThreads];
+  __shared__ uint64_t s_prefix;
+  __shared__ uint32_t s_want, s_above, s_ties;
+  const LsaReadRun& run = b.r[blockIdx.x];
+  const uint32_t tid = threadIdx.x, p = run.p;
+  const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
+  uint32_t nb = p / LSA_WINDOW * LSA_BUCKETS;
+  nb = nb < run.blocks * LSA_BUCKETS ? nb : run.blocks * LSA_BUCKETS;
+  if (nb == 0) {
+    sb[tid] = UINT32_MAX;
+    __syncthreads();
+  } else {
+    const uint64_t* key = keys + (uint64_t) blockIdx.x * stride;
+    if (nb <= LSA_TOP_P) {
+      const uint32_t b_id = tid < nb ? tid : UINT32_MAX;
+      sb[tid] = b_id, sk[tid] = b_id != UINT32_MAX ? key[b_id] : 0;
+      __syncthreads();
+    } else {
+      if (tid == 0) s_prefix = 0, s_want = LSA_TOP_P;
+      __syncthreads();
+      uint64_t mask = 0;
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        const uint64_t prefix = s_prefix;
+        for (uint32_t i = tid; i < nb; i += kThreads) {
+          const uint64_t k = key[i];
+          if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+          uint32_t above = 0;
+          int bin = 255;
+          for (; bin > 0 && above + hist[bin] < s_want; bin--) above += hist[bin];
+          s_want -= above;
+          s_prefix = prefix | ((uint64_t) bin << shift);
+        }
+        __syncthreads();
+        mask |= 255ull << shift;
+      }
+      const uint64_t thr = s_prefix;
+      const uint32_t ties = s_want, above_n = LSA_TOP_P - ties;
+      if (tid == 0) s_above = 0, s_ties = 0;
+      sb[tid] = UINT32_MAX, sk[tid] = 0;
+      __syncthreads();
+      for (uint32_t base = 0; base < nb; base += kThreads) {
+        const uint32_t b_id = base + tid;
+        const uint64_t k = b_id < nb ? key[b_id] : 0;
+        const bool gt = b_id < nb && k > thr, eq = b_id < nb && k == thr;
+        if (gt) {
+          const uint32_t at = atomicAdd(&s_above, 1u);
+          sb[at] = b_id, sk[at] = k;
+        }
+        uint32_t total = 0;
+        const uint32_t rank = block_scan(eq ? 1u : 0u, lds, &total);
+        const uint32_t taken = s_ties;
+        if (eq && taken + rank < ties) sb[above_n + taken + rank] = b_id, sk[above_n + taken + rank] = k;
+        __syncthreads();
+        if (tid == 0) s_ties = taken + total;
+        __syncthreads();
+      }
+    }
+    for (uint32_t size = 2; size <= kThreads; size <<= 1)
+      for (uint32_t j = size >> 1; j > 0; j >>= 1) {
+        const uint32_t o = tid ^ j;
+        if (o > tid) {
+          const bool up = (tid & size) == 0;
+          const bool empty_t = sb[tid] == UINT32_MAX, empty_o = sb[o] == UINT32_MAX;
+          const bool first = !empty_t && (empty_o || sk[tid] > sk[o] || (sk[tid] == sk[o] && sb[tid] < sb[o]));
+          if (first != up) {
+            const uint64_t k = sk[tid];
+            const uint32_t x = sb[tid];
+            sk[tid] = sk[o], sb[tid] = sb[o], sk[o] = k, sb[o] = x;
+          }
+        }
+        __syncthreads();
+      }
+  }
+  const uint32_t pb = sb[tid];
+  uint32_t mine = 0;
+  if (pb != UINT32_MAX)
+    for (int k = 0; k < LSA_CAP; k++) {
+      const int32_t m = run.members[(uint64_t) pb * LSA_CAP + k];
+      mine += m >= LSA_SINK && (uint32_t) m < win0;
+    }
+  uint32_t total = 0;
+  uint32_t at = block_scan(mine, lds, &total);
+  if (pb != UINT32_MAX)
+    for (int k = 0; k < LSA_CAP && at < LSA_TOP_K; k++) {
+      const int32_t m = run.members[(uint64_t) pb * LSA_CAP + k];
+      if (m >= LSA_SINK && (uint32_t) m < win0) run.out[at++] = (uint32_t) m;
+    }
+  const uint32_t n = total < LSA_TOP_K ? total : LSA_TOP_K;
+  const uint32_t win = p + 1 - win0, sinks = LSA_SINK < win0 ? LSA_SINK : win0 < p + 1 ? win0 : p + 1;
+  for (uint32_t i = tid; i < win; i += kThreads) run.out[n + i] = win0 + i;
+  for (uint32_t i = tid; i < sinks; i += kThreads) run.out[n + win + i] = i;
+  if (tid == 0) *run.n = n + win + sinks;
+}
+
+template <uint32_t N>
+bool launch_index_runs(const LsaIndexRun* runs, uint32_t m, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
+                       uint32_t head_dim, const LsaDims& dims, uint32_t in, const float* W, bool bf16, hipStream_t st) {
+  IndexBatch<N> b{};
+  uint32_t max_n = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n > max_n) max_n = b.r[i].n;
+  }
+  index_runs_kernel<N><<<dim3(max_n, m), LSA_DIM, 0, st>>>(b, row_stride, kv_heads, group, head_dim, dims, in, W, bf16);
+  return launches::ok();
+}
+
+template <uint32_t N>
+bool launch_read_runs(const LsaReadRun* runs, uint32_t m, uint64_t* keys, uint32_t stride, hipStream_t st) {
+  ReadBatch<N> b{};
+  uint32_t max_nb = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    uint32_t nb = b.r[i].p / LSA_WINDOW * LSA_BUCKETS;
+    nb = nb < b.r[i].blocks * LSA_BUCKETS ? nb : b.r[i].blocks * LSA_BUCKETS;
+    if (nb > max_nb) max_nb = nb;
+  }
+  if (max_nb) {
+    scores_runs_kernel<N><<<dim3((max_nb + LSA_DIM - 1) / LSA_DIM, m), LSA_DIM, 0, st>>>(b, keys, stride);
+    if (!launches::ok()) return false;
+  }
+  select_runs_kernel<N><<<m, kThreads, 0, st>>>(b, keys, stride);
+  return launches::ok();
+}
+
 }  // namespace
+
+extern "C" bool lsa_index_runs_gpu(const LsaIndexRun* runs, uint32_t n_runs, uint32_t row_stride, uint32_t kv_heads,
+                                   uint32_t group, uint32_t head_dim, const LsaDims* dims, const float* W, bool bf16,
+                                   void* stream) {
+  if (!runs || !n_runs || !W || !group || !dims || dims->lo0 > dims->hi0 || dims->lo1 > dims->hi1 ||
+      dims->hi0 > head_dim || dims->hi1 > head_dim || (dims->hi1 > dims->lo1 && dims->lo1 < dims->hi0))
+    return false;
+  const uint32_t in = kv_heads * ((dims->hi0 - dims->lo0) + (dims->hi1 - dims->lo1));
+  if (!in || in > LSA_IN_MAX) return false;
+  for (uint32_t r = 0; r < n_runs; r++)
+    if (!runs[r].src || !runs[r].out || !runs[r].n) return false;
+  const hipStream_t st = launches::st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += LSA_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < LSA_RUNS_MAX ? n_runs - r0 : LSA_RUNS_MAX;
+    const bool launched =
+        m == 1   ? launch_index_runs<1>(runs + r0, m, row_stride, kv_heads, group, head_dim, *dims, in, W, bf16, st)
+        : m <= 8 ? launch_index_runs<8>(runs + r0, m, row_stride, kv_heads, group, head_dim, *dims, in, W, bf16, st)
+                 : launch_index_runs<LSA_RUNS_MAX>(runs + r0, m, row_stride, kv_heads, group, head_dim, *dims, in, W,
+                                                   bf16, st);
+    if (!launched) return false;
+  }
+  return true;
+}
 
 extern "C" bool lsa_index_gpu(const float* src, uint32_t n, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
                               uint32_t head_dim, const LsaDims* dims, const float* W, bool bf16, float* out,
@@ -276,6 +498,8 @@ struct LsaScratch {
   uint32_t *hist, *picks, *gt, *eq; /* gt, eq: a chunk's counts, then its offsets */
   Sel* sel;
 };
+
+extern "C" uint64_t* lsa_scratch_keys(LsaScratch* s) { return s ? s->key : nullptr; }
 
 extern "C" LsaScratch* lsa_scratch_create(OsmosLedger* l, uint32_t max_buckets) {
   LsaScratch* s = (LsaScratch*) calloc(1, sizeof *s);
@@ -336,6 +560,28 @@ extern "C" bool lsa_read_gpu(const float* iq, uint32_t p, const float* cent, con
   if (!launches::ok()) return false;
   gather_kernel<<<1, kThreads, 0, st>>>(s->picks, members, p, win0, out, n);
   return launches::ok();
+}
+
+extern "C" bool lsa_read_runs_gpu(const LsaReadRun* runs, uint32_t n_runs, uint64_t* keys_scratch, uint32_t cap,
+                                  uint32_t max_buckets, void* stream) {
+  if (!runs || !n_runs || !keys_scratch || !cap) return false;
+  for (uint32_t r = 0; r < n_runs; r++) {
+    if (!runs[r].iq || !runs[r].out || !runs[r].n) return false;
+    uint32_t nb = runs[r].p / LSA_WINDOW * LSA_BUCKETS;
+    nb = nb < runs[r].blocks * LSA_BUCKETS ? nb : runs[r].blocks * LSA_BUCKETS;
+    if (nb > max_buckets) return false;
+    if (nb && (!runs[r].cent || !runs[r].members)) return false;
+  }
+  const uint32_t step = cap < LSA_RUNS_MAX ? cap : LSA_RUNS_MAX;
+  const hipStream_t st = launches::st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += step) {
+    const uint32_t m = n_runs - r0 < step ? n_runs - r0 : step;
+    const bool launched = m == 1   ? launch_read_runs<1>(runs + r0, m, keys_scratch, max_buckets, st)
+                          : m <= 8 ? launch_read_runs<8>(runs + r0, m, keys_scratch, max_buckets, st)
+                                   : launch_read_runs<LSA_RUNS_MAX>(runs + r0, m, keys_scratch, max_buckets, st);
+    if (!launched) return false;
+  }
+  return true;
 }
 
 // a prompt's reads in a batch (lsa_read_batch_gpu): the scores of a tile of tokens x buckets (F32, dims in order, a

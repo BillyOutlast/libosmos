@@ -20,12 +20,37 @@ typedef struct LsaScratch LsaScratch;
 /* the scratch for reads over at most max_buckets closed buckets */
 LsaScratch *lsa_scratch_create(struct OsmosLedger *l, uint32_t max_buckets); /* its buffers l's (NULL counts nothing) */
 void lsa_scratch_destroy(LsaScratch *s);
+uint64_t *lsa_scratch_keys(LsaScratch *s); /* device buffer of max_buckets uint64_t keys (for lsa_read_runs_gpu) */
+
+#define LSA_RUNS_MAX 16 /* lsa_index_runs_gpu / lsa_read_runs_gpu's most runs in one launch (chunked past it) */
+
+typedef struct LsaIndexRun
+{
+  const float *src;
+  float *out;
+  uint32_t n;
+} LsaIndexRun;
+
+typedef struct LsaReadRun
+{
+  const float *iq;        /* this token's query index [LSA_DIM] */
+  const float *cent;      /* this sequence's closed centroids */
+  const int32_t *members; /* this sequence's closed members */
+  uint32_t p;             /* this token's position */
+  uint32_t blocks;        /* closed blocks available */
+  uint32_t *out;          /* output list [LSA_READ_MAX] */
+  uint32_t *n;            /* output count (device uint32_t) */
+} LsaReadRun;
 
 /* the read at position p over the first `blocks` closed blocks' buckets (device cent [blocks*64 x 64] F32, members
    [blocks*64 x 16]): its positions into out (device, LSA_READ_MAX), their count into *n (device) - queued on the
    stream, never waited for (the radix's choices made on the device) */
 bool lsa_read_gpu(const float *iq, uint32_t p, const float *cent, const int32_t *members, uint32_t blocks,
                   LsaScratch *s, uint32_t *out, uint32_t *n, void *stream);
+/* n_runs independent exact double-precision LSA reads in two launches (scores + per-token select/sort/gather), bit-for-bit
+   identical to lsa_read_gpu / host lsa_read; keys_scratch holds cap * max_buckets uint64_t entries (cap >= 1) */
+bool lsa_read_runs_gpu(const LsaReadRun *runs, uint32_t n_runs, uint64_t *keys_scratch, uint32_t cap,
+                       uint32_t max_buckets, void *stream);
 
 /* a head's position-free dims, the index's input: [lo0, hi0) then [lo1, hi1) - Qwen's past its rotary prefix
    ({rot, head_dim, 0, 0}), LFM3's zero tail ({32, 64, 96, 128}: pairs (i, i + 64) rotated for i < 32) */
@@ -51,6 +76,9 @@ bool lsa_read_batch_gpu(const float *iq, uint32_t n, uint32_t p0, const float *c
                         int32_t *counts, void *stream);
 bool lsa_index_gpu(const float *src, uint32_t n, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
                    uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16, float *out, void *stream);
+bool lsa_index_runs_gpu(const LsaIndexRun *runs, uint32_t n_runs, uint32_t row_stride, uint32_t kv_heads,
+                        uint32_t group, uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16,
+                        void *stream);
 
 #ifdef __cplusplus
 }
