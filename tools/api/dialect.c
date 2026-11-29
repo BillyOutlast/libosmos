@@ -146,6 +146,8 @@ static const Dialect kDialects[] = {
        block's: the rule would refuse a text block's end of turn) */
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
      ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose},
+    {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
+     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose},
 };
 
 const Dialect *dialect_of(const char *arch, const char *tmpl)

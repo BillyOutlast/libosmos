@@ -1506,6 +1506,26 @@ class InklingApi(Served, unittest.TestCase):
         self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "Use<|end_message|>.")
 
 
+INK2_LOOP = os.environ.get("OSMOS_TEST_INK2_LOOP") or os.path.expanduser(
+    "~/Models/osmos/inkling-2-mini-liberated-s/inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf")
+
+
+@unittest.skipUnless(os.path.exists(INK2_LOOP), "no inkling2_loop GGUF")
+class InklingLoopApi(Served, unittest.TestCase):
+    """upstream llama.cpp's inkling2_loop architecture uses Inkling's chat dialect"""
+    model = INK2_LOOP
+
+    def test_0_thinking_and_text(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--eos") + 1], ids(I_EOS, INK2_LOOP))
+        self.reply(I_THINK + "step " + I_END + I_TEXT + "done" + I_END + I_EOS)
+        ev = self.stream({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low", "max_tokens": 64})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "step ")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "done")
+
+
 LFM3 = os.environ.get("OSMOS_TEST_LFM3") or os.path.expanduser("~/Models/osmos1.7b/osmos1.7b-Q4_0.gguf")
 
 

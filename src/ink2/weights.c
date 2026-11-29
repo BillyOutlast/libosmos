@@ -21,12 +21,13 @@
 typedef enum Dim
 {
   D_NONE, D_EMBD, D_EMBD2, D_VROWS, D_Q, D_KV, D_REL, D_HEADS, D_HEAD, D_DREL, D_WINDOW, D_EXTENT, D_CONV, D_KVCONV,
-  D_EXPERTS, D_FF, D_FF2, D_RES_QUERIES, D_RANK, D_CORE2,
+  D_EXPERTS, D_FF, D_FF2, D_RES_QUERIES, D_RANK, D_CORE2, D_CTRLS,
 } Dim;
 
 /* which layers have a role: every one, a sliding or a full one, those past the first (an attention residual's query:
-   layer 0's attention reads the embedding itself), the loop's core; the top's: always, or with a loop */
-typedef enum When { ALL, SLIDING, FULL, SLIDING_PAST_0, FULL_PAST_0, CORE, LOOP } When;
+   layer 0's attention reads the embedding itself), the loop's core; CORE_MSG per-layer loop_msg_query (upstream
+   inkling2_loop); LOOP_TOP the top-level message tables (ours / upstream inkling2) */
+typedef enum When { ALL, SLIDING, FULL, SLIDING_PAST_0, FULL_PAST_0, CORE, CORE_MSG, LOOP_TOP } When;
 
 /* a role's tensor in one of the files' dialects (Ink2Keys): its name and dims; NULL, none there */
 typedef struct Spelling
@@ -41,105 +42,115 @@ typedef struct Role
   When when;
   uint32_t path;
   uint32_t types;
-  Spelling as[INK2_KEYS_N]; /* ours, unsloth's Inkling-2-Small's, upstream's */
+  Spelling as[INK2_KEYS_N]; /* ours, unsloth's Inkling-2-Small's, upstream inkling2, upstream inkling2_loop */
 } Role;
 
 #define TOP(f) offsetof(Ink2Weights, f)
 #define LAY(f) offsetof(Ink2Layer, f)
 #define SP(n, ...) {n, {__VA_ARGS__}}
-#define SAME(n, ...) {SP(n, __VA_ARGS__), SP(n, __VA_ARGS__), SP(n, __VA_ARGS__)}
-#define LOOPED(n, ...) {SP(n, __VA_ARGS__), {NULL, {D_NONE}}, SP(n, __VA_ARGS__)} /* the loop's: ours, unsloth's Mini */
+#define NONE {NULL, {D_NONE}}
+#define SAME(n, ...) {SP(n, __VA_ARGS__), SP(n, __VA_ARGS__), SP(n, __VA_ARGS__), SP(n, __VA_ARGS__)}
+#define UP(a, b, c) {a, b, c, c}
+#define LOOPED(n, ...) {SP(n, __VA_ARGS__), NONE, SP(n, __VA_ARGS__), NONE} /* top-level loop tables: ours, upstream inkling2 */
+#define LOOP_MSG(n, ...) {NONE, NONE, NONE, SP(n, __VA_ARGS__)}            /* per-layer loop_msg_query: upstream inkling2_loop */
 
 /* dims as GGUF writes them: the row's values first (a checkpoint's [rows, cols] is {cols, rows}) */
 static const Role tops[] = {
   {TOP(embed), ALL, EMBED, 0, SAME("token_embd.weight", D_EMBD, D_VROWS)},
   {TOP(embed_norm), ALL, RAW, SMALL, SAME("token_embd_norm.weight", D_EMBD)},
   {TOP(output_res_query), ALL, RAW, SMALL,
-   {SP("output_res_query", D_EMBD), SP("output_res_score.weight", D_EMBD), SP("output_res_query.weight", D_EMBD)}},
+   UP(SP("output_res_query", D_EMBD), SP("output_res_score.weight", D_EMBD), SP("output_res_query.weight", D_EMBD))},
   {TOP(output_norm), ALL, RAW, SMALL, SAME("output_norm.weight", D_EMBD)},
   {TOP(output), ALL, MAT, 0, SAME("output.weight", D_EMBD, D_VROWS)},
-  {TOP(loop_query), LOOP, RAW, SMALL, LOOPED("loop_res_query.weight", D_EMBD, D_CORE2)},
-  {TOP(loop_kv_query), LOOP, RAW, SMALL, LOOPED("loop_kv_res_query.weight", D_EMBD, D_CORE2)},
+  {TOP(loop_query), LOOP_TOP, RAW, SMALL, LOOPED("loop_res_query.weight", D_EMBD, D_CORE2)},
+  {TOP(loop_kv_query), LOOP_TOP, RAW, SMALL, LOOPED("loop_kv_res_query.weight", D_EMBD, D_CORE2)},
 };
 
-#define CTRL(c, n)                                                                                                     \
-  {LAY(ctrl_down[c]), CORE, MAT, 0, LOOPED("loop_" n "_down.weight", D_EMBD2, D_RANK)},                         \
-      {LAY(ctrl_gain[c]), CORE, MAT, 0, LOOPED("loop_" n "_gain.weight", D_RANK, D_EMBD)},                      \
-      {LAY(ctrl_forget[c]), CORE, MAT, 0, LOOPED("loop_" n "_forget.weight", D_RANK, D_EMBD)}
+#define CTRL(c, n, ul)                                                                                                 \
+  {LAY(ctrl_down[c]), CORE, MAT, 0,                                                                                    \
+   {SP("loop_" n "_down.weight", D_EMBD2, D_RANK), NONE, SP("loop_" n "_down.weight", D_EMBD2, D_RANK),                \
+    SP("loop_" ul "_down.weight", D_EMBD2, D_RANK)}},                                                                  \
+      {LAY(ctrl_gain[c]), CORE, MAT, 0,                                                                                \
+       {SP("loop_" n "_gain.weight", D_RANK, D_EMBD), NONE, SP("loop_" n "_gain.weight", D_RANK, D_EMBD),              \
+        SP("loop_" ul "_gain.weight", D_RANK, D_EMBD)}},                                                               \
+      {LAY(ctrl_forget[c]), CORE, MAT, 0,                                                                              \
+       {SP("loop_" n "_forget.weight", D_RANK, D_EMBD), NONE, SP("loop_" n "_forget.weight", D_RANK, D_EMBD),          \
+        SP("loop_" ul "_forget.weight", D_RANK, D_EMBD)}}
 
 static const Role roles[] = {
   {LAY(attn_res_query), SLIDING_PAST_0, RAW, SMALL,
-   {SP("attn_res_query", D_EMBD), SP("attn_res_score.weight", D_EMBD), SP("attn_res_query.weight", D_EMBD)}},
+   UP(SP("attn_res_query", D_EMBD), SP("attn_res_score.weight", D_EMBD), SP("attn_res_query.weight", D_EMBD))},
   {LAY(attn_res_query), FULL_PAST_0, RAW, SMALL,
-   {SP("attn_res_query", D_EMBD, D_RES_QUERIES), SP("attn_res_score.weight", D_EMBD, D_RES_QUERIES),
-    SP("attn_res_query.weight", D_EMBD, D_RES_QUERIES)}},
+   UP(SP("attn_res_query", D_EMBD, D_RES_QUERIES), SP("attn_res_score.weight", D_EMBD, D_RES_QUERIES),
+      SP("attn_res_query.weight", D_EMBD, D_RES_QUERIES))},
   {LAY(ffn_res_query), ALL, RAW, SMALL,
-   {SP("ffn_res_query", D_EMBD), SP("ffn_res_score.weight", D_EMBD), SP("ffn_res_query.weight", D_EMBD)}},
+   UP(SP("ffn_res_query", D_EMBD), SP("ffn_res_score.weight", D_EMBD), SP("ffn_res_query.weight", D_EMBD))},
   {LAY(attn_norm), SLIDING, RAW, SMALL, SAME("attn_norm.weight", D_EMBD)},
   {LAY(q_norm), FULL, RAW, SMALL,
-   {SP("attn_q_norm.weight", D_EMBD), SP("attn_q_in_norm.weight", D_EMBD), SP("attn_q_inp_norm.weight", D_EMBD)}},
+   UP(SP("attn_q_norm.weight", D_EMBD), SP("attn_q_in_norm.weight", D_EMBD), SP("attn_q_inp_norm.weight", D_EMBD))},
   {LAY(k_norm), FULL, RAW, SMALL,
-   {SP("attn_k_norm.weight", D_EMBD), SP("attn_k_in_norm.weight", D_EMBD), SP("attn_k_inp_norm.weight", D_EMBD)}},
+   UP(SP("attn_k_norm.weight", D_EMBD), SP("attn_k_in_norm.weight", D_EMBD), SP("attn_k_inp_norm.weight", D_EMBD))},
   {LAY(v_norm), FULL, RAW, SMALL,
-   {SP("attn_v_norm.weight", D_EMBD), SP("attn_v_in_norm.weight", D_EMBD), SP("attn_v_inp_norm.weight", D_EMBD)}},
+   UP(SP("attn_v_norm.weight", D_EMBD), SP("attn_v_in_norm.weight", D_EMBD), SP("attn_v_inp_norm.weight", D_EMBD))},
   {LAY(q), ALL, MAT, 0, SAME("attn_q.weight", D_EMBD, D_Q)},
   {LAY(k), ALL, MAT, 0, SAME("attn_k.weight", D_EMBD, D_KV)},
   {LAY(v), ALL, MAT, 0, SAME("attn_v.weight", D_EMBD, D_KV)},
   {LAY(rel), ALL, MAT, 0,
-   {SP("attn_rel.weight", D_EMBD, D_REL), SP("attn_r.weight", D_EMBD, D_REL), SP("attn_rel.weight", D_EMBD, D_REL)}},
+   UP(SP("attn_rel.weight", D_EMBD, D_REL), SP("attn_r.weight", D_EMBD, D_REL), SP("attn_rel.weight", D_EMBD, D_REL))},
   {LAY(out), ALL, MAT, 0, SAME("attn_output.weight", D_Q, D_EMBD)},
   {LAY(gate), ALL, MAT, 0, SAME("attn_gate.weight", D_EMBD, D_Q)},
   {LAY(sink), ALL, MAT, 0,
-   {SP("attn_sink.weight", D_EMBD, D_HEADS), SP("attn_sink_proj.weight", D_EMBD, D_HEADS),
-    SP("attn_sink_proj.weight", D_EMBD, D_HEADS)}},
+   UP(SP("attn_sink.weight", D_EMBD, D_HEADS), SP("attn_sink_proj.weight", D_EMBD, D_HEADS),
+      SP("attn_sink_proj.weight", D_EMBD, D_HEADS))},
   {LAY(q_clip), ALL, RAW, SMALL,
-   {SP("attn_q_clip", D_HEAD, D_HEADS), SP("attn_q_clip.weight", D_HEAD, D_HEADS),
-    SP("attn_q_clip.weight", D_HEAD, D_HEADS)}},
+   UP(SP("attn_q_clip", D_HEAD, D_HEADS), SP("attn_q_clip.weight", D_HEAD, D_HEADS),
+      SP("attn_q_clip.weight", D_HEAD, D_HEADS))},
   {LAY(rel_clip), ALL, RAW, SMALL,
-   {SP("attn_rel_clip", D_DREL, D_HEADS), SP("attn_r_clip.weight", D_DREL, D_HEADS),
-    SP("attn_rel_clip.weight", D_DREL, D_HEADS)}},
+   UP(SP("attn_rel_clip", D_DREL, D_HEADS), SP("attn_r_clip.weight", D_DREL, D_HEADS),
+      SP("attn_rel_clip.weight", D_DREL, D_HEADS))},
   {LAY(rel_proj), SLIDING, RAW, SMALL,
-   {SP("attn_rel_proj", D_WINDOW, D_DREL), SP("attn_rel_proj.weight", D_WINDOW, D_DREL),
-    SP("attn_rel_bias.weight", D_DREL, D_WINDOW)}},
+   UP(SP("attn_rel_proj", D_WINDOW, D_DREL), SP("attn_rel_proj.weight", D_WINDOW, D_DREL),
+      SP("attn_rel_bias.weight", D_DREL, D_WINDOW))},
   {LAY(rel_proj), FULL, RAW, SMALL,
-   {SP("attn_rel_proj", D_EXTENT, D_DREL), SP("attn_rel_proj.weight", D_EXTENT, D_DREL),
-    SP("attn_rel_bias.weight", D_DREL, D_EXTENT)}},
+   UP(SP("attn_rel_proj", D_EXTENT, D_DREL), SP("attn_rel_proj.weight", D_EXTENT, D_DREL),
+      SP("attn_rel_bias.weight", D_DREL, D_EXTENT))},
   {LAY(k_conv), SLIDING, RAW, SMALL,
-   {SP("attn_k_conv", D_CONV, D_KV), SP("shortconv_k.weight", D_CONV, D_KV), SP("attn_k_conv.weight", D_CONV, D_KV)}},
+   UP(SP("attn_k_conv", D_CONV, D_KV), SP("shortconv_k.weight", D_CONV, D_KV), SP("attn_k_conv.weight", D_CONV, D_KV))},
   {LAY(v_conv), SLIDING, RAW, SMALL,
-   {SP("attn_v_conv", D_CONV, D_KV), SP("shortconv_v.weight", D_CONV, D_KV), SP("attn_v_conv.weight", D_CONV, D_KV)}},
+   UP(SP("attn_v_conv", D_CONV, D_KV), SP("shortconv_v.weight", D_CONV, D_KV), SP("attn_v_conv.weight", D_CONV, D_KV))},
   {LAY(k_conv_static), FULL, RAW, SMALL,
-   {SP("attn_k_conv_static", D_KV, D_CONV), SP("shortconv_k.weight", D_CONV, D_KV),
-    SP("attn_k_conv.weight", D_CONV, D_KV)}},
+   UP(SP("attn_k_conv_static", D_KV, D_CONV), SP("shortconv_k.weight", D_CONV, D_KV),
+      SP("attn_k_conv.weight", D_CONV, D_KV))},
   {LAY(v_conv_static), FULL, RAW, SMALL,
-   {SP("attn_v_conv_static", D_KV, D_CONV), SP("shortconv_v.weight", D_CONV, D_KV),
-    SP("attn_v_conv.weight", D_CONV, D_KV)}},
+   UP(SP("attn_v_conv_static", D_KV, D_CONV), SP("shortconv_v.weight", D_CONV, D_KV),
+      SP("attn_v_conv.weight", D_CONV, D_KV))},
   {LAY(k_conv_proj), FULL, MAT, 0,
-   {SP("attn_k_conv_proj.weight", D_EMBD, D_KVCONV), SP("shortconv_k_dyn.weight", D_EMBD, D_KVCONV),
-    SP("attn_k_conv_proj.weight", D_EMBD, D_KVCONV)}},
+   UP(SP("attn_k_conv_proj.weight", D_EMBD, D_KVCONV), SP("shortconv_k_dyn.weight", D_EMBD, D_KVCONV),
+      SP("attn_k_conv_proj.weight", D_EMBD, D_KVCONV))},
   {LAY(v_conv_proj), FULL, MAT, 0,
-   {SP("attn_v_conv_proj.weight", D_EMBD, D_KVCONV), SP("shortconv_v_dyn.weight", D_EMBD, D_KVCONV),
-    SP("attn_v_conv_proj.weight", D_EMBD, D_KVCONV)}},
+   UP(SP("attn_v_conv_proj.weight", D_EMBD, D_KVCONV), SP("shortconv_v_dyn.weight", D_EMBD, D_KVCONV),
+      SP("attn_v_conv_proj.weight", D_EMBD, D_KVCONV))},
   {LAY(out_conv), ALL, RAW, SMALL,
-   {SP("attn_out_conv", D_CONV, D_EMBD), SP("shortconv_attn.weight", D_CONV, D_EMBD),
-    SP("attn_post_conv.weight", D_CONV, D_EMBD)}},
+   UP(SP("attn_out_conv", D_CONV, D_EMBD), SP("shortconv_attn.weight", D_CONV, D_EMBD),
+      SP("attn_post_conv.weight", D_CONV, D_EMBD))},
   {LAY(ffn_out_conv), ALL, RAW, SMALL,
-   {SP("ffn_out_conv", D_CONV, D_EMBD), SP("shortconv_mlp.weight", D_CONV, D_EMBD),
-    SP("ffn_post_conv.weight", D_CONV, D_EMBD)}},
+   UP(SP("ffn_out_conv", D_CONV, D_EMBD), SP("shortconv_mlp.weight", D_CONV, D_EMBD),
+      SP("ffn_post_conv.weight", D_CONV, D_EMBD))},
   {LAY(ffn_norm), ALL, RAW, SMALL, SAME("ffn_norm.weight", D_EMBD)},
   {LAY(router), ALL, MAT, 0, SAME("ffn_gate_inp.weight", D_EMBD, D_EXPERTS)},
   {LAY(router_bias), ALL, RAW, TY(F32), SAME("exp_probs_b.bias", D_EXPERTS)},
   {LAY(exp_gate), ALL, EXPERTS, 0,
-   {SP("ffn_gate_exps.weight", D_EMBD, D_FF, D_EXPERTS), SP("ffn_gate_exps.weight", D_EMBD, D_FF, D_EXPERTS),
-    SP("ffn_gate_up_exps.weight", D_EMBD, D_FF2, D_EXPERTS)}},
+   UP(SP("ffn_gate_exps.weight", D_EMBD, D_FF, D_EXPERTS), SP("ffn_gate_exps.weight", D_EMBD, D_FF, D_EXPERTS),
+      SP("ffn_gate_up_exps.weight", D_EMBD, D_FF2, D_EXPERTS))},
   {LAY(exp_up), ALL, EXPERTS, 0,
-   {SP("ffn_up_exps.weight", D_EMBD, D_FF, D_EXPERTS), SP("ffn_up_exps.weight", D_EMBD, D_FF, D_EXPERTS),
-    SP("ffn_gate_up_exps.weight", D_EMBD, D_FF2, D_EXPERTS)}},
+   UP(SP("ffn_up_exps.weight", D_EMBD, D_FF, D_EXPERTS), SP("ffn_up_exps.weight", D_EMBD, D_FF, D_EXPERTS),
+      SP("ffn_gate_up_exps.weight", D_EMBD, D_FF2, D_EXPERTS))},
   {LAY(exp_down), ALL, EXPERTS, 0, SAME("ffn_down_exps.weight", D_FF, D_EMBD, D_EXPERTS)},
-  CTRL(INK2_CTRL_Q, "attn"),
-  CTRL(INK2_CTRL_K, "k"),
-  CTRL(INK2_CTRL_V, "v"),
-  CTRL(INK2_CTRL_FFN, "mlp"),
+  CTRL(INK2_CTRL_Q, "attn", "q_ctrl"),
+  CTRL(INK2_CTRL_K, "k", "k_ctrl"),
+  CTRL(INK2_CTRL_V, "v", "v_ctrl"),
+  CTRL(INK2_CTRL_FFN, "mlp", "ffn_ctrl"),
+  {LAY(loop_msg_query), CORE_MSG, RAW, SMALL, LOOP_MSG("loop_msg_query.weight", D_EMBD, D_CTRLS)},
 };
 
 /* an expert tensor's own scale (NVFP4's: one an expert), beside it as <name>.scale - claimed after its expert, by type;
@@ -150,9 +161,9 @@ static const struct
   size_t exp, scale;
   const char *name[INK2_KEYS_N];
 } scales[] = {
-  {LAY(exp_gate), LAY(exp_gate_scale), {"ffn_gate_exps.scale", "ffn_gate_exps.scale", "ffn_gate_up_exps.scale"}},
-  {LAY(exp_up), LAY(exp_up_scale), {"ffn_up_exps.scale", "ffn_up_exps.scale", "ffn_gate_up_exps.scale"}},
-  {LAY(exp_down), LAY(exp_down_scale), {"ffn_down_exps.scale", "ffn_down_exps.scale", "ffn_down_exps.scale"}},
+  {LAY(exp_gate), LAY(exp_gate_scale), {"ffn_gate_exps.scale", "ffn_gate_exps.scale", "ffn_gate_up_exps.scale", "ffn_gate_up_exps.scale"}},
+  {LAY(exp_up), LAY(exp_up_scale), {"ffn_up_exps.scale", "ffn_up_exps.scale", "ffn_gate_up_exps.scale", "ffn_gate_up_exps.scale"}},
+  {LAY(exp_down), LAY(exp_down_scale), {"ffn_down_exps.scale", "ffn_down_exps.scale", "ffn_down_exps.scale", "ffn_down_exps.scale"}},
 };
 
 #define N_TOPS (sizeof tops / sizeof *tops)
@@ -182,6 +193,7 @@ static uint64_t dim(const Ink2Geometry *g, Dim d)
   case D_RES_QUERIES: return INK2_RES_QUERIES;
   case D_RANK: return (uint64_t)g->loop.gate_rank;
   case D_CORE2: return 2u * (uint64_t)(g->loop.end - g->loop.start);
+  case D_CTRLS: return INK2_CTRLS;
   default: return 0;
   }
 }
@@ -196,7 +208,8 @@ static bool applies(const Ink2Geometry *g, When w, int l)
   case SLIDING_PAST_0: return l > 0 && g->sliding[l];
   case FULL_PAST_0: return l > 0 && !g->sliding[l];
   case CORE: return g->loop.passes && l >= g->loop.start && l < g->loop.end;
-  case LOOP: return g->loop.passes > 0;
+  case CORE_MSG: return g->loop.passes && g->keys == INK2_KEYS_UPSTREAM_LOOP && l >= g->loop.start && l < g->loop.end;
+  case LOOP_TOP: return g->loop.passes > 0 && g->keys != INK2_KEYS_UPSTREAM_LOOP;
   }
   return false;
 }
