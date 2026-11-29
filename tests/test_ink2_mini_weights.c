@@ -18,6 +18,7 @@
 
 #define REF "%s/Models/inkling2-mini/osmos/ink2-mini-00001-of-00002.gguf"
 #define UNSLOTH "%s/Models/inkling2-mini/gguf/Inkling-2-Mini-UD-Q8_K_XL.gguf"
+#define LOOP_Q2 "%s/Models/osmos/inkling-2-mini-liberated-s/inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf"
 #define FD 7 /* a descriptor the units carry, never read */
 
 static Gguf *model;
@@ -269,6 +270,72 @@ int main(void)
   {
     printf("  unsloth's:\n");
     test_unsloth();
+    gguf_destroy(model);
+  }
+  if ((model = open_model("OSMOS_TEST_INK2_MINI_LOOP", LOOP_Q2)))
+  {
+    printf("  upstream inkling2_loop:\n");
+    Ink2Weights *w = ink2_weights_create(model, err);
+    if (!w)
+      printf("  refused: %s\n", err);
+    assert(w && w->geo.keys == INK2_KEYS_UPSTREAM_LOOP);
+    test_geometry(&w->geo);
+    assert(!w->loop_query && !w->loop_kv_query);
+    for (int l = 0; l < w->geo.n_layers; l++)
+    {
+      const Ink2Layer *L = &w->layer[l];
+      const bool core = l >= w->geo.loop.start && l < w->geo.loop.end;
+      assert(L->exp_fused && L->exp_gate == L->exp_up);
+      const bool is_nv = L->exp_gate->type == QTYPE_NVFP4;
+      assert(is_nv == core && (is_nv || L->exp_gate->type == QTYPE_Q2_0));
+      assert(is_nv == (L->exp_gate_scale && L->exp_up_scale && L->exp_down_scale));
+      assert(!L->loop_msg_query == !core);
+      if (core)
+        assert(L->loop_msg_query->dims[0] == (uint64_t)w->geo.n_embd && L->loop_msg_query->dims[1] == INK2_CTRLS);
+      for (int c = 0; c < INK2_CTRLS; c++)
+        assert(!L->ctrl_down[c] == !core && !L->ctrl_gain[c] == !core && !L->ctrl_forget[c] == !core);
+    }
+    assert(ink2_weights_experts(w, NULL, NULL, 0) == (size_t)w->geo.n_layers * (size_t)w->geo.n_experts);
+    ink2_weights_destroy(w);
+    /* loop metadata & tensor refusals */
+    GgufKv *k = kv("inkling2_loop.loop.varying");
+    k->v.u = 1;
+    refused("variable loop refused", "loop.varying");
+    k->v.u = 0;
+    k = kv("inkling2_loop.loop.count");
+    uint64_t was = k->v.u;
+    k->v.u = 1;
+    refused("loop.count 1 refused", "loop.count");
+    k->v.u = 5; /* 24 + 4*12 = 72 slots > INK2_MAX_LAYERS (64) */
+    refused("slots past INK2_MAX_LAYERS refused", "loop.count");
+    k->v.u = was;
+    k = kv("inkling2_loop.loop.start");
+    was = k->v.u;
+    k->v.u = 5;
+    refused("loop.start off block edge refused", "loop.start");
+    k->v.u = was;
+    k = kv("inkling2_loop.attention.head_count");
+    int32_t *heads = k->v.items;
+    const int32_t h0 = heads[3];
+    heads[3] = h0 + 1;
+    refused("non-uniform layer heads refused", "head_count: not the same in every layer");
+    heads[3] = h0;
+    GgufTensor *t = tensor("blk.6.loop_msg_query.weight");
+    t->name[0] = 'X';
+    refused("core loop_msg_query missing", "blk.6.loop_msg_query.weight: missing");
+    t->name[0] = 'b';
+    t->dims[1]--;
+    refused("core loop_msg_query wrong shape", "blk.6.loop_msg_query.weight: of another shape");
+    t->dims[1]++;
+    t = tensor("blk.6.loop_q_ctrl_down.weight");
+    t->name[0] = 'X';
+    refused("core loop_q_ctrl_down missing", "blk.6.loop_q_ctrl_down.weight: missing");
+    t->name[0] = 'b';
+    t = tensor("blk.6.ffn_gate_up_exps.scale");
+    t->name[0] = 'X';
+    refused("NVFP4 gate_up scale missing", "blk.6.ffn_gate_up_exps.scale: missing");
+    t->name[0] = 'b';
+    assert(accepted());
     gguf_destroy(model);
   }
   printf("[test_ink2_mini_weights] ok\n");

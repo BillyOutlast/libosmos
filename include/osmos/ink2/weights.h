@@ -18,6 +18,7 @@ typedef enum Ink2Keys
   INK2_KEYS_OURS,          /* tools/convert/ink2_ref_gguf.py's */
   INK2_KEYS_UNSLOTH_SMALL, /* unsloth's Inkling-2-Small GGUFs': the convs' residual and scale not applied */
   INK2_KEYS_UPSTREAM,      /* upstream llama.cpp's inkling2, unsloth's Inkling-2-Mini's: gate and up fused */
+  INK2_KEYS_UPSTREAM_LOOP, /* upstream llama.cpp's inkling2_loop: physical block_count, per-layer loop_msg_query */
   INK2_KEYS_N
 } Ink2Keys;
 
@@ -81,8 +82,9 @@ typedef struct Ink2Layer
   /* gate and up one tensor (upstream's): exp_gate == exp_up, an expert's gate rows then its up rows, one scale */
   bool exp_fused;
   /* a core layer's loop controls (NULL past the core): down (concat(rms(input), rms(message)) to gate_rank), gain and
-     forget (gate_rank to n_embd each) */
+     forget (gate_rank to n_embd each); loop_msg_query ([n_embd, INK2_CTRLS]: q, k, v, ffn) on INK2_KEYS_UPSTREAM_LOOP */
   const GgufTensor *ctrl_down[INK2_CTRLS], *ctrl_gain[INK2_CTRLS], *ctrl_forget[INK2_CTRLS];
+  const GgufTensor *loop_msg_query;
 } Ink2Layer;
 
 typedef struct Ink2Weights

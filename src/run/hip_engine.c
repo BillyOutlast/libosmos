@@ -16,6 +16,13 @@
 
 static const OsmosFamily *const families[] = {&osmos_ds4, &osmos_q4x, &osmos_ink2, &osmos_q35, &osmos_lfm3,
                                                      &osmos_hy4};
+static const struct
+{
+  const char *arch;
+  const OsmosFamily *fam;
+} aliases[] = {
+    {"inkling2_loop", &osmos_ink2},
+};
 
 
 void *oseq_impl(const OsmosSeq *s) { return s ? s->impl : NULL; }
@@ -51,11 +58,17 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
   for (size_t i = 0; i < sizeof families / sizeof *families; i++)
     if (!strcmp(arch, families[i]->arch))
       fam = families[i];
+  for (size_t i = 0; !fam && i < sizeof aliases / sizeof *aliases; i++)
+    if (!strcmp(arch, aliases[i].arch))
+      fam = aliases[i].fam;
   if (!fam)
   { /* the families named from the table itself, never a hand-kept list */
     char known[OSMOS_ERR / 2] = "";
-    for (size_t i = 0, at = 0; i < sizeof families / sizeof *families && at < sizeof known; i++)
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof families / sizeof *families && at < sizeof known; i++)
       at += (size_t)snprintf(known + at, sizeof known - at, "%s%s", i ? ", " : "", families[i]->arch);
+    for (size_t i = 0; i < sizeof aliases / sizeof *aliases && at < sizeof known; i++)
+      at += (size_t)snprintf(known + at, sizeof known - at, ", %s", aliases[i].arch);
     return osmos_fail(err, "the architecture %s: no family here runs it (%s)", arch[0] ? arch : "(none)", known), NULL;
   }
   OsmosModel *m = calloc(1, sizeof *m);

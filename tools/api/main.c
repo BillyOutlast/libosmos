@@ -253,7 +253,7 @@ int main(int argc, char **argv)
   api.d = arch ? dialect_of(arch, tmpl && tmpl->type == GGUF_STRING ? tmpl->v.s : NULL) : NULL;
   api.tok = g && api.d ? tokenizer_create(g, err) : NULL;
   if (g && !api.d)
-    snprintf(err, sizeof err, "the model: no chat dialect for its architecture %.64s (deepseek41, qwen4exp, qwen35, inkling2, hy_v4_flash)", arch ? arch : "(none)");
+    snprintf(err, sizeof err, "the model: no chat dialect for its architecture %.64s (deepseek41, qwen4exp, qwen35, inkling2, inkling2_loop, hy_v4_flash)", arch ? arch : "(none)");
   gguf_destroy(g);
   if (!api.tok)
     return die(err);

@@ -22,7 +22,7 @@ C, HIP and a little C++. No Python at runtime.
 python3 tools/install/osmos_install.py osmos-evo-1017 --serve      # DeepSeek; or ud-iq1_s, ud-iq1_m, ud-iq2_xxs
 python3 tools/install/osmos_install.py qwen38-ud-iq3_xxs --serve   # Qwen; or qwen38-ud-q4_k_xl
 python3 tools/install/osmos_install.py osmos-evo-inkling --serve   # Inkling-2-Small
-python3 tools/install/osmos_install.py inkling-2-mini --serve      # Inkling-2-Mini; or hy4-flash, osmos1.7b
+python3 tools/install/osmos_install.py inkling-2-mini --serve      # Inkling-2-Mini; or inkling-2-mini-liberated, inkling-2-mini-liberated-s, hy4-flash, osmos1.7b
 ```
 
 The installer builds the engine, downloads pinned model files (SHA-256 verified), writes `osmos.json`, and starts
@@ -53,6 +53,8 @@ fills orphaned tool calls). Override context with `--ctx` (`512k`, `1m`, ...).
 | `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 256K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
 | `inkling-2-mini` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | Inkling-2-Mini as released: fast prompts, 1M context, most room to spare |
+| `inkling-2-mini-liberated` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`), native NVFP4 / MXFP8 weights, 1M context |
+| `inkling-2-mini-liberated-s` | 12.15 GB (14.1 GiB resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`) `Q2_0-hybrid` (NVFP4 core + Q2_0 outer + Q8_0 dense): faster & leaner |
 | `osmos1.7b` | 1.85 GB + 0.8 MB LSA maps | 256K | small fast agent model (LFM3-1.7B, sparse long context) |
 
 ## Speed

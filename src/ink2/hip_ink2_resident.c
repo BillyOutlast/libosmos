@@ -105,14 +105,50 @@ static bool up_conv_static(Ink2Forward *f, const GgufTensor *t, float **out)
   return ok;
 }
 
-/* the loop's: each core layer's controls, and its four message queries from the two tables (core layer i's q the
-   first table's column 2i, ffn its 2i + 1; k the second's 2i, v its 2i + 1) as [q, k, v, ffn][C] */
+/* upstream's relative bias is [extent][d_rel] (dims {d_rel, extent}); the kernels read [d_rel][extent] */
+static bool up_rel_proj(Ink2Forward *f, const GgufTensor *t, float **out)
+{
+  if (f->w->geo.keys != INK2_KEYS_UPSTREAM && f->w->geo.keys != INK2_KEYS_UPSTREAM_LOOP)
+    return up_f32(f, t, out);
+  uint64_t n = 0;
+  float *v = tensor_f32(f->w->model, t, &n);
+  if (!v)
+    return false;
+  const uint64_t R = (uint64_t)t->dims[0], E = (uint64_t)t->dims[1];
+  float *tr = n == R * E ? malloc(n * 4) : NULL;
+  if (!tr)
+    return free(v), false;
+  for (uint64_t e = 0; e < E; e++)
+    for (uint64_t r = 0; r < R; r++)
+      tr[r * E + e] = v[e * R + r];
+  free(v);
+  const bool ok = ink2_up_host(f, tr, n, out);
+  free(tr);
+  return ok;
+}
+
+/* the loop's: each core layer's controls, and its four message queries (on inkling2_loop, per-layer loop_msg_query
+   already [q, k, v, ffn][C]; on ours/upstream inkling2, from the two top-level tables) */
 static bool up_loop(Ink2Forward *f)
 {
   const Ink2Weights *w = f->w;
   const Ink2Geometry *g = &w->geo;
   if (!g->loop.passes)
     return true;
+  if (g->keys == INK2_KEYS_UPSTREAM_LOOP)
+  {
+    bool ok = true;
+    for (int l = g->loop.start; ok && l < g->loop.end; l++)
+    {
+      Ink2Dev *d = &f->L[l];
+      const Ink2Layer *L = &w->layer[l];
+      ok = up_f32(f, L->loop_msg_query, &d->msg_q);
+      for (int c = 0; ok && c < INK2_CTRLS; c++)
+        ok = up_raw(f, L->ctrl_down[c], &d->ctrl_down[c]) && up_raw(f, L->ctrl_gain[c], &d->ctrl_gain[c]) &&
+             up_raw(f, L->ctrl_forget[c], &d->ctrl_forget[c]);
+    }
+    return ok;
+  }
   const uint64_t C = (uint64_t)g->n_embd, core = (uint64_t)(g->loop.end - g->loop.start);
   uint64_t nq = 0, nk = 0;
   float *q = tensor_f32(w->model, w->loop_query, &nq), *kv = tensor_f32(w->model, w->loop_kv_query, &nk),
@@ -154,7 +190,7 @@ bool ink2_upload(Ink2Forward *f)
          up_raw(f, L->gate, &d->gate) && up_raw(f, L->sink, &d->sink) && up_raw(f, L->router, &d->router) &&
          up_raw(f, L->k_conv_proj, &d->k_conv_proj) && up_raw(f, L->v_conv_proj, &d->v_conv_proj) &&
          up_f32(f, L->q_clip, &d->q_clip) && up_f32(f, L->rel_clip, &d->rel_clip) &&
-         up_f32(f, L->rel_proj, &d->rel_proj) && up_f32(f, L->router_bias, &d->router_bias) &&
+         up_rel_proj(f, L->rel_proj, &d->rel_proj) && up_f32(f, L->router_bias, &d->router_bias) &&
          up_f32(f, L->out_conv, &d->out_conv) && up_f32(f, L->ffn_out_conv, &d->ffn_out_conv);
     if (ok && w->geo.sliding[l])
       ok = up_f32(f, L->k_conv, &d->k_conv) && up_f32(f, L->v_conv, &d->v_conv);
