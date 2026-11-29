@@ -93,7 +93,7 @@ def main():
     ap.add_argument("--picks")
     ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
     ap.add_argument("--streams", default="1,2,4,8")
-    ap.add_argument("--modes", default="plain,drafted")
+    ap.add_argument("--modes", help="plain,drafted (default: plain, and drafted with --dspark)")
     ap.add_argument("--prompt-len", type=int, default=2048)
     ap.add_argument("--stride", type=int, default=512)
     ap.add_argument("--decode", type=int, default=128)
@@ -107,7 +107,12 @@ def main():
     a = ap.parse_args()
 
     counts = [int(x) for x in a.streams.split(",")]
-    modes = [m for m in a.modes.split(",") if m == "plain" or a.dspark]
+    modes = a.modes.split(",") if a.modes else ["plain"] + (["drafted"] if a.dspark else [])
+    bad = [m for m in modes if m not in ("plain", "drafted")]
+    if bad or not modes:
+        return print(f"--modes: plain and/or drafted, not {a.modes!r}", file=sys.stderr) or 2
+    if "drafted" in modes and not a.dspark:
+        return print("--modes drafted needs --dspark (the drafter): nothing would be checked", file=sys.stderr) or 2
     ids = read_ids(f"{a.prompts}/calib16k.txt")
     max_n = max(counts)
     prompts = []
@@ -168,6 +173,8 @@ def main():
 
     if a.json:
         json.dump({"hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, open(a.json, "w"), indent=1)
+    if not seen:
+        diff.append("no stream answered: nothing was checked")
     ok &= not diff
     print("\nevery stream answered, every answer bit-exact" if ok else "\nFAILED: error or hash diff above", flush=True)
     return 0 if ok else 1
