@@ -168,6 +168,8 @@ def main():
     ap.add_argument("--json", help="write turns and answer hashes here")
     ap.add_argument("--against", help="earlier --json: verify every agent turn hash matches")
     a = ap.parse_args()
+    if a.only == "maya" and (a.against or a.plain):
+        ap.error("--against and --plain check osmos's hashes: not with --only maya")
     if a.budget is None:
         a.budget = "auto" if a.fast else "96"
     if a.ctx is None:
