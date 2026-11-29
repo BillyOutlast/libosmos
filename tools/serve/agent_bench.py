@@ -5,7 +5,8 @@ conversation so far with the model's answer and a tool's result - a tool's time 
 every agent at once. per turn: its first token and its last from its send.
 
     python tools/serve/agent_bench.py --model <first shard> --picks <file> --dspark <dir> \\
-        [--maya-exe <maya-ds4> --maya-pack <maya pack>] [--agents 4] [--turns 8] [--seed 1]
+        [--maya-exe <maya-ds4> --maya-pack <maya pack>] [--agents 4] [--turns 8] [--seed 1] \\
+        [--fast] [--plain] [--json OUT.json] [--against BASE.json]
 
   turn 1      the system prompt and task: 4,000-12,000 tokens
   turn 2..    a tool's result: 150-2,000 tokens nine times in ten, 5,000-20,000 (a file read) one in ten
@@ -16,6 +17,7 @@ the text: real text (the bench's token files, ~/bench/osmos-prompts), each agent
 a conversation stays in its lane, so a turn reads only its new tokens. exit 0: every turn of every run answered.
 """
 import argparse
+import json
 import os
 import random
 import shutil
@@ -26,23 +28,28 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from drive import Multi, read_ids  # noqa: E402
+from drive import Multi, hash_tokens, read_ids  # noqa: E402
 
 
-def workload(seed, agents, turns):
-    """maya's: per agent, its turns - new tokens, the answer's max_new, the tool time after it."""
+def workload(seed, agents, turns, fast=False):
+    """maya's: per agent, its turns - new tokens, the answer's max_new, the tool time after it.
+    fast: compact deterministic regression preset (shorter prompts/answers, zero tool sleep)."""
     rng = random.Random(seed)
     plan = []
     for _ in range(agents):
         ts = []
         for k in range(turns):
-            if k == 0:
-                new = rng.randint(4000, 12000)
-            elif rng.random() < 0.1:
-                new = rng.randint(5000, 20000)
+            if fast:
+                new = rng.randint(512, 1024) if k == 0 else rng.randint(64, 256)
+                ts.append({"new": new, "max_new": rng.randint(32, 64), "tool_s": 0.0})
             else:
-                new = int(150 * (2000 / 150) ** rng.random())
-            ts.append({"new": new, "max_new": rng.randint(64, 400), "tool_s": rng.uniform(0.5, 5.0)})
+                if k == 0:
+                    new = rng.randint(4000, 12000)
+                elif rng.random() < 0.1:
+                    new = rng.randint(5000, 20000)
+                else:
+                    new = int(150 * (2000 / 150) ** rng.random())
+                ts.append({"new": new, "max_new": rng.randint(64, 400), "tool_s": rng.uniform(0.5, 5.0)})
         plan.append(ts)
     return plan
 
@@ -85,9 +92,10 @@ def run(label, exe, args, env, plan, text, spec=1):
             with eng.cv:
                 times = [tt for tt, kind, rr in eng.log if kind == "T" and rr == rid]
             turns.append({"agent": i, "turn": k, "new": t["new"], "reused": r.get("reused", 0),
-                          "first": times[0] - ts, "done": times[-1] - ts, "tokens": len(r["tokens"])})
+                          "first": times[0] - ts, "done": times[-1] - ts, "tokens": len(r["tokens"]),
+                          "hash": f"{hash_tokens(r['tokens']):016x}"})
             history = prompt + r["tokens"]
-            if k + 1 < len(plan[i]):
+            if k + 1 < len(plan[i]) and t["tool_s"] > 0:
                 time.sleep(t["tool_s"])
         done_at[i] = time.monotonic() - t0[0]
 
@@ -138,49 +146,94 @@ def main():
     ap.add_argument("--picks")
     ap.add_argument("--dspark", help="the drafter (none: every turn plain - a pack without one, osmos1.7b)")
     ap.add_argument("--exe", default="bin/osmos-serve")
-    ap.add_argument("--budget", default="96")
+    ap.add_argument("--budget", help="budget in GiB or auto (default 96; auto with --fast)")
     ap.add_argument("--max-tokens", default="2048")
     ap.add_argument("--maya-exe")
     ap.add_argument("--maya-pack")
-    ap.add_argument("--ctx", type=int, default=131072)
+    ap.add_argument("--ctx", type=int, help="lane context (default 131072; 8192 with --fast)")
     ap.add_argument("--agents", type=int, default=4)
     ap.add_argument("--lanes", type=int, help="osmos-serve's --parallel (default: one a agent)")
     ap.add_argument("--slots", choices=("on", "off"), default="off",
                     help="osmos-serve's kept conversations (in a temporary folder); off: as maya's runs")
     ap.add_argument("--slot-parent", default=os.path.expanduser("~/bench"), help="where that folder goes")
-    ap.add_argument("--turns", type=int, default=8)
+    ap.add_argument("--turns", type=int, help="turns per agent (default 8; 3 with --fast)")
+    ap.add_argument("--fast", action="store_true",
+                    help="fast regression preset (3 turns, 512-1024/64-256 prompts, 32-64 tok answers, no tool sleep)")
+    ap.add_argument("--plain", action="store_true",
+                    help="also run osmos-serve without --dspark and verify every agent turn matches bit-for-bit")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
     ap.add_argument("--only", choices=("both", "osmos", "maya"), default="both")
     ap.add_argument("--osmos-flag", action="append", default=[], help="a flag more for osmos-serve (--no-guess)")
+    ap.add_argument("--json", help="write turns and answer hashes here")
+    ap.add_argument("--against", help="earlier --json: verify every agent turn hash matches")
     a = ap.parse_args()
+    if a.budget is None:
+        a.budget = "auto" if a.fast else "96"
+    if a.ctx is None:
+        a.ctx = 8192 if a.fast else 131072
+    turns_n = a.turns if a.turns is not None else (3 if a.fast else 8)
     text = Text(read_ids(f"{a.prompts}/calib16k.txt") + read_ids(f"{a.prompts}/p8192.txt"))
-    plan = workload(a.seed, a.agents, a.turns)
+    plan = workload(a.seed, a.agents, turns_n, fast=a.fast)
     news = [t["new"] for p in plan for t in p]
     total = sum(len(p) for p in plan)
-    print(f"{a.agents} agents x {a.turns} turns (seed {a.seed}): new tokens a turn {min(news)}-{max(news)} (median "
-          f"{int(statistics.median(news))}), {sum(news)} in all; answers up to {sum(t['max_new'] for p in plan for t in p)}",
-          flush=True)
+    print(f"{a.agents} agents x {turns_n} turns{' (fast)' if a.fast else ''} (seed {a.seed}): new tokens a turn "
+          f"{min(news)}-{max(news)} (median {int(statistics.median(news))}), {sum(news)} in all; answers up to "
+          f"{sum(t['max_new'] for p in plan for t in p)}", flush=True)
     ok = True
+    osmos_res = None
+    plain_res = None
     if a.only in ("both", "osmos"):
-        slots = tempfile.mkdtemp(prefix="osmos-bench-slots-", dir=a.slot_parent)  # on the SSD (/tmp: RAM here)
-        args = ["--model", a.model] + (["--dspark", a.dspark] if a.dspark else []) + ["--budget", a.budget, "--max-tokens", a.max_tokens,
-                "--max-context", str(a.ctx), "--parallel", str(a.lanes or a.agents)] + (["--picks", a.picks] if a.picks else []) + \
-            a.osmos_flag + ["--slot-dir", slots] + ([] if a.slots == "on" else ["--no-slots"])
-        env = dict(os.environ)
-        try:
-            ok &= report(run(f"osmos-serve (budget {a.budget} GiB, {a.max_tokens}-token steps, "
-                             f"{a.lanes or a.agents} lanes, slots {a.slots})", a.exe, args, env, plan, text,
-                             1 if a.dspark else 0), total)
-        finally:
-            shutil.rmtree(slots, ignore_errors=True)
+        def run_osmos(dspark, tag=""):
+            slots = tempfile.mkdtemp(prefix="osmos-bench-slots-", dir=a.slot_parent)  # on the SSD (/tmp: RAM here)
+            args = ["--model", a.model] + (["--dspark", dspark] if dspark else []) + ["--budget", a.budget,
+                    "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
+                    "--parallel", str(a.lanes or a.agents)] + (["--picks", a.picks] if a.picks else []) + \
+                a.osmos_flag + ["--slot-dir", slots] + ([] if a.slots == "on" else ["--no-slots"])
+            env = dict(os.environ)
+            try:
+                return run(f"osmos-serve{tag} (budget {a.budget} GiB, {a.max_tokens}-token steps, "
+                           f"{a.lanes or a.agents} lanes, slots {a.slots})", a.exe, args, env, plan, text,
+                           1 if dspark else 0)
+            finally:
+                shutil.rmtree(slots, ignore_errors=True)
+        osmos_res = run_osmos(a.dspark, " [drafted]" if a.dspark and a.plain else "")
+        ok &= report(osmos_res, total)
+        if a.plain and a.dspark:
+            plain_res = run_osmos(None, " [plain]")
+            ok &= report(plain_res, total)
     if a.only in ("both", "maya") and a.maya_exe:
         args = ["--pack", a.maya_pack, "--max-context", str(a.ctx), "--tp", "1", "--threads", "on", "--reserve-mib",
                 "1024", "--vision", "off", "--dspark", "on", "--parallel", str(a.agents)]
         env = dict(os.environ, LD_LIBRARY_PATH="/opt/rocm/lib:" + os.environ.get("LD_LIBRARY_PATH", ""),
                    MAYA_DS4_SLOT_KEEP="0")
         ok &= report(run("maya-ds4 (its config's settings)", a.maya_exe, args, env, plan, text), total)
-    print("\nevery turn answered" if ok else "\na turn failed (above)", flush=True)
+    if osmos_res:
+        hashes = {f"{t['agent']}.{t['turn']}": t["hash"] for t in osmos_res["turns"]}
+        if plain_res:
+            phashes = {f"{t['agent']}.{t['turn']}": t["hash"] for t in plain_res["turns"]}
+            keys = sorted(set(hashes) | set(phashes))
+            diff = [f"agent {k}: drafted={hashes.get(k)}, plain={phashes.get(k)}"
+                    for k in keys if hashes.get(k) != phashes.get(k)]
+            for d in diff:
+                print(f"  DIFFERENT {d}", flush=True)
+            ok &= not diff
+            if not diff:
+                print(f"  plain: all {len(hashes)} turns match drafted bit-for-bit", flush=True)
+        if a.against:
+            old = json.load(open(a.against)).get("hashes", {})
+            keys = sorted(set(hashes) | set(old))
+            diff = [f"agent {k}: {hashes.get(k)}, {old.get(k)} in {a.against}"
+                    for k in keys if hashes.get(k) != old.get(k)]
+            for d in diff:
+                print(f"  DIFFERENT {d}", flush=True)
+            ok &= not diff
+            if not diff:
+                print(f"  hashes: all {len(hashes)} turns match {a.against}", flush=True)
+        if a.json:
+            json.dump({"hashes": hashes, "res": osmos_res}, open(a.json, "w"), indent=1)
+    print("\nevery turn answered" + (" and verified" if (a.plain and a.dspark) or a.against else "")
+          if ok else "\na turn failed or differed (above)", flush=True)
     return 0 if ok else 1
 
 
