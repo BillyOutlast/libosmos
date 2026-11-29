@@ -361,7 +361,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
        hy4_pinned(&d->bufs, &d->pin_overflow, 4) && hy4_pinned(&d->bufs, &d->pin_prob, R * F);
   if (ok)
   {
-    d->ovf = (OverflowFlag){d->overflow, 4, false, f->st};
+    d->ovf = (OverflowFlag){d->overflow, 4, false, d->pin_overflow};
     ok = overflow_reset(&d->ovf, err);
   }
   if (!ok)
@@ -526,7 +526,7 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
   const size_t n_out = (size_t)most * lanes;
   ok = ok && hipMemcpyAsync(d->pin_pick, d->pick, n_out * 4, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
        hipMemcpyAsync(d->pin_prob, d->prob, n_out * F, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
-       hipMemcpyAsync(d->pin_overflow, d->overflow, 4, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
+       overflow_read(&d->ovf, f->st) &&
        hipStreamSynchronize(f->st) == hipSuccess;
   if (!ok)
   {

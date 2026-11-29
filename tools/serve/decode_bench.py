@@ -161,6 +161,8 @@ def main():
                 diff.append(f"stream {key}: missing in {a.against}")
             elif old[key] != h:
                 diff.append(f"stream {key}: {h}, {old[key]} in {a.against}")
+    if not seen:
+        diff.append("no stream answered: nothing was checked")
     for d in diff:
         print(f"  DIFFERENT {d}", flush=True)
 
@@ -171,10 +173,8 @@ def main():
             f"{r['streams']}: {r['clean']:6.1f} ({r['clean'] / base if base else 0.0:.2f}x)"
             for r in runs if r["mode"] == mode))
 
-    if a.json:
+    if a.json and seen:
         json.dump({"hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, open(a.json, "w"), indent=1)
-    if not seen:
-        diff.append("no stream answered: nothing was checked")
     ok &= not diff
     print("\nevery stream answered, every answer bit-exact" if ok else "\nFAILED: error or hash diff above", flush=True)
     return 0 if ok else 1
