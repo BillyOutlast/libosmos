@@ -72,12 +72,14 @@ int main(int argc, char** argv) {
   // the prompt's end told, as osmos-serve tells it (oseq_prompt): its last row's logits alone. Q4X_BENCH_ALL_ROWS: not told
   if (!getenv("Q4X_BENCH_ALL_ROWS") && !q4x_seq_prompt(s, np)) return std::fprintf(stderr, "q4x_bench: the prompt's end refused\n"), 1;
   const double t0 = now(), e0 = epoch();
+  q4x_forward_reading(fw, true);  // the prompt a read, as osmos-serve reads one (never the int8 decode)
   for (uint32_t at = 0; at < np; at += kStep) {
     const uint32_t k = np - at < kStep ? np - at : kStep;
     if (!q4x_batch(fw, s, ids.data() + at, k, 0, ferr) || (mtp && !q4x_mtp_seed(fw, s, (int32_t) at, (int32_t) (at + k), ferr)) ||
         (df && !q4x_dflash_seed(fw, s, (int32_t) at, (int32_t) (at + k), ferr)))
       return std::fprintf(stderr, "q4x_bench: %s\n", ferr), 1;
   }
+  q4x_forward_reading(fw, false);
   int32_t y = -1;
   const uint32_t last = (np - 1) % kStep;
   if (!q4x_greedy(fw, last, 1, &y, ferr))

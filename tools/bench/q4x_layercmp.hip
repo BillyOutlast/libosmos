@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
   Q4xSeq* s = fw ? q4x_seq_create(fw, ferr) : nullptr;
   if (!s) return std::fprintf(stderr, "q4x_layercmp: %s\n", ferr), 1;
   q4x_forward_probe(fw, probe, &c);
+  q4x_forward_reading(fw, true);  // every step a prompt's read, as osmos-serve reads one (never the int8 decode)
   for (uint32_t at = 0; at < n; at += step) {
     const uint32_t k = n - at < step ? n - at : step;
     c.at = at;

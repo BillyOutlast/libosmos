@@ -138,7 +138,9 @@ int main(int argc, char** argv) {
     uint32_t n = steps[si] < T - at ? steps[si] : T - at;
     Ink2Seq* one[1] = {s};
     auto ts = std::chrono::steady_clock::now();
+    ink2_forward_reading(f, n > 1);  // a step of the prompt's a read, as osmos-serve reads one; 1 token a decode's
     CHECK(ink2_step(f, one, &n, 1, ids.data() + at, err));
+    ink2_forward_reading(f, false);
     (n == 1 ? t_dec : t_prompt) += secs(ts), n_dec += n == 1;
     if (prompt && at + n < T) {  // a prompt's rows before its last: no logits
       at += n;
