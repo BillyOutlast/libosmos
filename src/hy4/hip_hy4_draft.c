@@ -533,8 +533,12 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     (void)hipStreamSynchronize(f->st);
     return osmos_fail(err, "DFly2: a GPU call failed (a draft)");
   }
-  if (*d->pin_overflow)
-    return overflow_reset(&d->ovf, NULL), osmos_fail(err, "DFly2: activations past f16's range");
+  if (*d->pin_overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+  {
+    for (uint32_t k = 0; k < lanes; k++)
+      counts[k] = 0;
+    return overflow_reset(&d->ovf, err);
+  }
   for (uint32_t k = 0; k < lanes; k++) /* each lane's drafts while they hold (draft_accept) */
   {
     float cum = 1.0f;

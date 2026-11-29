@@ -325,6 +325,14 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
   return true;
 }
 
+/* a pass past f16's range: every lane's drafts none (the round plain), the flag cleared for the next */
+static bool drafter_none(Drafter *d, int *counts, uint32_t lanes, char err[OSMOS_ERR])
+{
+  for (uint32_t i = 0; i < lanes; i++)
+    counts[i] = 0;
+  return overflow_reset(&d->ovf, err);
+}
+
 bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lanes, float conf_min, float cum_min,
                        int32_t *drafts, float *conf, uint32_t stride, int *counts, char err[OSMOS_ERR])
 {
@@ -378,8 +386,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
          fwd_settle_spin(d->f);
     if (!ok)
       return osmos_fail(err, "a GPU call failed (the drafter's confidence)");
-    if (t == 0 && d->pin->overflow)
-      return overflow_reset(&d->ovf, NULL), osmos_fail(err, "the drafter's activations past f16's range");
+    if (t == 0 && d->pin->overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+      return drafter_none(d, counts, lanes, err);
     bool any = false;
     for (uint32_t i = 0; i < lanes; i++)
     {
@@ -413,8 +421,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
          fwd_settle_spin(d->f);
     if (!ok)
       return osmos_fail(err, "a GPU call failed (the drafter's markov step)");
-    if (head_ran && d->pin->overflow)
-      return overflow_reset(&d->ovf, NULL), osmos_fail(err, "the drafter's head activations past f16's range");
+    if (head_ran && d->pin->overflow) /* (the same: no drafts this pass) */
+      return drafter_none(d, counts, lanes, err);
     for (uint32_t i = 0; i < lanes; i++)
     {
       if (!live[i])

@@ -410,8 +410,12 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
        hipMemcpy(&overflow, d->overflow, 4, hipMemcpyDeviceToHost) == hipSuccess;
   if (!ok)
     return osmos_fail(err, "a GPU call failed (a draft)");
-  if (overflow)
-    return overflow_reset(&d->ovf, NULL), osmos_fail(err, "a draft's activations past f16's range");
+  if (overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+      counts[i] = 0;
+    return overflow_reset(&d->ovf, err);
+  }
   for (uint32_t i = 0; i < lanes; i++) /* each lane's drafts while they hold (draft_accept) */
   {
     float cum = 1.0f;
