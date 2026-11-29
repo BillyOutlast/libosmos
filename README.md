@@ -125,6 +125,10 @@ re-verified on 0.20.0 via `session_bench.py --fast` across all 9 replays, 72/72 
 | Memory & SSD | 128 GB LPDDR5X (~113 GiB GPU via `ttm pages_limit=29637704`); Micron 4600 2 TB NVMe (PCIe 4.0 x4, ~7.1 GB/s, btrfs) |
 | Software & cooling | Linux 7.2.7, ROCm / HIP 7.15, gcc 14.2; raised off surface in open air (keeps sustained clock ~2.6 GHz vs 925 MHz choked) |
 
+**Let your Strix breathe.** On a warm table beside another machine, a sustained DeepSeek run took the GPU to 102 °C
+and its clock to 925 MHz: drafted decode after a 64K prompt fell to 17 tok/s, against 29 raised in open air (the same
+code, the same tokens). Under sustained load in open air the GPU still runs 95-100 °C, its clock near 2.6 GHz.
+
 The `low-power` profile costs decode little (memory-bound; Mini plain 28.1 vs 28.8 tok/s) and prompts more.
 
 ## Quality and long-context measurements
