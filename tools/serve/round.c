@@ -4,8 +4,10 @@
 
 #include "multi.h"
 #include "osmos/err.h"
+#include "osmos/run/draft.h"
 
 #define MAX_LANES OSMOS_MAX_LANES
+_Static_assert(MAX_LANES <= DRAFT_RANK_MAX_LANES, "draft_rank_alloc covers every lane");
 
 typedef struct Entry
 {
@@ -25,16 +27,18 @@ static bool greedy_goes_on(Multi *m, Lane *ln)
   return true;
 }
 
-/* a drafting lane's k drafts cut to the room it has (its limit, the context, the round's tokens less one a lane
-   after it) */
-static int cut(Multi *m, Lane *ln, int k, int room)
+/* a drafting lane's k drafts cut to its own room (its --draft-max, limit and context) */
+static int lane_cap(Multi *m, Lane *ln, int k)
 {
+  if (m->sv->draft_max && k > (int)m->sv->draft_max) /* --draft-max: the verify's rows a lane */
+    k = (int)m->sv->draft_max;
   const long long left = ln->limit - ln->produced - 1;
   if (k > left)
     k = left > 0 ? (int)left : 0;
-  if ((uint32_t)oseq_position(ln->c.s) + (uint32_t)k + 2 >= m->sv->max_ctx)
-    k = 0;
-  return k < room ? k : room > 0 ? room : 0;
+  const uint32_t pos = (uint32_t)oseq_position(ln->c.s);
+  if (pos + (uint32_t)k + 2 >= m->sv->max_ctx)
+    k = pos + 3 <= m->sv->max_ctx ? (int)(m->sv->max_ctx - pos - 3) : 0;
+  return k > 0 ? k : 0;
 }
 
 /* a drafting lane after the verify: its token and accepted drafts printed (to an end token, its limit), the state
@@ -80,9 +84,9 @@ static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t 
   }
 }
 
-/* the round's lanes in order (a greedy one's token printed first: one at its end left out), each with the answering
-   lanes after it; the drafting ones' drafts all at once (oseq_draft_all) - a drafter's failure every drafted lane's */
-static int lanes_of(Multi *m, Lane **go, int *after, int32_t (*dr)[OSMOS_MAX_BLOCK], int *k)
+/* the round's lanes in order (a greedy one's token printed first: one at its end left out); the drafting ones' drafts
+   and per-token confidences all at once (oseq_draft_all) - a drafter's failure every drafted lane's */
+static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k)
 {
   OsmosSeq *ds[MAX_LANES];
   int32_t ys[MAX_LANES];
@@ -106,15 +110,14 @@ static int lanes_of(Multi *m, Lane **go, int *after, int32_t (*dr)[OSMOS_MAX_BLO
   }
   const int slack = (int)m->sv->round_tokens - n;
   for (int j = 0; j < n; j++)
-  {
-    after[j] = n - 1 - j;
-    if (go[j]->g.spec && cut(m, go[j], 1, slack) > 0)
+    if (go[j]->g.spec && slack > 0 && lane_cap(m, go[j], 1) > 0)
       at[nd] = j, ds[nd] = go[j]->c.s, ys[nd++] = go[j]->t;
-  }
-  float cf[MAX_LANES][OSMOS_MAX_BLOCK];
   int cnt[MAX_LANES];
   char err[OSMOS_ERR] = "";
-  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, dr, cf, cnt, err))
+  const float cum_min = m->sv->draft_cum > 0.0f
+                            ? m->sv->draft_cum
+                            : draft_lane_cum_min((uint32_t)n, m->sv->whole, OSMOS_DRAFT_CUM_MIN);
+  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, OSMOS_DRAFT_CONF_MIN, cum_min, dr, cf, cnt, err))
   {
     bool drafted[MAX_LANES] = {false}; /* a drafter's failure the lanes drafted's: one left out (no slack) goes on */
     for (int d = 0; d < nd; d++)
@@ -125,15 +128,13 @@ static int lanes_of(Multi *m, Lane **go, int *after, int32_t (*dr)[OSMOS_MAX_BLO
         snprintf(go[j]->c.err, sizeof go[j]->c.err, "%s", err), lane_fail(m, go[j]);
       else
         go[kept] = go[j], k[kept++] = 0;
-    for (int j = 0; j < kept; j++)
-      after[j] = kept - 1 - j;
     return kept;
   }
-  for (int j = nd - 1; j >= 0; j--) /* the drafts to their lanes' rows: at[j] >= j, so the last first */
+  for (int j = nd - 1; j >= 0; j--) /* the drafts and confidences to their lanes' rows: at[j] >= j, so the last first */
   {
     k[at[j]] = cnt[j];
     if (at[j] != j)
-      memcpy(dr[at[j]], dr[j], sizeof dr[j]);
+      memcpy(dr[at[j]], dr[j], sizeof dr[j]), memcpy(cf[at[j]], cf[j], sizeof cf[j]);
   }
   return n;
 }
@@ -144,15 +145,20 @@ void round_all(Multi *m)
   OsmosSeq *seqs[MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
   int32_t toks[MAX_LANES * (OSMOS_MAX_BLOCK + 1)], picks[MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
   int32_t dr[MAX_LANES][OSMOS_MAX_BLOCK];
+  float cf[MAX_LANES][OSMOS_MAX_BLOCK];
   Lane *go[MAX_LANES];
-  int after[MAX_LANES], kd[MAX_LANES];
+  int kd[MAX_LANES], cap[MAX_LANES], take[MAX_LANES];
   Entry in[MAX_LANES];
   int nin = 0, total = 0;
-  const int n = lanes_of(m, go, after, dr, kd);
+  const int n = lanes_of(m, go, dr, cf, kd);
+  for (int j = 0; j < n; j++)
+    cap[j] = go[j]->g.spec ? lane_cap(m, go[j], kd[j]) : 0;
+  const uint32_t slack = (int)sv->round_tokens > n ? sv->round_tokens - (uint32_t)n : 0;
+  draft_rank_alloc((uint32_t)n, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack, take);
   for (int j = 0; j < n; j++)
   {
     Lane *ln = go[j];
-    const int k = ln->g.spec ? cut(m, ln, kd[j], (int)sv->round_tokens - total - 1 - after[j]) : 0;
+    const int k = take[j];
     in[nin++] = (Entry){ln, total, k, oseq_position(ln->c.s)};
     toks[total] = ln->t;
     memcpy(toks + total + 1, dr[j], (size_t)k * sizeof *toks);

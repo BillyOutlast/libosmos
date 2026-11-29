@@ -70,6 +70,31 @@ bool hy4_joint(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, 
   return ok;
 }
 
+bool hy4_joint_n(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < j->n_runs; r++)
+  {
+    const uint32_t nm = j->run[r].n_mem;
+    if (nm == 1)
+    {
+      const uint32_t m = j->run[r].mem[0], rows = j->run[r].m_rows[0];
+      ok = mv_strided(j->run[r].type, j->run[r].w, rows, cols, x, cols, n, dsts[m], rows, f->st);
+    }
+    else
+    {
+      MvOut outs[HY4_JOINT_MAX];
+      for (uint32_t k = 0; k < nm; k++)
+      {
+        const uint32_t m = j->run[r].mem[k], rows = j->run[r].m_rows[k];
+        outs[k] = (MvOut){dsts[m], rows, rows};
+      }
+      ok = mv_joint(j->run[r].type, j->run[r].w, cols, x, cols, n, outs, nm, f->st);
+    }
+  }
+  return ok;
+}
+
 /* a read's per-head matvecs on the matrix cores: head h's matrix (base + h head_bytes) over x's columns h xh ..
    (rows xs apart: mm_tokens' strided x) into y + h yh (rows ys apart) - mm_tokens a head (mm_group's tiles want rows
    of a whole slab: k_b's 192 columns are not), a token's sums its own */
@@ -141,22 +166,44 @@ static bool select_runs(Hy4Forward *f, const float *ixw, const float *groups, ui
   return ok;
 }
 
-/* a sparse layer's run: its token keys at their positions, the groups they complete pooled, each token's groups -
-   every position the GPU's (pos), none the host's */
-static bool indexer(Hy4Forward *f, Hy4Seq *s, int l, uint32_t off, uint32_t len, const float *ixk, const float *ixw,
-                    bool read)
+/* a sparse layer's indexer across all runs: one ops_rms over all n tokens, then batched rows_at, ix_pool_at and
+   ix_select across the runs (2..4 launches instead of 15 * runs) */
+static bool indexer_runs(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, const float *ixk,
+                         const float *ixw, bool read)
 {
   const Hy4Geometry *g = &f->w->geo;
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t ID = (uint32_t)g->ix_dim, IH = (uint32_t)g->ix_heads, pool = (uint32_t)g->ix_pool;
   const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool);
-  float *kn = f->ixkn + (uint64_t)off * ID;
-  return ops_rms(ixk + (uint64_t)off * ID, ID, ID, hy4_fv(f, L->ix_k_norm), g->rms_eps, len, kn, ID, f->st) &&
-         hy4_rows_at(s->keys[l], kn, f->pos + off, len, ID, f->kring, f->st) &&
-         hy4_ix_pool_at(s->keys[l], f->kring, hy4_dev(f, L->ix_pool_value), hy4_dev(f, L->ix_pool_gate), hy4_fv(f, L->ix_pool_ape),
-                        hy4_fv(f, L->ix_pool_norm), ID, pool, (uint32_t)g->rope_dim, g->rms_eps, f->freqs_sparse,
-                        f->pos + off, len, s->groups[l], f->st) &&
-         select_runs(f, ixw, s->groups[l], off, len, IH, ID, pool, top, read);
+  const uint64_t score_floats =
+      (uint64_t)(f->max_tokens < HY4_SCORE_ROWS ? f->max_tokens : HY4_SCORE_ROWS) * ((uint64_t)f->max_ctx / pool + 1);
+  Hy4RowsAtRun rruns[HY4_MAX_RUNS];
+  Hy4IxPoolRun pruns[HY4_MAX_RUNS];
+  Hy4IxSelectRun sruns[HY4_MAX_RUNS];
+  bool all_small = !read;
+  for (uint32_t r = 0; r < runs; r++)
+  {
+    const uint64_t o = run[r].off;
+    const uint32_t m = run[r].len;
+    Hy4Seq *s = run[r].s;
+    rruns[r] = (Hy4RowsAtRun){s->keys[l], f->ixkn + o * ID, f->pos + o, m};
+    pruns[r] = (Hy4IxPoolRun){s->keys[l], f->pos + o, s->groups[l], m};
+    const uint32_t mg = (uint32_t)f->pin_pos[o + m - 1] / pool + 1;
+    sruns[r] = (Hy4IxSelectRun){f->ixq + o * IH * ID, ixw + o * IH, s->groups[l], f->pos + o, f->sel + o * top,
+                                f->n_sel + o, m, mg};
+    if (m > HY4_SCORE_ROWS)
+      all_small = false;
+  }
+  bool ok = ops_rms(ixk, ID, ID, hy4_fv(f, L->ix_k_norm), g->rms_eps, n, f->ixkn, ID, f->st) &&
+            hy4_rows_at_runs(rruns, runs, ID, f->kring, f->st) &&
+            hy4_ix_pool_at_runs(pruns, runs, f->kring, hy4_dev(f, L->ix_pool_value), hy4_dev(f, L->ix_pool_gate),
+                                hy4_fv(f, L->ix_pool_ape), hy4_fv(f, L->ix_pool_norm), ID, pool, (uint32_t)g->rope_dim,
+                                g->rms_eps, f->freqs_sparse, f->st);
+  if (ok && all_small)
+    return hy4_ix_select_runs(sruns, runs, IH, ID, pool, top, f->scores, score_floats, false, f->ix_spread, f->st);
+  for (uint32_t r = 0; ok && r < runs; r++)
+    ok = select_runs(f, ixw, run[r].s->groups[l], run[r].off, run[r].len, IH, ID, pool, top, read);
+  return ok;
 }
 
 /* DFly2's snapshot (a draft layer reads this one): the run's last rows' picks and counts, into its sequence's */
@@ -185,17 +232,19 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   const uint32_t vd = (uint32_t)g->v_dim, qk = nope + rd, row = lat + rd, ID = (uint32_t)g->ix_dim;
   const uint32_t IH = (uint32_t)g->ix_heads, top = (uint32_t)(g->ix_topk / g->ix_pool);
   const float *freqs = sw ? f->freqs_swa : f->freqs_sparse; /* (the scale qk's: the core's desc) */
-  /* the matrices on xn: a token's one joint (its outputs in jo_attn), else each its own */
-  const bool joint = n == 1 && !read;
+  /* the matrices on xn: a token's one joint (its outputs in jo_attn), n > 1 decode mv_joint straight into each buffer */
+  const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
   const Hy4Joint *J = &f->j_attn[l];
-  float *qr = joint ? f->jo_attn + J->off[0] : f->qr, *kva = joint ? f->jo_attn + J->off[1] : f->kva;
-  float *gt = joint ? f->jo_attn + J->off[2] : f->gt, *ixk = joint ? f->jo_attn + J->off[3] : f->ixk;
-  float *ixw = joint ? f->jo_attn + J->off[4] : f->ixw;
+  float *qr = joint1 ? f->jo_attn + J->off[0] : f->qr, *kva = joint1 ? f->jo_attn + J->off[1] : f->kva;
+  float *gt = joint1 ? f->jo_attn + J->off[2] : f->gt, *ixk = joint1 ? f->jo_attn + J->off[3] : f->ixk;
+  float *ixw = joint1 ? f->jo_attn + J->off[4] : f->ixw;
+  float *dsts[5] = {qr, kva, gt, ixk, ixw};
   bool on_xn = false, on_qres = false; /* (each input's f16 made once: hy4_mat_pair's ready) */
-  bool ok = joint ? hy4_joint(f, J, D, f->xn, f->jo_attn)
-                  : hy4_mat_pair(f, L->q_a, ql, qr, L->kv_a, row, kva, f->xn, D, n, read, &on_xn) &&
-                        hy4_mat_pair(f, L->gate, H * vd, gt, sw ? NULL : L->ix_k, ID, ixk, f->xn, D, n, read, &on_xn) &&
-                        (sw || hy4_mat(f, L->ix_proj, IH, D, f->xn, n, ixw, read));
+  bool ok = joint1    ? hy4_joint(f, J, D, f->xn, f->jo_attn)
+            : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
+                      : hy4_mat_pair(f, L->q_a, ql, qr, L->kv_a, row, kva, f->xn, D, n, read, &on_xn) &&
+                            hy4_mat_pair(f, L->gate, H * vd, gt, sw ? NULL : L->ix_k, ID, ixk, f->xn, D, n, read, &on_xn) &&
+                            (sw || hy4_mat(f, L->ix_proj, IH, D, f->xn, n, ixw, read));
   ok = ok && hy4_part_done(f, 8, &t);
   ok = ok && ops_rms(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->qres, ql, f->st) &&
        hy4_mat_pair(f, L->q_b, H * qk, f->q, sw ? NULL : L->ix_q_b, IH * ID, f->ixq, f->qres, ql, n, read, &on_qres);
@@ -206,22 +255,27 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
                                 H * qk, qk, n, f->qa, H * row, row) &&
                          hy4_mla_qrope(f->q, H, qk, row, rd, freqs, f->pos, n, f->qa, f->st)
                    : hy4_mla_q(f->q, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, f->pos, n, f->qa, f->table, f->st));
-  for (uint32_t r = 0; ok && r < runs; r++)
+  Hy4KvRun kv_runs[HY4_MAX_RUNS];
+  AttnStep asteps[HY4_MAX_RUNS];
+  for (uint32_t r = 0; r < runs; r++)
   {
     const uint64_t o = run[r].off;
     const uint32_t m = run[r].len;
     Hy4Seq *s = run[r].s;
-    ok = hy4_mla_kv(kva + o * row, hy4_fv(f, L->kv_a_norm), lat, rd, g->rms_eps, freqs, f->pos + o, m, s->cache[l],
-                    sw ? f->ring : 0, f->kv8, f->st) && hy4_part_done(f, 10, &t) &&
-         (sw || indexer(f, s, l, (uint32_t)o, m, ixk, ixw, read)) && hy4_part_done(f, 11, &t) &&
-         dfly_snap(f, s, l, (uint32_t)o, m) &&
-         attn_core_run(f->mla[l],
-                       &(AttnStep){.q = f->qa + o * H * row, .n_tok = m, .pos = f->pos + o, .sink = hy4_fv(f, L->sinks),
-                                   .out = f->olat + o * H * lat, .read = read,
-                                   .keys = {.k = s->cache[l], .v = s->cache[l], .sel = sw ? NULL : f->sel + o * top,
-                                            .npick = sw ? NULL : f->n_sel + o, .stride = sw ? 0 : top}},
-                       f->st) && hy4_part_done(f, 12, &t);
+    kv_runs[r] = (Hy4KvRun){kva + o * row, f->pos + o, s->cache[l], m};
+    asteps[r] = (AttnStep){.q = f->qa + o * H * row, .n_tok = m, .pos = f->pos + o, .sink = hy4_fv(f, L->sinks),
+                           .out = f->olat + o * H * lat, .read = read,
+                           .keys = {.k = s->cache[l], .v = s->cache[l], .sel = sw ? NULL : f->sel + o * top,
+                                    .npick = sw ? NULL : f->n_sel + o, .stride = sw ? 0 : top}};
   }
+  ok = ok && hy4_mla_kv_runs(kv_runs, runs, hy4_fv(f, L->kv_a_norm), lat, rd, g->rms_eps, freqs, sw ? f->ring : 0,
+                             f->kv8, f->st) &&
+       hy4_part_done(f, 10, &t) &&
+       (sw || indexer_runs(f, run, runs, n, l, ixk, ixw, read)) &&
+       hy4_part_done(f, 11, &t);
+  for (uint32_t r = 0; ok && r < runs; r++)
+    ok = dfly_snap(f, run[r].s, l, run[r].off, run[r].len);
+  ok = ok && attn_core_run_many(f->mla[l], asteps, runs, f->st) && hy4_part_done(f, 12, &t);
   ok = ok && (read ? heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, f->olat, H * lat, n, f->ao,
                               H * vd, f->vb_xo, f->vb_yo) &&
                          hy4_gate_mul(f->ao, gt, (uint64_t)n * H * vd, f->st)
@@ -239,11 +293,13 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read)
   const Hy4Geometry *g = &f->w->geo;
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-  const bool joint = n == 1 && !read; /* gate and up on xn: a token's one joint */
-  float *ga = joint ? f->jo_ffn + f->j_ffn[l].off[0] : f->ga, *up = joint ? f->jo_ffn + f->j_ffn[l].off[1] : f->up;
+  const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
+  float *ga = joint1 ? f->jo_ffn + f->j_ffn[l].off[0] : f->ga, *up = joint1 ? f->jo_ffn + f->j_ffn[l].off[1] : f->up;
+  float *dsts[2] = {ga, up};
   bool on_xn = false;
-  return (joint ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_ffn)
-                : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
+  return (joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_ffn)
+          : joint_n ? hy4_joint_n(f, &f->j_ffn[l], D, f->xn, n, dsts)
+                    : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
          ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) &&
          hy4_mat(f, L->ffn_down, D, ff, f->act, n, f->out, read) &&
          ops_rms(f->out, D, D, hy4_fv(f, L->post_ffn_norm), g->rms_eps, n, f->y, D, f->st) &&

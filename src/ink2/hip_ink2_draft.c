@@ -58,8 +58,9 @@ static bool dmat(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0
   Ink2MtpDev *d = &f->md;
   const uint32_t type = ink2_type(t0), cols = (uint32_t)t0->dims[0], r0 = (uint32_t)t0->dims[1],
                  r1 = t1 ? (uint32_t)t1->dims[1] : 0;
-  const bool mm = mm_known(type) && mm_fits(type, r0, cols) &&
-                  (!t1 || (ink2_type(t1) == type && (uint32_t)t1->dims[0] == cols && mm_fits(type, r1, cols)));
+  const bool mm = ink2_mm_takes(f, type, r0, cols) &&
+                  (!t1 || (ink2_type(t1) == type && (uint32_t)t1->dims[0] == cols &&
+                           ink2_mm_takes(f, type, r1, cols)));
   if (!mm)
     return ink2_mv(t0, w0, x, n, y0) && (!t1 || ink2_mv(t1, w1, x, n, y1));
   *held = mm_tokens(type, w0, r0, y0, r0, t1 ? w1 : NULL, r1, y1, r1, cols, x, cols, n, d->x16, d->overflow, *held,
@@ -74,7 +75,8 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   Ink2MtpDev *d = &f->md;
   const uint32_t C = (uint32_t)m->n_embd, R = (uint32_t)m->rank, T = f->max_tokens, B = (uint32_t)m->block,
                  VR = (uint32_t)f->w->output->dims[1], KV = kvw(m), Q = qw(m), F = (uint32_t)m->ff,
-                 wide = F > Q ? (F > C ? F : C) : (Q > C ? Q : C); /* the block's widest input */
+                 wide = F > Q ? (F > C ? F : C) : (Q > C ? Q : C), /* the block's widest input */
+                 N = INK2_DRAFT_LANES, NB = N * B, X16 = (NB + MM_TILE - 1) / MM_TILE * MM_TILE; /* a pass's rows */
   bool ok = true;
   for (int l = 0; ok && l < m->n_layers; l++)
   {
@@ -157,16 +159,17 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   } b[] = {
       {(void **)&d->taps, (uint64_t)T * m->n_taps * C * 4}, {(void **)&d->mix, (uint64_t)T * C * 4},
       {(void **)&d->kctx, (uint64_t)T * KV * 4}, {(void **)&d->vctx, (uint64_t)T * KV * 4},
-      {(void **)&d->x, (uint64_t)B * C * 4}, {(void **)&d->res, (uint64_t)B * C * 4}, {(void **)&d->nrm, (uint64_t)B * C * 4},
-      {(void **)&d->q, (uint64_t)B * Q * 4}, {(void **)&d->kb, (uint64_t)B * KV * 4}, {(void **)&d->vb, (uint64_t)B * KV * 4},
-      {(void **)&d->att, (uint64_t)B * Q * 4}, {(void **)&d->ob, (uint64_t)B * C * 4}, {(void **)&d->g, (uint64_t)B * F * 4},
-      {(void **)&d->u, (uint64_t)B * F * 4}, {(void **)&d->hf, (uint64_t)B * 2 * C * 4},
-      {(void **)&d->inv, (uint64_t)B * 3 * R * 4}, {(void **)&d->vec, 2 * R * 4}, {(void **)&d->p, 3 * R * 4},
-      {(void **)&d->state, R * 4}, {(void **)&d->latent, R * 4}, {(void **)&d->corr, (uint64_t)VR * 4},
-      {(void **)&d->base, (uint64_t)B * VR * 4}, {(void **)&d->lg, ink2_mtp_pick_scratch()}, {(void **)&d->probs, B * 4},
-      {(void **)&d->scr, attn_core_scratch(&ad)}, {(void **)&d->f_rnn, C * 4},
-      {(void **)&d->pos, B * 4}, {(void **)&d->prev, 4}, {(void **)&d->ids, B * 4},
-      {&d->x16, (uint64_t)MM_TILE * wide * 2}, {(void **)&d->overflow, 4},
+      {(void **)&d->x, (uint64_t)NB * C * 4}, {(void **)&d->res, (uint64_t)NB * C * 4}, {(void **)&d->nrm, (uint64_t)NB * C * 4},
+      {(void **)&d->q, (uint64_t)NB * Q * 4}, {(void **)&d->kb, (uint64_t)NB * KV * 4}, {(void **)&d->vb, (uint64_t)NB * KV * 4},
+      {(void **)&d->att, (uint64_t)NB * Q * 4}, {(void **)&d->ob, (uint64_t)NB * C * 4}, {(void **)&d->g, (uint64_t)NB * F * 4},
+      {(void **)&d->u, (uint64_t)NB * F * 4}, {(void **)&d->hf, (uint64_t)NB * 2 * C * 4},
+      {(void **)&d->inv, (uint64_t)NB * 3 * R * 4}, {(void **)&d->vec, (uint64_t)N * 2 * R * 4}, {(void **)&d->p, (uint64_t)N * 3 * R * 4},
+      {(void **)&d->state, (uint64_t)N * R * 4}, {(void **)&d->latent, (uint64_t)N * R * 4}, {(void **)&d->corr, (uint64_t)N * VR * 4},
+      {(void **)&d->base, (uint64_t)NB * VR * 4}, {(void **)&d->lg, (uint64_t)N * ink2_mtp_pick_scratch()},
+      {(void **)&d->probs, NB * 4}, {(void **)&d->scr, (uint64_t)N * attn_core_scratch(&ad)},
+      {(void **)&d->f_rnn, (uint64_t)N * C * 4},
+      {(void **)&d->pos, NB * 4}, {(void **)&d->prev, N * 4}, {(void **)&d->ids, NB * 4},
+      {&d->x16, (uint64_t)X16 * wide * 2}, {(void **)&d->overflow, 4},
   };
   for (size_t i = 0; i < sizeof b / sizeof *b; i++)
     if (!ink2_dalloc(f, b[i].p, b[i].bytes))
@@ -174,7 +177,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   for (int l = 0; l < m->n_layers; l++)
   {
     const AttnCoreDesc ld = mtp_desc(f, l, B);
-    if (!(d->attn[l] = attn_core_create(&ld, d->scr, attn_core_scratch(&ad), err)))
+    if (!(d->attn[l] = attn_core_create(&ld, d->scr, (uint64_t)N * attn_core_scratch(&ad), err)))
       return false;
   }
   d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
@@ -224,6 +227,16 @@ static bool positions(Ink2Forward *f, int32_t p0, uint32_t n)
   for (uint32_t i = 0; i < n; i++)
     pos[i] = p0 + (int32_t)i;
   return hipMemcpy(f->md.pos, pos, n * 4, hipMemcpyHostToDevice) == hipSuccess;
+}
+
+/* a pass's lanes' blocks: lane i's B rows from its sequence's position */
+static bool lane_positions(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, uint32_t B)
+{
+  int32_t pos[INK2_DRAFT_LANES * INK2_MTP_BLOCK];
+  for (uint32_t i = 0; i < lanes; i++)
+    for (uint32_t r = 0; r < B; r++)
+      pos[i * B + r] = s[i]->pos + (int32_t)r;
+  return hipMemcpy(f->md.pos, pos, (size_t)lanes * B * 4, hipMemcpyHostToDevice) == hipSuccess;
 }
 
 bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -282,112 +295,141 @@ bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char er
 }
 
 /* a drafter layer over the block (B rows at positions pos .. ; d->x its input on the first, d->ob the last's MLP) */
-static bool layer(Ink2Forward *f, const Ink2Seq *s, int l, uint32_t B, int32_t pos)
+/* a drafter layer over a pass's lanes' blocks (lane i's B rows from i * B; d->x their input on the first, d->ob the
+   last's MLP): its matrices once over them all, each lane's attention on its own ring */
+static bool layer(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, int l, uint32_t B)
 {
   const Ink2Mtp *m = f->mtp;
   const Ink2MtpLayer *L = &m->layer[l];
   Ink2MtpDev *d = &f->md;
   const uint32_t C = (uint32_t)m->n_embd, KV = kvw(m), Q = qw(m), H = (uint32_t)m->n_heads,
-                 KH = (uint32_t)m->n_kv_heads, F = (uint32_t)m->ff;
+                 KH = (uint32_t)m->n_kv_heads, F = (uint32_t)m->ff, n = lanes * B;
   bool ok = true;
   if (l == 0) /* residual the input, normed */
-    ok = hipMemcpyAsync(d->res, d->x, (uint64_t)B * C * 4, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
+    ok = hipMemcpyAsync(d->res, d->x, (uint64_t)n * C * 4, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
   else /* residual += the last MLP's */
-    ok = ink2_axpy(d->res, d->ob, (uint64_t)B * C, 1.0f, NULL);
-  int32_t from = s->mfrom;
-  if ((int64_t)pos - from > (int64_t)s->mrows[l]) /* the ring's newest */
-    from = pos - (int32_t)s->mrows[l];
+    ok = ink2_axpy(d->res, d->ob, (uint64_t)n * C, 1.0f, NULL);
   bool held = false, att = false, post = false, act = false;
-  return ok && ops_rms(d->res, C, C, d->in_norm[l], m->eps, B, d->nrm, C, NULL) &&
-         dmat(f, L->q, d->wq[l], d->q, NULL, NULL, NULL, d->nrm, B, &held) &&
-         dmat(f, L->k, d->wk[l], d->kb, L->v, d->wv[l], d->vb, d->nrm, B, &held) &&
-         ops_rms(d->q, INK2_MTP_HEAD, INK2_MTP_HEAD, d->q_norm[l], m->eps, B * H, d->q, INK2_MTP_HEAD, NULL) &&
-         ops_rms(d->kb, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm[l], m->eps, B * KH, d->kb, INK2_MTP_HEAD, NULL) &&
-         q4x_df_rope(d->q, B, H, Q, d->pos, m->rope_base, NULL) &&
-         q4x_df_rope(d->kb, B, KH, KV, d->pos, m->rope_base, NULL) &&
-         attn_core_run(d->attn[l],
-                       &(AttnStep){.q = d->q, .n_tok = B, .pos0 = (uint32_t)pos, .out = d->att,
-                                   .keys = {.k = s->mk[l], .v = s->mv[l], .key0 = (uint32_t)from, .own_k = d->kb,
-                                            .own_v = d->vb}},
-                       NULL) &&
-         dmat(f, L->o, d->wo[l], d->ob, NULL, NULL, NULL, d->att, B, &att) &&
-         ink2_axpy(d->res, d->ob, (uint64_t)B * C, 1.0f, NULL) &&
-         ops_rms(d->res, C, C, d->post_norm[l], m->eps, B, d->nrm, C, NULL) &&
-         dmat(f, L->gate, d->wgate[l], d->g, L->up, d->wup[l], d->u, d->nrm, B, &post) &&
-         q4x_swiglu(d->g, d->u, (uint64_t)B * F, d->g, NULL, NULL) &&
-         dmat(f, L->down, d->wdown[l], d->ob, NULL, NULL, NULL, d->g, B, &act);
+  ok = ok && ops_rms(d->res, C, C, d->in_norm[l], m->eps, n, d->nrm, C, NULL) &&
+       dmat(f, L->q, d->wq[l], d->q, NULL, NULL, NULL, d->nrm, n, &held) &&
+       dmat(f, L->k, d->wk[l], d->kb, L->v, d->wv[l], d->vb, d->nrm, n, &held) &&
+       ops_rms(d->q, INK2_MTP_HEAD, INK2_MTP_HEAD, d->q_norm[l], m->eps, n * H, d->q, INK2_MTP_HEAD, NULL) &&
+       ops_rms(d->kb, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm[l], m->eps, n * KH, d->kb, INK2_MTP_HEAD, NULL) &&
+       q4x_df_rope(d->q, n, H, Q, d->pos, m->rope_base, NULL) &&
+       q4x_df_rope(d->kb, n, KH, KV, d->pos, m->rope_base, NULL);
+  AttnStep ast[INK2_DRAFT_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    const int32_t pos = s[i]->pos;
+    int32_t from = s[i]->mfrom;
+    if ((int64_t)pos - from > (int64_t)s[i]->mrows[l]) /* the ring's newest */
+      from = pos - (int32_t)s[i]->mrows[l];
+    const uint64_t r0 = (uint64_t)i * B;
+    ast[i] = (AttnStep){.q = d->q + r0 * Q, .n_tok = B, .pos0 = (uint32_t)pos, .out = d->att + r0 * Q,
+                        .keys = {.k = s[i]->mk[l], .v = s[i]->mv[l], .key0 = (uint32_t)from,
+                                 .own_k = d->kb + r0 * KV, .own_v = d->vb + r0 * KV}};
+  }
+  ok = ok && attn_core_run_many(d->attn[l], ast, lanes, NULL);
+  return ok && dmat(f, L->o, d->wo[l], d->ob, NULL, NULL, NULL, d->att, n, &att) &&
+         ink2_axpy(d->res, d->ob, (uint64_t)n * C, 1.0f, NULL) &&
+         ops_rms(d->res, C, C, d->post_norm[l], m->eps, n, d->nrm, C, NULL) &&
+         dmat(f, L->gate, d->wgate[l], d->g, L->up, d->wup[l], d->u, d->nrm, n, &post) &&
+         q4x_swiglu(d->g, d->u, (uint64_t)n * F, d->g, NULL, NULL) &&
+         dmat(f, L->down, d->wdown[l], d->ob, NULL, NULL, NULL, d->g, n, &act);
+}
+
+bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
+                        float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                        char err[OSMOS_ERR])
+{
+  if (!f || !f->mtp || !s || !y || !counts || !lanes || lanes > INK2_DRAFT_LANES ||
+      (max && (!drafts || !conf || stride < max)))
+    return osmos_fail(err, "no forward with a drafter, no sequences or room, or not 1 .. INK2_DRAFT_LANES of them");
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    if (!s[i] || s[i]->f != f)
+      return osmos_fail(err, "a sequence of another forward");
+    if (s[i]->failed)
+      return osmos_fail(err, "a sequence after a failed step: load it, or make another");
+    if (y[i] < 0 || y[i] >= f->w->geo.n_vocab)
+      return osmos_fail(err, "a token not of the vocabulary");
+    if (s[i]->mend != s[i]->pos || s[i]->mfrom >= s[i]->mend || !s[i]->mlast_ok)
+      return osmos_fail(err, "the drafter's context not seeded to the sequence's position");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "a sequence twice");
+    counts[i] = 0;
+  }
+  if (!overflow_settle(&f->md.ovf, err))
+    return false;
+  const Ink2Mtp *m = f->mtp;
+  Ink2MtpDev *d = &f->md;
+  const uint32_t C = (uint32_t)m->n_embd, B = (uint32_t)m->block, R = (uint32_t)m->rank, K = (uint32_t)m->n_taps,
+                 VR = (uint32_t)f->w->output->dims[1], V = (uint32_t)f->w->geo.n_vocab, n = lanes * B;
+  const uint32_t steps = max < B - 1 ? max : B - 1;
+  if (!steps)
+    return true;
+  bool held = false;
+  /* each lane's block: its anchor's normed embedding (the target's; row i * B), then mask rows */
+  bool ok = lane_positions(f, s, lanes, B) &&
+            hipMemcpy(d->prev, y, (size_t)lanes * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            ops_embed(f->w->embed->type, f->embed, C, d->prev, lanes, 1, d->nrm, NULL) &&
+            ops_rms(d->nrm, C, C, f->embed_norm, f->w->geo.rms_eps, lanes, d->x, B * C, NULL) &&
+            ink2_mtp_fill_mask(d->x, d->mask, lanes, B, C, NULL);
+  for (int l = 0; ok && l < m->n_layers; l++)
+    ok = layer(f, s, lanes, l, B);
+  /* the final norm, each lane's features (its last context position's taps mixed), the steps' invariant packed
+     beside the draft rows (skipping unused row 0 per lane in the LM head via dead buffer d->x) */
+  const float *mlasts[INK2_DRAFT_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
+    mlasts[i] = s[i]->mlast;
+  ok = ok && ink2_axpy(d->res, d->ob, (uint64_t)n * C, 1.0f, NULL) &&
+       ops_rms(d->res, C, C, d->norm, m->eps, n, d->nrm, C, NULL) &&
+       ink2_mtp_mix_ptrs(mlasts, lanes, K, d->alpha + (size_t)m->n_layers * K, C, d->f_rnn, NULL) &&
+       ops_rms(d->f_rnn, C, C, d->m_dflare, m->eps, lanes, d->f_rnn, C, NULL) &&
+       ink2_mtp_pack_hf(d->nrm, d->f_rnn, lanes, B, steps, C, d->hf, d->x, NULL) &&
+       dmat(f, f->w->output, f->output, d->base, NULL, NULL, NULL, d->x, lanes * steps, &held) &&
+       mv_strided(T_F32, d->w_hf, 3 * R, 2 * C, d->hf, 2 * C, lanes * steps, d->inv, 3 * R, NULL) &&
+       hipMemsetAsync(d->state, 0, (uint64_t)lanes * R * 4, NULL) == hipSuccess;
+  /* the Markov steps: every lane's together in batched launches - the state projection and the fold (the head's rank
+     columns, read whole a step) once for them all, each lane's input, update and pick batched across lanes */
+  for (uint32_t st = 0; ok && st < steps; st++)
+  {
+    ok = ink2_mtp_markov_in_many(d->state, d->w1, st ? d->ids + st - 1 : d->prev, st ? B : 1, lanes, R, d->vec, NULL) &&
+         mv_run(T_F32, d->w_sp, 3 * R, 2 * R, d->vec, lanes, d->p, NULL) &&
+         ink2_mtp_markov_gru_many(d->p, d->inv + (uint64_t)st * 3 * R, steps * 3 * R, d->rnn_b, lanes, R, d->state,
+                                  d->latent, NULL) &&
+         mv_run(T_Q8_0, d->fold, VR, R, d->latent, lanes, d->corr, NULL) &&
+         ink2_mtp_markov_pick_many(d->base + (uint64_t)st * VR, steps * VR, d->corr, VR, d->fold_b,
+                                   f->w->geo.logit_softcap, V, lanes, d->lg, d->ids + st, B, d->probs + st, B, NULL);
+  }
+  int32_t ids[INK2_DRAFT_LANES * INK2_MTP_BLOCK], overflow = 0;
+  float p[INK2_DRAFT_LANES * INK2_MTP_BLOCK];
+  ok = ok && hipMemcpy(ids, d->ids, (size_t)n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+       hipMemcpy(p, d->probs, (size_t)n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+       hipMemcpy(&overflow, d->overflow, 4, hipMemcpyDeviceToHost) == hipSuccess;
+  if (!ok)
+    return osmos_fail(err, "a GPU call failed (a draft)");
+  if (overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+      counts[i] = 0;
+    return overflow_reset(&d->ovf, err);
+  }
+  for (uint32_t i = 0; i < lanes; i++) /* each lane's drafts while they hold (draft_accept) */
+  {
+    float cum = 1.0f;
+    int k = 0;
+    for (; k < (int)steps && draft_accept(p[i * B + k], conf_min, cum_min, &cum); k++)
+      drafts[(uint64_t)i * stride + k] = ids[i * B + k], conf[(uint64_t)i * stride + k] = p[i * B + k];
+    counts[i] = k;
+  }
+  return true;
 }
 
 int ink2_seq_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                    float *conf, char err[OSMOS_ERR])
 {
-  if (!f || !s || s->f != f || !f->mtp || (max && (!drafts || !conf)))
-    return osmos_fail(err, "no forward with a drafter, a sequence of another forward, or no room"), -1;
-  if (s->failed)
-    return osmos_fail(err, "a sequence after a failed step: load it, or make another"), -1;
-  if (!overflow_settle(&f->md.ovf, err))
-    return -1;
-  if (y < 0 || y >= f->w->geo.n_vocab)
-    return osmos_fail(err, "a token not of the vocabulary"), -1;
-  if (s->mend != s->pos || s->mfrom >= s->mend || !s->mlast_ok)
-    return osmos_fail(err, "the drafter's context not seeded to the sequence's position"), -1;
-  const Ink2Mtp *m = f->mtp;
-  Ink2MtpDev *d = &f->md;
-  const uint32_t C = (uint32_t)m->n_embd, B = (uint32_t)m->block, R = (uint32_t)m->rank, K = (uint32_t)m->n_taps,
-                 VR = (uint32_t)f->w->output->dims[1], V = (uint32_t)f->w->geo.n_vocab;
-  const uint32_t steps = max < B - 1 ? max : B - 1;
-  if (!steps)
-    return 0;
-  const int32_t pos = s->pos;
-  bool held = false;
-  /* the block: the anchor's normed embedding (the target's), then mask rows */
-  bool ok = positions(f, pos, B) && hipMemcpy(d->prev, &y, 4, hipMemcpyHostToDevice) == hipSuccess &&
-            ops_embed(f->w->embed->type, f->embed, C, d->prev, 1, 1, d->x, NULL) &&
-            ops_rms(d->x, C, C, f->embed_norm, f->w->geo.rms_eps, 1, d->x, C, NULL);
-  for (uint32_t r = 1; ok && r < B; r++)
-    ok = hipMemcpyAsync(d->x + (uint64_t)r * C, d->mask, (uint64_t)C * 4, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
-  for (int l = 0; ok && l < m->n_layers; l++)
-    ok = layer(f, s, l, B, pos);
-  /* the final norm, the head on rows 1 .. steps (uncapped), the features: the last context position's taps mixed */
-  ok = ok && ink2_axpy(d->res, d->ob, (uint64_t)B * C, 1.0f, NULL) &&
-       ops_rms(d->res, C, C, d->norm, m->eps, B, d->nrm, C, NULL) &&
-       dmat(f, f->w->output, f->output, d->base, NULL, NULL, NULL, d->nrm + C, steps, &held) &&
-       ink2_mtp_mix(s->mlast, K, d->alpha + (size_t)m->n_layers * K, 1, C, d->f_rnn, NULL) &&
-       ops_rms(d->f_rnn, C, C, d->m_dflare, m->eps, 1, d->f_rnn, C, NULL);
-  /* the steps' invariant: rnn_proj's [hidden | features] columns on each row's (bias added in the step) */
-  for (uint32_t r = 0; ok && r < steps; r++)
-    ok = hipMemcpyAsync(d->hf + (uint64_t)r * 2 * C, d->nrm + (uint64_t)(r + 1) * C, (uint64_t)C * 4,
-                        hipMemcpyDeviceToDevice, NULL) == hipSuccess &&
-         hipMemcpyAsync(d->hf + (uint64_t)r * 2 * C + C, d->f_rnn, (uint64_t)C * 4, hipMemcpyDeviceToDevice, NULL) ==
-             hipSuccess;
-  ok = ok && mv_run(T_F32, d->w_hf, 3 * R, 2 * C, d->hf, steps > MV_MAX_TOKENS ? MV_MAX_TOKENS : steps, d->inv, NULL) &&
-       hipMemsetAsync(d->state, 0, R * 4, NULL) == hipSuccess;
-  for (uint32_t st = 0; ok && st < steps; st++)
-  {
-    const int32_t *prev = st ? d->ids + st - 1 : d->prev;
-    ok = ink2_mtp_markov_in(d->state, d->w1, prev, R, d->vec, NULL) &&
-         mv_run(T_F32, d->w_sp, 3 * R, 2 * R, d->vec, 1, d->p, NULL) &&
-         ink2_mtp_markov_gru(d->p, d->inv + (uint64_t)st * 3 * R, d->rnn_b, R, d->state, d->latent, NULL) &&
-         mv_run(T_Q8_0, d->fold, VR, R, d->latent, 1, d->corr, NULL) &&
-         ink2_mtp_markov_pick(d->base + (uint64_t)st * VR, d->corr, d->fold_b, f->w->geo.logit_softcap, V, d->lg,
-                              d->ids + st, d->probs + st, NULL);
-  }
-  int32_t ids[INK2_MTP_BLOCK], overflow = 0;
-  float p[INK2_MTP_BLOCK];
-  ok = ok && hipMemcpy(ids, d->ids, steps * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-       hipMemcpy(p, d->probs, steps * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-       hipMemcpy(&overflow, d->overflow, 4, hipMemcpyDeviceToHost) == hipSuccess;
-  if (!ok)
-    return osmos_fail(err, "a GPU call failed (a draft)"), -1;
-  if (overflow)
-    return overflow_reset(&d->ovf, NULL), osmos_fail(err, "a draft's activations past f16's range"), -1;
-  int k = 0;
-  float cum = 1.0f;
-  for (; k < (int)steps; k++)
-  {
-    if (!draft_accept(p[k], conf_min, cum_min, &cum))
-      break;
-    drafts[k] = ids[k], conf[k] = p[k];
-  }
-  return k;
+  int n = 0;
+  return ink2_seq_draft_all(f, &s, &y, 1, max, conf_min, cum_min, drafts, conf, max, &n, err) ? n : -1;
 }

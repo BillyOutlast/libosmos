@@ -106,11 +106,21 @@ uint64_t hy4_identity(const Hy4Forward *f);
    the tokens. hy4_seq_draft: up to `most` drafts after y (HY4_DFLY_DRAFTS at most), each kept while its probability
    under the draft's own logits is at least conf_min and their product at least cum_min - the count; 0 when the last
    step kept no snapshot of the position before (a load, a prompt not run to its end) or the block would pass max_ctx;
-   -1 with why on a GPU failure */
+   -1 with why on a GPU failure. hy4_seq_draft_all: up to HY4_DRAFT_LANES sequences (each once) in one pass, each of
+   them a block of `most` drafts (hy4_seq_draft_most's, the same for every lane: refused otherwise) - every lane's
+   rows through the layers' matrices together (each lane's keys, target picks and attention its own), the correction
+   and the head once a chain step for them all; lane i's drafts at drafts / conf + i * stride, its count counts[i],
+   each the bits of drafting it alone (hy4_seq_draft: draft_all of one); false with why */
 #define HY4_DFLY_DRAFTS 5
 #define HY4_DFLY_LAYERS 5
+#define HY4_DRAFT_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, the head's and correction's one-row matvecs'
+                             rows a launch (their weights read once for them all) */
 int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
                   float *conf, char err[OSMOS_ERR]);
+uint32_t hy4_seq_draft_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most);
+bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t most,
+                       float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                       char err[OSMOS_ERR]);
 
 /* a sequence as one byte string (a header, every layer's rows below the position, the rings, the last tokens, then a
    sum) - load refuses another identity or format, a size not its position's, a damaged string: the sequence then

@@ -9,6 +9,7 @@
 #include "x16side.h"
 
 extern "C" {
+#include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/ops.h"
 }
@@ -759,5 +760,205 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
   return true;
 }
 
+// Multi-sequence batched decode/verify for ATTN_BLOCK_HEADS (HD == Q4X_HEAD_DIM): each flattened token carries its own
+// q, cache (kc, vc), QSA picks, gate, output and optional x16 side output, producing fa_kernel + fa_merge_kernel's
+// exact bits in 2 launches instead of 2 * n_steps.
+constexpr uint32_t kManyTokMax = 16;
+
+struct ManyTok {
+  const float* q;
+  const uint8_t *kc, *vc;
+  const float* gate;
+  float* out;
+  const int32_t *sel, *npick;
+  void* x16;
+  int32_t* overflow;
+  uint32_t pos, blocks, x16_row;
+};
+
+template <uint32_t N>
+struct ManyBatch {
+  ManyTok t[N];
+};
+
+template <int HD, uint32_t N>
+__global__ __launch_bounds__(kWaves * 32) void fa_many_kernel(ManyBatch<N> b, uint32_t nt, uint32_t heads,
+                                                              uint32_t kv_heads, uint32_t ratio, uint32_t window,
+                                                              uint32_t slots, float scale, float* ml, float* po) {
+  constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD;
+  __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kWaves][kTile * kKeyLds];
+  const uint32_t G = heads / kv_heads, t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
+  const uint32_t wave = threadIdx.x / 32;
+  const ManyTok& tk = b.t[t];
+  const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
+  const Q4xPick pk = {tk.sel, tk.npick, ratio, tk.blocks};
+  const Keys keys = keys_of(pk, 0, tk.pos, window, slots);
+  const uint32_t k0 = chunk * kChunk;
+  if (k0 >= keys.len) return;
+  const uint32_t k1 = k0 + kChunk < keys.len ? k0 + kChunk : keys.len;
+  for (uint32_t i = threadIdx.x; i < kTile * kHead; i += kWaves * 32) {
+    const uint32_t r = i / kHead, d = i % kHead;
+    qs[r * kRowLds + d] = (_Float16) (r < G ? tk.q[(uint64_t) (kvh * G + r) * kHead + d] : 0.0f);
+  }
+  int32_t lim[osmos_slots];
+  float m[osmos_slots], l[osmos_slots];
+  for (int r = 0; r < osmos_slots; r++)
+    lim[r] = (uint32_t) osmos_slot_row(r) < G ? (int32_t) keys.len - 1 : -1, m[r] = -INFINITY, l[r] = 0.0f;
+  f8 o[kHead / kTile / kWaves] = {};
+  Raw<HD> raw;
+  raw_fetch<HD>(raw, tk.kc, tk.vc, row, kvh, keys, k0, k1);
+  for (uint32_t kb = k0; kb < k1; kb += kTile) {
+    __syncthreads();
+    raw_store<HD>(raw, ks, vt);
+    __syncthreads();
+    if (kb + kTile < k1) raw_fetch<HD>(raw, tk.kc, tk.vc, row, kvh, keys, kb + kTile, k1);
+    f8 sacc = {};
+    for (int g = 0; g < kHead / kTile; g++)
+      sacc = osmos_mma(osmos_load_a(qs + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
+    float sv[8], alpha[osmos_slots];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int32_t key = (int32_t) (kb + osmos_acc_col(j));
+      sv[j] = key <= lim[osmos_slot(j)] ? sacc[j] * scale : -INFINITY;
+    }
+#pragma unroll
+    for (int r = 0; r < osmos_slots; r++) {
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+      const float mn = fmaxf(m[r], osmos_row_max(mx));
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) {
+          const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+          sum += pv;
+          ps[wave][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
+        }
+      alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+      l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
+    }
+    osmos_wave_barrier();
+    const osmos_fa pa = osmos_load_a(ps[wave], kKeyLds);
+#pragma unroll
+    for (int nti = 0; nti < kHead / kTile / kWaves; nti++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) o[nti][j] *= alpha[osmos_slot(j)];
+      const uint32_t col0 = (wave * (kHead / kTile / kWaves) + nti) * kTile;
+      o[nti] = osmos_mma(pa, osmos_load_b_s(vt + col0 * kKeyLds, kKeyLds), o[nti]);
+    }
+    osmos_wave_barrier();
+  }
+  const uint64_t base = ((uint64_t) chunk * kv_heads + kvh) * nt * G;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t r = osmos_acc_row(j), R = t * G + r;
+    if (r >= G) continue;
+    if (wave == 0 && osmos_acc_col(j) == 0)
+      ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
+#pragma unroll
+    for (int nti = 0; nti < kHead / kTile / kWaves; nti++)
+      po[(base + R) * kHead + (wave * (kHead / kTile / kWaves) + nti) * kTile + osmos_acc_col(j)] = o[nti][j];
+  }
+}
+
+template <int HD, uint32_t N>
+__global__ __launch_bounds__(HD) void fa_merge_many_kernel(ManyBatch<N> b, const float* ml, const float* po,
+                                                           uint32_t nt, uint32_t heads, uint32_t kv_heads,
+                                                           uint32_t ratio, uint32_t window, uint32_t gate_span) {
+  constexpr int kHead = HD;
+  const uint32_t t = blockIdx.x / heads, h = blockIdx.x % heads, d = threadIdx.x, G = heads / kv_heads;
+  const uint32_t rows = nt * G, R = t * G + h % G, kvh = h / G;
+  const ManyTok& tk = b.t[t];
+  const Q4xPick pk = {tk.sel, tk.npick, ratio, tk.blocks};
+  const uint32_t last = (keys_of(pk, 0, tk.pos, window).len - 1) / kChunk;
+  float mx = -INFINITY;
+  for (uint32_t c = 0; c <= last; c++) mx = fmaxf(mx, ml[(((uint64_t) c * kv_heads + kvh) * rows + R) * 2]);
+  float sum = 0.0f, acc = 0.0f;
+  for (uint32_t c = 0; c <= last; c++) {
+    const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
+    const float w = expf(ml[at * 2] - mx);
+    sum += ml[at * 2 + 1] * w, acc += po[at * kHead + d] * w;
+  }
+  const uint64_t hi = (uint64_t) h * kHead + d;
+  const float val = acc / sum * sigmoid(tk.gate[hi / gate_span]);
+  tk.out[hi] = val;
+  if (tk.x16) {
+    const Q4xX16 side = {tk.x16, tk.overflow, heads * kHead, tk.x16_row};
+    x16_side(side, hi, val);
+  }
+}
+
+template <int HD, uint32_t N>
+inline bool launch_many_n(const ManyTok* toks, uint32_t nt, uint32_t chunks, uint32_t heads, uint32_t kv_heads,
+                          uint32_t ratio, uint32_t window, uint32_t slots, uint32_t gate_span, float scale,
+                          float* scratch, hipStream_t stream) {
+  ManyBatch<N> b{};
+  for (uint32_t i = 0; i < nt; i++) b.t[i] = toks[i];
+  const uint32_t rows = nt * (heads / kv_heads);
+  float *ml = scratch, *po = scratch + (uint64_t) 2 * chunks * kv_heads * rows;
+  fa_many_kernel<HD, N><<<dim3(nt, kv_heads, chunks), kWaves * 32, 0, stream>>>(
+      b, nt, heads, kv_heads, ratio, window, slots, scale, ml, po);
+  if (!ok()) return false;
+  fa_merge_many_kernel<HD, N><<<nt * heads, HD, 0, stream>>>(b, ml, po, nt, heads, kv_heads, ratio, window, gate_span);
+  return ok();
+}
+
+inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
+                     uint64_t scratch_bytes, hipStream_t stream) {
+  if (d.dk != Q4X_HEAD_DIM) return false;
+  const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
+  const uint64_t qs = (uint64_t) d.heads * d.dk, os = (uint64_t) d.heads * d.dv, gs = (uint64_t) d.heads * d.dv / span;
+  const uint64_t scratch_floats = scratch_bytes / sizeof(float);
+  const uint64_t per_tok_chunk = (uint64_t) d.heads * (Q4X_HEAD_DIM + 2);
+  const float scale = 1.0f / sqrtf((float) Q4X_HEAD_DIM);
+
+  ManyTok buf[kManyTokMax];
+  uint32_t m = 0, max_chunks = 0;
+  auto flush = [&]() -> bool {
+    if (!m) return true;
+    const bool r = m <= 8 ? launch_many_n<Q4X_HEAD_DIM, 8>(buf, m, max_chunks, d.heads, d.kv_heads, d.ratio, d.window,
+                                                           d.slots, span, scale, scratch, stream)
+                          : launch_many_n<Q4X_HEAD_DIM, kManyTokMax>(buf, m, max_chunks, d.heads, d.kv_heads, d.ratio,
+                                                                     d.window, d.slots, span, scale, scratch, stream);
+    m = 0, max_chunks = 0;
+    return r;
+  };
+
+  for (uint32_t s = 0; s < n_steps; s++) {
+    const AttnStep& stp = steps[s];
+    const AttnKeys& k = stp.keys;
+    const bool has_pick = k.sel != nullptr;
+    const uint64_t picked = has_pick ? (uint64_t) d.ratio * k.stride + d.ratio - 1 : 0;
+    for (uint32_t t = 0; t < stp.n_tok; t++) {
+      const uint32_t pos = stp.pos0 + t;
+      uint64_t dense = (uint64_t) pos + 1;
+      if (d.window && dense > d.window) dense = d.window;
+      const uint64_t len = has_pick && picked < dense ? picked : dense;
+      const uint32_t ch = (uint32_t) ((len - 1) / kChunk + 1);
+      const uint32_t next_ch = ch > max_chunks ? ch : max_chunks;
+      if (m > 0 && (m == kManyTokMax || (uint64_t) next_ch * (m + 1) * per_tok_chunk > scratch_floats)) {
+        if (!flush()) return false;
+      }
+      if ((uint64_t) ch * per_tok_chunk > scratch_floats) return false;
+      buf[m++] = {stp.q + t * qs,
+                  (const uint8_t*) k.k,
+                  (const uint8_t*) k.v,
+                  stp.gate + t * gs,
+                  stp.out + t * os,
+                  has_pick ? k.sel + (uint64_t) t * k.stride : nullptr,
+                  has_pick ? k.npick + t : nullptr,
+                  stp.x16,
+                  stp.overflow,
+                  pos,
+                  has_pick ? k.stride : 0,
+                  stp.x16_row0 + t};
+      if (ch > max_chunks) max_chunks = ch;
+    }
+  }
+  return flush();
+}
 
 }  // namespace attn_q4x

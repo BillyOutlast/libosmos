@@ -24,6 +24,7 @@ typedef struct Model
 typedef struct Eng
 {
   OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
+  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
   Forward *f;
   Drafter *d;      /* or NULL */
   uint64_t *picks; /* or NULL: held while the forward is */
@@ -135,6 +136,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->budget = forward_budget(f), s->cpu_picks = forward_cpu_picks(f);
   forward_guesses(f, &s->streamed, &s->guessed, &s->guess_read);
   forward_waits(f, s->waits, s->wait_ns);
+  s->draft_passes = ((const Eng *)p)->draft_passes;
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -162,6 +164,7 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { forward_kept_view(((const Eng *)p)->f, k); }
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->d ? DRAFTER_BLOCK : 0; }
+static bool e_whole(const void *p) { return forward_whole(((const Eng *)p)->f); }
 
 static void *s_create(void *p, char err[OSMOS_ERR]) { return seq_create(((Eng *)p)->f, err); }
 static void s_destroy(void *s) { seq_destroy(s); }
@@ -187,10 +190,25 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return drafter_seed(((Eng *)p)->d, s, from, to, err);
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
+/* the sequences' drafts in passes of DRAFTER_LANES (drafter_draft_all: the drafter once a pass for them all) */
+static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
+                        int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
+                        char err[OSMOS_ERR])
 {
-  return drafter_draft(((Eng *)p)->d, s, y, conf_min, cum_min, drafts, conf, err);
+  _Static_assert(DRAFTER_BLOCK <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
+  Eng *e = p;
+  Seq *s[DRAFTER_LANES];
+  for (uint32_t at = 0; at < n; at += DRAFTER_LANES)
+  {
+    const uint32_t k = n - at < DRAFTER_LANES ? n - at : DRAFTER_LANES;
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    if (!drafter_draft_all(e->d, s, y + at, k, conf_min, cum_min, drafts[at], conf[at], OSMOS_MAX_BLOCK, counts + at,
+                           err))
+      return false;
+    e->draft_passes++;
+  }
+  return true;
 }
 
 const OsmosFamily osmos_ds4 = {
@@ -198,8 +216,10 @@ const OsmosFamily osmos_ds4 = {
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
-    s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft,  NULL, /* its drafts one sequence at a time */
+    s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* its drafts one sequence at a time */
     true, /* a prompt's read: the large steps' math at any size (forward_reading) */
     NULL,   NULL, NULL, /* a mark its whole state */
     NULL, /* (its reads apart always) */
+    e_whole,
+    NULL,
 };

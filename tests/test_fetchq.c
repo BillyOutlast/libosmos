@@ -259,9 +259,11 @@ static void test_file_end(void)
 }
 
 /* reads ahead under a bound: their bytes in flight never past it (one job may always go), every byte read; a
-   waited read behind them, and a read ahead moved to need 0, end among the first - never held back */
+   waited read behind them, and a read ahead moved to need 0, taken next - never held back */
 static atomic_int n_done_order;
 static _Atomic uint32_t done_order[512];
+static atomic_bool held_shut; /* done_held's: a worker that ends a read waits in done while it is shut */
+static atomic_int n_held;     /* the reads ended while it was shut */
 static void done_in_order(uint32_t unit, bool ok, void *arg)
 {
   (void)arg;
@@ -269,12 +271,16 @@ static void done_in_order(uint32_t unit, bool ok, void *arg)
   done_order[atomic_fetch_add(&n_done_order, 1)] = unit;
 }
 
-static int ended_at(uint32_t unit, int n)
+/* done_in_order's, holding the worker in done while the gate is shut: the queue's order seen with nothing taken */
+static void done_held(uint32_t unit, bool ok, void *arg)
 {
-  for (int i = 0; i < n; i++)
-    if (done_order[i] == unit)
-      return i;
-  return -1;
+  done_in_order(unit, ok, arg);
+  if (atomic_load(&held_shut))
+  {
+    atomic_fetch_add(&n_held, 1);
+    while (atomic_load(&held_shut))
+      usleep(200);
+  }
 }
 
 static void wait_done(int n)
@@ -322,25 +328,43 @@ static void test_ahead_limit(int big)
     const PoolRange part = {big, (u % 8) * job, job};
     assert(fetchq_read(q, u, &part, 1, (void *const[POOL_PARTS]){buf + (size_t)u * job}, false, 1 + u));
   }
-  /* the workers run while this thread queues (on a runner's 2 cores they may end many reads first), so a read's
-     place is counted from the reads ended once it is given */
   const PoolRange waited = {big, 0, job};
-  const int before_w = atomic_load(&n_done_order);
   assert(fetchq_read(q, BEHIND, &waited, 1, (void *const[POOL_PARTS]){buf + (size_t)BEHIND * job}, false, 0));
-  const int at_w = atomic_load(&n_done_order);
-  fetchq_need(q, BEHIND - 1, 0); /* the last read ahead now waited on: its job not yet begun goes first, unbound */
-  const int at_m = atomic_load(&n_done_order);
+  fetchq_need(q, BEHIND - 1, 0); /* the last read ahead now waited on */
   wait_done(BEHIND + 1);
   fetchq_stats(q, &st);
-  const int w = ended_at(BEHIND, BEHIND + 1), m = ended_at(BEHIND - 1, BEHIND + 1);
-  printf("  a bound of one byte: the most in flight %llu bytes (a job's); a waited read behind %d ended %d%s, a "
-         "read ahead moved to need 0 %d%s\n",
-         (unsigned long long)st.ahead_peak, BEHIND, w + 1, w == 0 ? "st" : "th", m + 1, m == 0 ? "st" : "th");
+  printf("  a bound of one byte: the most in flight %llu bytes (a job's), a waited read and one moved to need 0 among "
+         "%d ahead read\n",
+         (unsigned long long)st.ahead_peak, BEHIND);
   assert(st.ahead_peak == job && st.ahead_held > 0);
-  /* within a third of the 100 behind it: not queued after them (its worker may lose the CPU meanwhile, a 2-core
-     runner's 9 threads, while others end reads from the page cache: 13 seen) */
-  assert(w >= before_w && w < at_w + BEHIND / 3);
-  assert(m >= 0 && m < at_m + BEHIND / 3); /* ended before it was moved, or soon after */
+  fetchq_destroy(q);
+
+  /* the queue's order, one worker held in done after its first read (with one worker, the order reads end is the
+     order they leave the queue - no thread's timing in it): a waited read given behind the reads ahead, and the last
+     read ahead moved to need 0, the next two taken (ties in the order given: the moved one's place first), then the
+     rest in the order given. the bound may not hold a waited read back: it is on, a job's bytes */
+  atomic_store(&n_done_order, 0), atomic_store(&n_held, 0), atomic_store(&held_shut, true);
+  q = fetchq_create(1, 512, done_held, NULL);
+  assert(q);
+  fetchq_ahead_limit(q, job);
+  for (uint32_t u = 0; u < BEHIND; u++)
+  {
+    const PoolRange part = {big, (u % 8) * job, job};
+    assert(fetchq_read(q, u, &part, 1, (void *const[POOL_PARTS]){buf + (size_t)u * job}, false, 1 + u));
+  }
+  while (atomic_load(&n_held) < 1) /* the worker's first read ended: it waits in done, the rest queued */
+    usleep(200);
+  assert(fetchq_read(q, BEHIND, &waited, 1, (void *const[POOL_PARTS]){buf + (size_t)BEHIND * job}, false, 0));
+  fetchq_need(q, BEHIND - 1, 0);
+  atomic_store(&held_shut, false);
+  wait_done(BEHIND + 1);
+  printf("  the queue's order (one worker): read ahead 0 first, then the one moved to need 0 and the waited read "
+         "(%u, %u), then the rest in the order given\n",
+         (unsigned)done_order[1], (unsigned)done_order[2]);
+  assert(atomic_load(&n_held) == 1 && done_order[0] == 0);
+  assert(done_order[1] == BEHIND - 1 && done_order[2] == BEHIND);
+  for (int i = 3; i < BEHIND + 1; i++)
+    assert(done_order[i] == (uint32_t)(i - 2));
   fetchq_destroy(q);
 
   /* no bound (as created): every read ahead read */

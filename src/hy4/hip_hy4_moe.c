@@ -171,9 +171,7 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4D
                  f->h_rgidx, f->h_rhidx, f->h_estart, 0, 0};
   if (!moe_route(f->pin_idx, nk, K, E, MM_TILE, &rt) || !in_memory(f, l, &rt, nk))
     return false;
-  uint32_t ne = 0;
-  for (uint32_t j = 0; j < rt.runs; j++)
-    ne += (rt.count[j] + chunk - 1) / chunk;
+  const uint32_t ne = moe_q8_entries(&rt, chunk, NULL, false, f->h_ent); /* the entries: each run's parts */
   MoeStage st = {f->moe_build, f->moe_dev, 0, f->moe_cap};
   int32_t *gidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->gidx);
   int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
@@ -188,18 +186,13 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4D
   memcpy(sidx, f->h_sidx, (size_t)nk * 4);
   for (uint32_t q = 0; q < nk; q++)
     gidx[q] = (int32_t)(rt.by[q] / K), wsel[q] = f->pin_w[rt.by[q]];
-  uint32_t m = 0;
-  for (uint32_t c = chunk; c >= 1; c--)
-    for (uint32_t j = 0; j < rt.runs; j++)
-      for (uint32_t off = 0; off < rt.count[j]; off += chunk)
-      {
-        const uint32_t part = rt.count[j] - off < chunk ? rt.count[j] - off : chunk;
-        if (part != c)
-          continue;
-        f->h_rcnt[m] = cnt[m] = (int32_t)part, xrow[m] = (int32_t)(rt.start[j] + off);
-        wg[m] = f->h_ex[j][0], wu[m] = f->h_ex[j][1], wd[m] = f->h_ex[j][2], m++;
-      }
-  out->ne = m;
+  for (uint32_t m = 0; m < ne; m++)
+  {
+    const MoeEntry *en = &f->h_ent[m];
+    f->h_rcnt[m] = cnt[m] = (int32_t)en->cnt, xrow[m] = (int32_t)(rt.start[en->run] + en->off);
+    wg[m] = f->h_ex[en->run][0], wu[m] = f->h_ex[en->run][1], wd[m] = f->h_ex[en->run][2];
+  }
+  out->ne = ne;
   memcpy(f->moe_pin, f->moe_build, st.used);
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
 }
@@ -212,7 +205,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
   if (!read)
   {
-    const uint32_t chunk = n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS;
+    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E; /* (every expert resident) */
     double t = f->pf.on > 1 ? hy4_now() : 0;
     Hy4DecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,
@@ -261,17 +254,19 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read)
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)g->ff_exp * (uint32_t)g->n_shexp;
-  /* the matrices on xn: a token's one joint (its outputs in jo_ffn), else each its own */
-  const bool joint = n == 1 && !read;
+  /* the matrices on xn: a token's one joint (its outputs in jo_ffn), n > 1 decode mv_joint straight into each buffer */
+  const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
   const Hy4Joint *J = &f->j_ffn[l];
-  float *logit = joint ? f->jo_ffn + J->off[0] : f->logit_r, *rin = joint ? f->jo_ffn + J->off[1] : f->rin;
-  float *ga = joint ? f->jo_ffn + J->off[2] : f->ga, *up = joint ? f->jo_ffn + J->off[3] : f->up;
+  float *logit = joint1 ? f->jo_ffn + J->off[0] : f->logit_r, *rin = joint1 ? f->jo_ffn + J->off[1] : f->rin;
+  float *ga = joint1 ? f->jo_ffn + J->off[2] : f->ga, *up = joint1 ? f->jo_ffn + J->off[3] : f->up;
+  float *dsts[4] = {logit, rin, ga, up};
   bool on_xn = false;
   double t = f->pf.on > 1 ? hy4_now() : 0;
-  const bool on_x = joint ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
-                          : hy4_mat(f, L->router, E, D, f->xn, n, logit, read) &&
-                                hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
-                                hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
+  const bool on_x = joint1    ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
+                    : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
+                              : hy4_mat(f, L->router, E, D, f->xn, n, logit, read) &&
+                                    hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
+                                    hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
   const int32_t *sidx = f->sidx;
   return on_x && hy4_part_done(f, 15, &t) &&
          ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,

@@ -111,15 +111,14 @@ __device__ inline int tile_head(int HT, int R, int ty, int i) { return ty * 4 + 
 // s[t][h][k] = (sum over d ascending of q[t][h][d] key_k[d]) * scale: a block a token's 64 heads x SK keys, a
 // thread SR x SC; each thread's rows' pointers once, the next stage's loads issued before this one's sums
 template <int HT, int SR, int SC, int SK, bool F>
-__global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, const float* __restrict__ q,
-                                                                      float scale, uint32_t heads,
-                                                                      float* __restrict__ s) {
+__device__ inline void scores_body(Keys K, uint32_t t, const float* __restrict__ qt, float scale,
+                                   float* __restrict__ st) {
   constexpr int kSthreads = (HT / SR) * (SK / SC);
   constexpr int TX = SK / SC, G = SC / 4;
   constexpr int QL = HT * kStep / 4 / kSthreads, KL = SK * kStep / 4 / kSthreads;  // a thread's float4s
   static_assert(QL >= 1 && KL >= 1 && QL * kSthreads * 4 == HT * kStep, "whole float4s a thread");
   __shared__ __attribute__((aligned(16))) float qs[kStep][HT + 4], ks[kStep][SK + 4];
-  const uint32_t t = blockIdx.z, h0 = blockIdx.y * HT, k0 = blockIdx.x * SK, hd = K.hd;
+  const uint32_t h0 = blockIdx.y * HT, k0 = blockIdx.x * SK, hd = K.hd;
   uint32_t nw;
   const uint32_t n = K.count(t, nw);
   if (k0 >= n) return;  // the whole block
@@ -131,7 +130,7 @@ __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, c
   for (int j = 0; j < QL; j++) {
     const int i = threadIdx.x + j * kSthreads;
     qi[j] = i / (kStep / 4), qd[j] = i % (kStep / 4) * 4;
-    qp[j] = q + ((uint64_t) t * heads + h0 + qi[j]) * hd + qd[j];
+    qp[j] = qt + (uint64_t) (h0 + qi[j]) * hd + qd[j];
   }
   for (int j = 0; j < KL; j++) {
     const int i = threadIdx.x + j * kSthreads;
@@ -161,20 +160,28 @@ __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, c
   for (int i = 0; i < SR; i++)
     for (int g = 0; g < G; g++) {
       const uint32_t h = h0 + tile_head(HT, SR, ty, i), k = k0 + tx * 4 + g * (SK / G);
-      if (k < n) *(f4*) (s + ((uint64_t) t * heads + h) * K.stride + k) = acc[i][g] * scale;  // past n: padding
+      if (k < n) *(f4*) (st + (uint64_t) h * K.stride + k) = acc[i][g] * scale;  // past n: padding
     }
+}
+
+template <int HT, int SR, int SC, int SK, bool F>
+__global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, const float* __restrict__ q,
+                                                                      float scale, uint32_t heads,
+                                                                      float* __restrict__ s) {
+  const uint32_t t = blockIdx.z;
+  scores_body<HT, SR, SC, SK, F>(K, t, q + (uint64_t) t * heads * K.hd, scale, s + (uint64_t) t * heads * K.stride);
 }
 
 // a row's softmax with the head's sink, a wave a (token, head): p = exp(s - m) in place, den[t][h] its sum + the
 // sink's - lane-strided then a fixed tree (the max exact whatever the order)
-__global__ __launch_bounds__(kSmThreads) void softmax_kernel(Keys K, const float* __restrict__ sink, uint32_t heads,
-                                                            float* __restrict__ s, float* __restrict__ den) {
-  const uint32_t t = blockIdx.y, h = blockIdx.x * (kSmThreads / kWave) + threadIdx.x / kWave;
+__device__ inline void softmax_body(Keys K, uint32_t t, const float* __restrict__ sink, uint32_t heads,
+                                    float* __restrict__ st, float* __restrict__ dent) {
+  const uint32_t h = blockIdx.x * (kSmThreads / kWave) + threadIdx.x / kWave;
   const uint32_t lane = threadIdx.x % kWave;
   if (h >= heads) return;
   uint32_t nw;
   const uint32_t n = K.count(t, nw);
-  float* r = s + ((uint64_t) t * heads + h) * K.stride;
+  float* r = st + (uint64_t) h * K.stride;
   const float sk = sink[h];
   float m = sk;
   for (uint32_t k = lane; k < n; k += kWave) m = fmaxf(m, r[k]);
@@ -183,22 +190,27 @@ __global__ __launch_bounds__(kSmThreads) void softmax_kernel(Keys K, const float
   float sum = 0;
   for (uint32_t k = lane; k < n; k += kWave) sum += (r[k] = expf(r[k] - m));
   for (int off = kWave / 2; off > 0; off >>= 1) sum += __shfl_xor(sum, off, kWave);
-  if (lane == 0) den[(uint64_t) t * heads + h] = sum + expf(sk - m);
+  if (lane == 0) dent[h] = sum + expf(sk - m);
+}
+
+__global__ __launch_bounds__(kSmThreads) void softmax_kernel(Keys K, const float* __restrict__ sink, uint32_t heads,
+                                                            float* __restrict__ s, float* __restrict__ den) {
+  const uint32_t t = blockIdx.y;
+  softmax_body(K, t, sink, heads, s + (uint64_t) t * heads * K.stride, den + (uint64_t) t * heads);
 }
 
 // o[t][h][d] = (sum over the keys in order of p[t][h][k] key_k[d]) / den[t][h]: a block a token's 64 heads x VD
 // dims, a thread VR x VC, the keys kStep a stage (past n zeros: 0 x 0, the sums' bits unchanged); the next stage's
 // loads issued before this one's sums
 template <int HT, int VR, int VC, int VD, bool F>
-__global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_kernel(Keys K, const float* __restrict__ p,
-                                                                      const float* __restrict__ den, uint32_t heads,
-                                                                      float* __restrict__ o) {
+__device__ inline void values_body(Keys K, uint32_t t, const float* __restrict__ pt, const float* __restrict__ dent,
+                                   float* __restrict__ ot) {
   constexpr int kVthreads = (HT / VR) * (VD / VC);
   constexpr int TX = VD / VC, G = VC / 4;
   constexpr int PL = HT * kStep / 4 / kVthreads, VL = kStep * VD / 4 / kVthreads;  // a thread's float4s
   static_assert(PL >= 1 && VL >= 1 && PL * kVthreads * 4 == HT * kStep, "whole float4s a thread");
   __shared__ __attribute__((aligned(16))) float ps[kStep][HT + 4], vs[kStep][VD + 4];
-  const uint32_t t = blockIdx.z, h0 = blockIdx.y * HT, d0 = blockIdx.x * VD, hd = K.hd;
+  const uint32_t h0 = blockIdx.y * HT, d0 = blockIdx.x * VD, hd = K.hd;
   uint32_t nw;
   const uint32_t n = K.count(t, nw);
   const int tx = threadIdx.x % TX, ty = threadIdx.x / TX;
@@ -211,7 +223,7 @@ __global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_kernel(Keys K, c
     const int i = threadIdx.x + j * kVthreads;
     vk[j] = i / (VD / 4), vd[j] = i % (VD / 4) * 4;
   }
-  const float* pr = p + ((uint64_t) t * heads + h0) * K.stride;
+  const float* pr = pt + (uint64_t) h0 * K.stride;
   f4 pn[PL];
   kv::Raw vn[VL];  // the values' bytes in flight, decoded when staged
   uint32_t vf[VL];
@@ -240,10 +252,19 @@ __global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_kernel(Keys K, c
   }
   for (int i = 0; i < VR; i++) {
     const uint32_t h = h0 + tile_head(HT, VR, ty, i);
-    const float dn = den[(uint64_t) t * heads + h];
-    float* orow = o + ((uint64_t) t * heads + h) * hd + d0 + tx * 4;
+    const float dn = dent[h];
+    float* orow = ot + (uint64_t) h * hd + d0 + tx * 4;
     for (int g = 0; g < G; g++) *(f4*) (orow + g * (VD / G)) = acc[i][g] / dn;
   }
+}
+
+template <int HT, int VR, int VC, int VD, bool F>
+__global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_kernel(Keys K, const float* __restrict__ p,
+                                                                      const float* __restrict__ den, uint32_t heads,
+                                                                      float* __restrict__ o) {
+  const uint32_t t = blockIdx.z;
+  values_body<HT, VR, VC, VD, F>(K, t, p + (uint64_t) t * heads * K.stride, den + (uint64_t) t * heads,
+                                 o + (uint64_t) t * heads * K.hd);
 }
 
 // a launch's three kernels: small tiles for a few tokens, the large ones else; F every key F32
@@ -293,6 +314,133 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
   else
     launch<false>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
   return ok();
+}
+
+// Multi-sequence batched latent decode/verify: flattens up to kSmallTok (16) tokens across independent sequences
+// into one scores + softmax + values launch triple, bit-exact with run().
+struct Ds4Tok {
+  const float* q;
+  const uint8_t* ring;
+  const uint8_t* ckv;
+  const int32_t *pos, *sel, *n_sel;
+  float* o;
+  uint32_t ring_fmt, ckv_fmt, sel_cap;
+  int32_t floor;
+  uint64_t ring_bytes, ckv_bytes;
+};
+
+template <uint32_t N>
+struct Ds4Batch {
+  Ds4Tok t[N];
+};
+
+__device__ inline Keys keys_for(const Ds4Tok& tk, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride) {
+  return Keys{tk.ring, tk.ring_fmt, slots, tk.pos, window, tk.floor, tk.ckv, tk.ckv_fmt, tk.sel, tk.n_sel, tk.sel_cap,
+              hd, stride, tk.ring_bytes, tk.ckv_bytes};
+}
+
+template <int HT, int SR, int SC, int SK, bool F, uint32_t N>
+__global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_many_kernel(
+    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, float scale, uint32_t heads,
+    float* __restrict__ s) {
+  const uint32_t ti = blockIdx.z;
+  const Ds4Tok& tk = b.t[ti];
+  scores_body<HT, SR, SC, SK, F>(keys_for(tk, slots, window, hd, stride), 0, tk.q, scale,
+                                 s + (uint64_t) ti * heads * stride);
+}
+
+template <uint32_t N>
+__global__ __launch_bounds__(kSmThreads) void softmax_many_kernel(
+    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, const float* __restrict__ sink,
+    uint32_t heads, float* __restrict__ s, float* __restrict__ den) {
+  const uint32_t ti = blockIdx.y;
+  const Ds4Tok& tk = b.t[ti];
+  softmax_body(keys_for(tk, slots, window, hd, stride), 0, sink, heads, s + (uint64_t) ti * heads * stride,
+               den + (uint64_t) ti * heads);
+}
+
+template <int HT, int VR, int VC, int VD, bool F, uint32_t N>
+__global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_many_kernel(
+    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, const float* __restrict__ p,
+    const float* __restrict__ den, uint32_t heads) {
+  const uint32_t ti = blockIdx.z;
+  const Ds4Tok& tk = b.t[ti];
+  values_body<HT, VR, VC, VD, F>(keys_for(tk, slots, window, hd, stride), 0, p + (uint64_t) ti * heads * stride,
+                                 den + (uint64_t) ti * heads, tk.o);
+}
+
+constexpr uint32_t kManyMax = 16;
+
+template <bool F, uint32_t N>
+inline bool launch_many(const Ds4Tok* toks, uint32_t nt, const AttnCoreDesc& d, const float* sink, uint32_t keys,
+                        uint32_t stride, float* scores, hipStream_t ss) {
+  Ds4Batch<N> b{};
+  for (uint32_t i = 0; i < nt; i++) b.t[i] = toks[i];
+  float* den = scores + (uint64_t) nt * d.heads * stride;
+  constexpr int ST = (kSmallHeads / kSmallR) * (kSmallKeys / kSmallC);
+  constexpr int VT = (kSmallHeads / kSmallR) * (kSmallDims / kSmallC);
+  scores_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallKeys, F, N>
+      <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, d.heads / kSmallHeads, nt), ST, 0, ss>>>(
+          b, d.slots, d.window, d.dk, stride, d.scaling, d.heads, scores);
+  softmax_many_kernel<N><<<dim3((d.heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), nt), kSmThreads, 0, ss>>>(
+      b, d.slots, d.window, d.dk, stride, sink, d.heads, scores, den);
+  values_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F, N>
+      <<<dim3(d.dk / kSmallDims, d.heads / kSmallHeads, nt), VT, 0, ss>>>(
+          b, d.slots, d.window, d.dk, stride, scores, den, d.heads);
+  return ok();
+}
+
+inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scores,
+                     uint64_t scratch_bytes, hipStream_t ss) {
+  if (!scores) return false;
+  const float* sink = steps[0].sink;
+  bool any_ckv = false;
+  for (uint32_t i = 0; i < n_steps; i++) any_ckv |= steps[i].keys.rows != nullptr;
+  const uint32_t keys = d.window + (any_ckv ? d.max_sel : 0);
+  const uint32_t stride = OPS_ATTN_ROW(keys);
+  const uint64_t per_tok = (uint64_t) d.heads * (stride + 1) * sizeof(float);
+  uint32_t cap = per_tok ? (uint32_t) (scratch_bytes / per_tok) : 0;
+  if (cap > kManyMax) cap = kManyMax;
+  if (!cap) return false;
+
+  Ds4Tok buf[kManyMax];
+  uint32_t m = 0;
+  bool all_f32 = true;
+  auto flush = [&]() -> bool {
+    if (!m) return true;
+    const bool r = all_f32 ? (m <= 8 ? launch_many<true, 8>(buf, m, d, sink, keys, stride, scores, ss)
+                                     : launch_many<true, kManyMax>(buf, m, d, sink, keys, stride, scores, ss))
+                           : (m <= 8 ? launch_many<false, 8>(buf, m, d, sink, keys, stride, scores, ss)
+                                     : launch_many<false, kManyMax>(buf, m, d, sink, keys, stride, scores, ss));
+    m = 0, all_f32 = true;
+    return r;
+  };
+  for (uint32_t i = 0; i < n_steps; i++) {
+    const AttnStep& stp = steps[i];
+    const AttnKeys& k = stp.keys;
+    const uint32_t rfmt = k.k_wide ? KV_F32 : KV_FP8;
+    const uint32_t cfmt = k.rows_wide || d.s_rows == ATTN_ROWS_F32 ? KV_F32 : KV_FP4_E4M3;
+    const uint64_t rb = kv_row_bytes((KvFmt) rfmt, d.dk), cb = kv_row_bytes((KvFmt) cfmt, d.dk);
+    const bool tok_f32 = rfmt == KV_F32 && (!k.rows || cfmt == KV_F32);
+    for (uint32_t t = 0; t < stp.n_tok; t++) {
+      if (m == cap && !flush()) return false;
+      buf[m++] = {stp.q + (uint64_t) t * d.heads * d.dk,
+                  (const uint8_t*) k.k,
+                  (const uint8_t*) k.rows,
+                  stp.pos + t,
+                  k.rows ? k.sel + (uint64_t) t * k.stride : nullptr,
+                  k.rows ? k.npick + t : nullptr,
+                  stp.out + (uint64_t) t * d.heads * d.dk,
+                  rfmt,
+                  cfmt,
+                  k.rows ? k.stride : 0,
+                  k.floor,
+                  rb,
+                  cb};
+      all_f32 &= tok_f32;
+    }
+  }
+  return flush();
 }
 
 }  // namespace attn_ds4

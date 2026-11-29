@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
   std::vector<float> kls;
   double nll = 0;
   uint32_t scored = 0, agree = 0;
+  q4x_forward_reading(fw, true);  // every step a prompt's read, as osmos-serve reads one (never the int8 decode)
   for (uint32_t at = 0; at < n; at += step) {
     const uint32_t k = n - at < step ? n - at : step;
     if (!q4x_batch(fw, s, ids.data() + at, k, 0, ferr)) std::fprintf(stderr, "step at %u: %s\n", at, ferr), std::_Exit(1);

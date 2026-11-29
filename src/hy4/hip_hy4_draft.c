@@ -15,8 +15,10 @@
 
 #include "osmos/model/tensor.h"
 #include "osmos/gpu/hy4_ops.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/run/draft.h"
 #include "osmos/gpu/upload.h"
@@ -31,6 +33,7 @@ static const int TARGETS[HY4_DFLY_LAYERS] = {25, 29, 33, 37, 41};
 #define MASK_TOKEN 120009
 #define PREFIX "model.dfly_layers."
 #define ROWS (HY4_DFLY_DRAFTS + 1)
+#define LANE_ROWS (HY4_DRAFT_LANES * ROWS) /* a pass's rows: its lanes' blocks, lane i's from i * ROWS */
 #define READ_PIECE (64u << 20)
 
 typedef struct Layer
@@ -54,12 +57,15 @@ struct Hy4Dfly
   float *enorm, *hnorm, *final_norm, *hidden_norm, *embed_norm;
   const void *corr_gate, *corr_up, *corr_down;
   uint32_t ff, corr_ff, cap;
-  /* a draft's buffers (ROWS rows) */
-  int32_t *ids, *pos, *sel, *n_sel, *pick;
+  /* a pass's buffers (LANE_ROWS rows; a lane's one-row ones HY4_DRAFT_LANES) */
+  int32_t *ids, *pos, *sel, *n_sel, *pick, *y_ids;
   float *prob, *h, *xn, *cat, *y, *qr, *qres, *q, *kva, *gt, *qa, *olat, *ao, *out, *ga, *up, *act, *z, *e, *c;
   float *logits;
-  int32_t *pin_ids, *pin_pos, *pin_pick;
+  int32_t *pin_ids, *pin_pos, *pin_pick, *pin_y, *pin_overflow;
   float *pin_prob;
+  void *x16;
+  int32_t *overflow;
+  OverflowFlag ovf;
 };
 
 
@@ -330,21 +336,34 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     ok = (x && q4_up(&d->bufs, x, out->dims[1], (uint32_t)out->dims[0], &d->head4)) || osmos_fail(err, "DFly2: the head's Q4_0 copy");
     free(x);
   }
-  /* the buffers: ROWS rows each */
-  const uint64_t R = ROWS, row = lat + rd, qk = nope + rd, V = (uint64_t)g->n_vocab, top = g->ix_topk / g->ix_pool;
+  /* the buffers: a pass's LANE_ROWS rows each, a lane's one-row ones (the fusion's and the chain's) N */
+  const uint64_t R = LANE_ROWS, N = HY4_DRAFT_LANES, row = lat + rd, qk = nope + rd, V = (uint64_t)g->n_vocab,
+                 top = g->ix_topk / g->ix_pool;
   d->cap = (uint32_t)(top + (ROWS + g->ix_pool - 1) / g->ix_pool + 1);
   const uint64_t ffm = d->ff > d->corr_ff ? d->ff : d->corr_ff;
+  uint64_t wide = D > ql ? D : ql;
+  if (H * vd > wide) wide = H * vd;
+  if (ffm > wide) wide = ffm;
+  const uint64_t X16 = (R + MM_TILE - 1) / MM_TILE * MM_TILE;
   ok = ok && hy4_alloc(&d->bufs, &d->ids, R * 4) && hy4_alloc(&d->bufs, &d->pos, R * 4) && hy4_alloc(&d->bufs, &d->sel, R * d->cap * 4) &&
-       hy4_alloc(&d->bufs, &d->n_sel, R * 4) && hy4_alloc(&d->bufs, &d->pick, R * 4) && hy4_alloc(&d->bufs, &d->prob, R * F) &&
-       hy4_alloc(&d->bufs, &d->h, R * D * F) && hy4_alloc(&d->bufs, &d->xn, R * D * F) && hy4_alloc(&d->bufs, &d->cat, 2ull * D * F) &&
+       hy4_alloc(&d->bufs, &d->n_sel, R * 4) && hy4_alloc(&d->bufs, &d->pick, R * 4) && hy4_alloc(&d->bufs, &d->y_ids, N * 4) &&
+       hy4_alloc(&d->bufs, &d->prob, R * F) &&
+       hy4_alloc(&d->bufs, &d->h, R * D * F) && hy4_alloc(&d->bufs, &d->xn, R * D * F) && hy4_alloc(&d->bufs, &d->cat, N * 2 * D * F) &&
        hy4_alloc(&d->bufs, &d->y, R * D * F) && hy4_alloc(&d->bufs, &d->qr, R * ql * F) && hy4_alloc(&d->bufs, &d->qres, R * ql * F) &&
        hy4_alloc(&d->bufs, &d->q, R * H * qk * F) && hy4_alloc(&d->bufs, &d->kva, R * row * F) && hy4_alloc(&d->bufs, &d->gt, R * H * vd * F) &&
        hy4_alloc(&d->bufs, &d->qa, R * H * row * F) && hy4_alloc(&d->bufs, &d->olat, R * H * lat * F) && hy4_alloc(&d->bufs, &d->ao, R * H * vd * F) &&
        hy4_alloc(&d->bufs, &d->out, R * D * F) && hy4_alloc(&d->bufs, &d->ga, R * ffm * F) && hy4_alloc(&d->bufs, &d->up, R * ffm * F) &&
-       hy4_alloc(&d->bufs, &d->act, R * ffm * F) && hy4_alloc(&d->bufs, &d->z, R * D * F) && hy4_alloc(&d->bufs, &d->e, D * F) &&
-       hy4_alloc(&d->bufs, &d->c, D * F) && hy4_alloc(&d->bufs, &d->logits, V * F) &&
+       hy4_alloc(&d->bufs, &d->act, R * ffm * F) && hy4_alloc(&d->bufs, &d->z, R * D * F) && hy4_alloc(&d->bufs, &d->e, N * D * F) &&
+       hy4_alloc(&d->bufs, &d->c, N * D * F) && hy4_alloc(&d->bufs, &d->logits, N * V * F) &&
+       hy4_alloc(&d->bufs, &d->x16, X16 * wide * 2) && hy4_alloc(&d->bufs, &d->overflow, 4) &&
        hy4_pinned(&d->bufs, &d->pin_ids, R * 4) && hy4_pinned(&d->bufs, &d->pin_pos, R * 4) &&
-       hy4_pinned(&d->bufs, &d->pin_pick, R * 4) && hy4_pinned(&d->bufs, &d->pin_prob, R * F);
+       hy4_pinned(&d->bufs, &d->pin_pick, R * 4) && hy4_pinned(&d->bufs, &d->pin_y, N * 4) &&
+       hy4_pinned(&d->bufs, &d->pin_overflow, 4) && hy4_pinned(&d->bufs, &d->pin_prob, R * F);
+  if (ok)
+  {
+    d->ovf = (OverflowFlag){d->overflow, 4, false, d->pin_overflow};
+    ok = overflow_reset(&d->ovf, err);
+  }
   if (!ok)
   {
     if (!err[0])
@@ -363,100 +382,183 @@ static bool mat(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uint
   return mv_strided(type, w, rows, cols, x, cols, n, y, rows, f->st);
 }
 
-int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
-                  float *conf, char err[OSMOS_ERR])
+/* DFly2 block matmul on n rows: mm_tokens for quantized types (Q8_0: reads weights once across all lanes' blocks on
+   WMMA, bit-exact across lane counts), else mv_strided (BF16 reference oracle stays untouched) */
+static bool dmat(Hy4Forward *f, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1, uint32_t r1,
+                 float *y1, uint32_t cols, const float *x, uint32_t n, bool *held)
 {
-  struct Hy4Dfly *d = f ? f->dfly : NULL;
-  if (!d || !s || s->f != f || s->broken || !drafts || !conf)
+  struct Hy4Dfly *d = f->dfly;
+  const bool mm = mm_known(type) && mm_fits(type, r0, cols) && (!w1 || mm_fits(type, r1, cols));
+  if (!mm)
+    return mv_strided(type, w0, r0, cols, x, cols, n, y0, r0, f->st) &&
+           (!w1 || mv_strided(type, w1, r1, cols, x, cols, n, y1, r1, f->st));
+  *held = mm_tokens(type, w0, r0, y0, r0, w1, r1, y1, r1, cols, x, cols, n, d->x16, d->overflow, *held, f->st);
+  return *held;
+}
+
+/* a lane's drafts' most (0: none - no snapshot at its anchor, past its context): hy4_seq_draft's own bounds */
+static uint32_t lane_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most)
+{
+  const struct Hy4Dfly *d = f->dfly;
+  if (!d || !s || s->f != f || s->broken)
     return 0;
-  const Hy4Geometry *g = &f->w->geo;
   const int32_t anchor = s->pos, i = anchor - 1 - s->dpos0;
-  if (anchor < 1 || y < 0 || y >= g->n_vocab || !s->dkeep || i < 0 || i >= (int32_t)s->dkeep || !s->dhid_ok[i])
+  if (anchor < 1 || y < 0 || y >= f->w->geo.n_vocab || !s->dkeep || i < 0 || i >= (int32_t)s->dkeep || !s->dhid_ok[i])
     return 0;
   if (most > HY4_DFLY_DRAFTS)
     most = HY4_DFLY_DRAFTS;
   if ((uint64_t)anchor + most + 1 > f->max_ctx)
     most = anchor + 1 < (int32_t)f->max_ctx ? f->max_ctx - (uint32_t)anchor - 1 : 0;
+  return most;
+}
+
+uint32_t hy4_seq_draft_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most)
+{
+  return f ? lane_most(f, s, y, most) : 0;
+}
+
+bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t most,
+                       float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                       char err[OSMOS_ERR])
+{
+  struct Hy4Dfly *d = f ? f->dfly : NULL;
+  if (!d || !s || !y || !counts || !lanes || lanes > HY4_DRAFT_LANES || !drafts || !conf || stride < most)
+    return osmos_fail(err, "DFly2: no drafter, no sequences or room, or not 1 .. HY4_DRAFT_LANES of them");
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    counts[i] = 0;
+    if (lane_most(f, s[i], y[i], most) != most) /* a pass's lanes each the same block (s_draft_all's grouping) */
+      return osmos_fail(err, "DFly2: a lane whose drafts' most is not the pass's");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "DFly2: a sequence twice");
+  }
   if (!most)
-    return 0;
+    return true;
+  if (!overflow_settle(&d->ovf, err))
+    return false;
+  const Hy4Geometry *g = &f->w->geo;
   const uint32_t R = most + 1, D = (uint32_t)g->n_embd, ql = (uint32_t)g->q_lora, lat = (uint32_t)g->kv_lora;
   const uint32_t nope = (uint32_t)g->nope_dim, rd = (uint32_t)g->rope_dim, vd = (uint32_t)g->v_dim, qk = nope + rd;
   const uint32_t row = lat + rd, H = (uint32_t)g->n_heads[TARGETS[0]], V = (uint32_t)g->n_vocab;
-  const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool), pool = (uint32_t)g->ix_pool;
+  const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool), pool = (uint32_t)g->ix_pool, n = lanes * R;
   const float eps = g->rms_eps;
   const GgufTensor *emb = f->w->embed;
   const uint64_t erow = emb->bytes / emb->dims[1];
-  for (uint32_t j = 0; j < R; j++)
-    d->pin_ids[j] = j ? MASK_TOKEN : y, d->pin_pos[j] = anchor + (int32_t)j;
+  const float *dhids[HY4_DRAFT_LANES];
+  for (uint32_t k = 0; k < lanes; k++)
+  {
+    d->pin_y[k] = y[k];
+    dhids[k] = s[k]->dhid + (uint64_t)(s[k]->pos - 1 - s[k]->dpos0) * D;
+    for (uint32_t j = 0; j < R; j++)
+      d->pin_ids[k * R + j] = j ? MASK_TOKEN : y[k], d->pin_pos[k * R + j] = s[k]->pos + (int32_t)j;
+  }
   double pt = f->pf.on > 1 ? hy4_now() : 0;
   f->pf.drafts += f->pf.on > 1;
-  bool ok = hipMemcpyAsync(d->ids, d->pin_ids, R * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
-            hipMemcpyAsync(d->pos, d->pin_pos, R * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
-            q4x_rows(emb->type, hy4_dev(f, emb), erow, D, d->ids, R, d->h, f->st);
-  /* the fusion on the anchor's row: h0 += (gate W) [enorm(e0); hnorm(target hidden)] */
-  ok = ok && ops_rms(d->h, D, D, d->enorm, eps, 1, d->cat, 2 * D, f->st) &&
-       ops_rms(s->dhid + (uint64_t)i * D, D, D, d->hnorm, eps, 1, d->cat + D, 2 * D, f->st) &&
-       mat(f, d->ehtype, d->eh, D, 2 * D, d->cat, 1, d->y) && ops_add(d->h, d->y, D, f->st) &&
-       hy4_draft_part(f, 24, &pt);
+  bool ok = hipMemcpyAsync(d->ids, d->pin_ids, n * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
+            hipMemcpyAsync(d->pos, d->pin_pos, n * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
+            hipMemcpyAsync(d->y_ids, d->pin_y, lanes * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
+            q4x_rows(emb->type, hy4_dev(f, emb), erow, D, d->ids, n, d->h, f->st) &&
+            /* the fusion on each lane's anchor row: h0 += (gate W) [enorm(e0); hnorm(its target hidden)] */
+            ops_rms(d->h, D, R * D, d->enorm, eps, lanes, d->cat, 2 * D, f->st) &&
+            ops_rms_ptrs(dhids, lanes, D, d->hnorm, eps, d->cat + D, 2 * D, f->st) &&
+            mat(f, d->ehtype, d->eh, D, 2 * D, d->cat, lanes, d->y) &&
+            ops_add_strided(d->h, R * D, d->y, D, D, lanes, f->st) && hy4_draft_part(f, 24, &pt);
   for (int li = 0; ok && li < HY4_DFLY_LAYERS; li++)
   {
     const Layer *L = &d->layer[li];
     const int tl = TARGETS[li];
-    ok = ops_rms(d->h, D, D, L->in_norm, eps, R, d->xn, D, f->st) &&
-         mat(f, d->wtype, L->q_a, ql, D, d->xn, R, d->qr) && mat(f, d->wtype, L->kv_a, row, D, d->xn, R, d->kva) &&
-         mat(f, d->wtype, L->gate, H * vd, D, d->xn, R, d->gt) &&
-         ops_rms(d->qr, ql, ql, L->q_a_norm, eps, R, d->qres, ql, f->st) &&
-         mat(f, d->wtype, L->q_b, H * qk, ql, d->qres, R, d->q) &&
-         hy4_mla_kv(d->kva, L->kv_a_norm, lat, rd, eps, f->freqs_sparse, d->pos, R, s->cache[tl], 0, f->kv8, f->st) &&
-         hy4_mla_q(d->q, L->k_b, H, nope, lat, rd, f->freqs_sparse, d->pos, R, d->qa, f->table, f->st) &&
-         hy4_dfly_sel(s->dsel + ((uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i) * top,
-                      s->dn + (uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i, anchor, pool, top, R, d->cap, d->sel, d->n_sel,
-                      f->st) &&
-         attn_core_run(f->mla[tl], &(AttnStep){.q = d->qa, .n_tok = R, .pos = d->pos, .sink = L->sinks, .out = d->olat,
-                                               .keys = {.k = s->cache[tl], .v = s->cache[tl], .sel = d->sel,
-                                                        .npick = d->n_sel, .stride = d->cap}},
-                       f->st) &&
-         hy4_mla_out(d->olat, L->v_b, d->gt, H, lat, vd, R, d->ao, f->table, f->st) &&
-         mat(f, d->wtype, L->o, D, H * vd, d->ao, R, d->out) &&
-         ops_rms_add_rms(d->h, d->out, L->post_proj_norm, L->ffn_norm, eps, D, R, d->xn, f->st) &&
-         mat(f, d->wtype, L->ffn_gate, d->ff, D, d->xn, R, d->ga) &&
-         mat(f, d->wtype, L->ffn_up, d->ff, D, d->xn, R, d->up) &&
-         ops_swiglu(d->ga, d->up, d->ff, INFINITY, NULL, R, d->act, f->st) &&
-         mat(f, d->wtype, L->ffn_down, D, d->ff, d->act, R, d->y) && ops_add(d->h, d->y, (uint64_t)R * D, f->st);
+    Hy4KvRun kv_runs[HY4_DRAFT_LANES];
+    Hy4DflySelRun sel_runs[HY4_DRAFT_LANES];
+    AttnStep ast[HY4_DRAFT_LANES];
+    for (uint32_t k = 0; k < lanes; k++)
+    {
+      const uint64_t r0 = (uint64_t)k * R;
+      const int32_t anchor = s[k]->pos, i = anchor - 1 - s[k]->dpos0;
+      kv_runs[k] = (Hy4KvRun){d->kva + r0 * row, d->pos + r0, s[k]->cache[tl], R};
+      sel_runs[k] = (Hy4DflySelRun){s[k]->dsel + ((uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i) * top,
+                                    s[k]->dn + (uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i, anchor,
+                                    d->sel + r0 * d->cap, d->n_sel + r0};
+      ast[k] = (AttnStep){.q = d->qa + r0 * H * row, .n_tok = R, .pos = d->pos + r0, .sink = L->sinks,
+                          .out = d->olat + r0 * H * lat,
+                          .keys = {.k = s[k]->cache[tl], .v = s[k]->cache[tl], .sel = d->sel + r0 * d->cap,
+                                   .npick = d->n_sel + r0, .stride = d->cap}};
+    }
+    bool held_in = false, held_qb = false, held_o = false, held_ff = false, held_dn = false;
+    ok = ops_rms(d->h, D, D, L->in_norm, eps, n, d->xn, D, f->st) &&
+         dmat(f, d->wtype, L->q_a, ql, d->qr, L->kv_a, row, d->kva, D, d->xn, n, &held_in) &&
+         dmat(f, d->wtype, L->gate, H * vd, d->gt, NULL, 0, NULL, D, d->xn, n, &held_in) &&
+         ops_rms(d->qr, ql, ql, L->q_a_norm, eps, n, d->qres, ql, f->st) &&
+         dmat(f, d->wtype, L->q_b, H * qk, d->q, NULL, 0, NULL, ql, d->qres, n, &held_qb) &&
+         hy4_mla_q(d->q, L->k_b, H, nope, lat, rd, f->freqs_sparse, d->pos, n, d->qa, f->table, f->st) &&
+         hy4_mla_kv_runs(kv_runs, lanes, L->kv_a_norm, lat, rd, eps, f->freqs_sparse, 0, f->kv8, f->st) &&
+         hy4_dfly_sel_runs(sel_runs, lanes, pool, top, R, d->cap, f->st) &&
+         attn_core_run_many(f->mla[tl], ast, lanes, f->st) &&
+         hy4_mla_out(d->olat, L->v_b, d->gt, H, lat, vd, n, d->ao, f->table, f->st) &&
+         dmat(f, d->wtype, L->o, D, d->out, NULL, 0, NULL, H * vd, d->ao, n, &held_o) &&
+         ops_rms_add_rms(d->h, d->out, L->post_proj_norm, L->ffn_norm, eps, D, n, d->xn, f->st) &&
+         dmat(f, d->wtype, L->ffn_gate, d->ff, d->ga, L->ffn_up, d->ff, d->up, D, d->xn, n, &held_ff) &&
+         ops_swiglu(d->ga, d->up, d->ff, INFINITY, NULL, n, d->act, f->st) &&
+         dmat(f, d->wtype, L->ffn_down, D, d->y, NULL, 0, NULL, d->ff, d->act, n, &held_dn) &&
+         ops_add(d->h, d->y, (uint64_t)n * D, f->st);
   }
-  ok = ok && hy4_draft_part(f, 25, &pt) && ops_rms(d->h + D, D, D, d->final_norm, eps, R - 1, d->z + D, D, f->st);
-  /* the chain: draft j from row j's hidden corrected by the token before it (the anchor's, then each draft's) */
+  ok = ok && hy4_draft_part(f, 25, &pt) && ops_rms(d->h, D, D, d->final_norm, eps, n, d->z, D, f->st);
+  /* the chain, every lane's together (step-major d->pick / d->prob [most][lanes]): batched norm, embed, correction,
+     head and pick across all lanes */
   for (uint32_t j = 1; ok && j < R; j++)
   {
-    const int32_t *prev = j == 1 ? d->ids : d->pick + (j - 2);
-    ok = ops_rms(d->z + (uint64_t)j * D, D, D, d->hidden_norm, eps, 1, d->cat, 2 * D, f->st) &&
-         q4x_rows(emb->type, hy4_dev(f, emb), erow, D, prev, 1, d->e, f->st) &&
-         ops_rms(d->e, D, D, d->embed_norm, eps, 1, d->cat + D, 2 * D, f->st) &&
-         mat(f, d->wtype, d->corr_gate, d->corr_ff, 2 * D, d->cat, 1, d->ga) &&
-         mat(f, d->wtype, d->corr_up, d->corr_ff, 2 * D, d->cat, 1, d->up) &&
-         ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, 1, d->act, f->st) &&
-         mat(f, d->wtype, d->corr_down, D, d->corr_ff, d->act, 1, d->c) &&
-         ops_add(d->c, d->z + (uint64_t)j * D, D, f->st) && hy4_draft_part(f, 26, &pt) &&
-         (d->head4 ? mat(f, QTYPE_Q4_0, d->head4, V, D, d->c, 1, d->logits)
-          : f->head8 ? mat(f, QTYPE_Q8_0, f->head8, V, D, d->c, 1, d->logits)
-                     : hy4_mat(f, f->w->output, V, D, d->c, 1, d->logits, false)) &&
-         hy4_dfly_pick(d->logits, V, d->pick + (j - 1), d->prob + (j - 1), f->st) && hy4_draft_part(f, 27, &pt);
+    const int32_t *prev = j == 1 ? d->y_ids : d->pick + (uint64_t)(j - 2) * lanes;
+    ok = ops_rms(d->z + (uint64_t)j * D, D, R * D, d->hidden_norm, eps, lanes, d->cat, 2 * D, f->st) &&
+         q4x_rows(emb->type, hy4_dev(f, emb), erow, D, prev, lanes, d->e, f->st) &&
+         ops_rms(d->e, D, D, d->embed_norm, eps, lanes, d->cat + D, 2 * D, f->st) &&
+         mat(f, d->wtype, d->corr_gate, d->corr_ff, 2 * D, d->cat, lanes, d->ga) &&
+         mat(f, d->wtype, d->corr_up, d->corr_ff, 2 * D, d->cat, lanes, d->up) &&
+         ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, f->st) &&
+         mat(f, d->wtype, d->corr_down, D, d->corr_ff, d->act, lanes, d->c) &&
+         ops_add_strided(d->c, D, d->z + (uint64_t)j * D, R * D, D, lanes, f->st) && hy4_draft_part(f, 26, &pt) &&
+         (d->head4 ? mat(f, QTYPE_Q4_0, d->head4, V, D, d->c, lanes, d->logits)
+          : f->head8 ? mat(f, QTYPE_Q8_0, f->head8, V, D, d->c, lanes, d->logits)
+                     : hy4_mat(f, f->w->output, V, D, d->c, lanes, d->logits, false)) &&
+         hy4_dfly_pick_many(d->logits, V, lanes, d->pick + (uint64_t)(j - 1) * lanes,
+                            d->prob + (uint64_t)(j - 1) * lanes, f->st) &&
+         hy4_draft_part(f, 27, &pt);
   }
-  ok = ok && hipMemcpyAsync(d->pin_pick, d->pick, most * 4, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
-       hipMemcpyAsync(d->pin_prob, d->prob, most * F, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
+  const size_t n_out = (size_t)most * lanes;
+  ok = ok && hipMemcpyAsync(d->pin_pick, d->pick, n_out * 4, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
+       hipMemcpyAsync(d->pin_prob, d->prob, n_out * F, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
+       overflow_read(&d->ovf, f->st) &&
        hipStreamSynchronize(f->st) == hipSuccess;
   if (!ok)
   {
     (void)hipStreamSynchronize(f->st);
-    return osmos_fail(err, "DFly2: a GPU call failed (a draft)"), -1;
+    return osmos_fail(err, "DFly2: a GPU call failed (a draft)");
   }
-  int k = 0;
-  float cum = 1.0f;
-  for (; k < (int)most; k++)
+  if (*d->pin_overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
   {
-    if (!draft_accept(d->pin_prob[k], conf_min, cum_min, &cum))
-      break;
-    drafts[k] = d->pin_pick[k], conf[k] = d->pin_prob[k];
+    for (uint32_t k = 0; k < lanes; k++)
+      counts[k] = 0;
+    return overflow_reset(&d->ovf, err);
   }
-  return k;
+  for (uint32_t k = 0; k < lanes; k++) /* each lane's drafts while they hold (draft_accept) */
+  {
+    float cum = 1.0f;
+    int c = 0;
+    for (; c < (int)most && draft_accept(d->pin_prob[(size_t)c * lanes + k], conf_min, cum_min, &cum); c++)
+      drafts[(uint64_t)k * stride + c] = d->pin_pick[(size_t)c * lanes + k],
+      conf[(uint64_t)k * stride + c] = d->pin_prob[(size_t)c * lanes + k];
+    counts[k] = c;
+  }
+  return true;
+}
+
+int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
+                  float *conf, char err[OSMOS_ERR])
+{
+  if (!f || !drafts || !conf)
+    return 0;
+  const uint32_t m = lane_most(f, s, y, most);
+  int n = 0;
+  if (!m)
+    return 0;
+  return hy4_seq_draft_all(f, &s, &y, 1, m, conf_min, cum_min, drafts, conf, m, &n, err) ? n : -1;
 }

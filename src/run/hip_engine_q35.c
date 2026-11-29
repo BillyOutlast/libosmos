@@ -120,19 +120,6 @@ static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, cha
   return q35_seq_load_from(s, bytes, src, ctx, err);
 }
 
-static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
-{
-  (void)p, (void)s, (void)from, (void)to, (void)err;
-  return true; /* no drafter: nothing to seed */
-}
-
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
-{
-  (void)p, (void)s, (void)y, (void)conf_min, (void)cum_min, (void)drafts, (void)conf, (void)err;
-  return 0; /* no drafter: no drafts */
-}
-
 static uint64_t s_mark_bytes(const void *s) { return q35_seq_mark_bytes(s); }
 static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
@@ -148,8 +135,9 @@ const OsmosFamily osmos_q35 = {
     0, /* its options (engine_impl.h) */
       m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,    e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
-    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft, NULL,
+    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, NULL,     NULL, /* (no drafter) */
     true, /* a prompt's read the matmul's math, a decode's mv_fp4's: two maths (q35_step_read)  */
     s_mark_bytes, s_mark_save, s_mark_load,
     NULL, /* (its reads apart always) */
+    NULL, NULL,
 };

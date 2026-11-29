@@ -2,7 +2,9 @@
 #define DS4_DRAFT_IMPL_H
 
 #include "ds4_impl.h"
+#include "osmos/gpu/q8.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/route.h"
 #include "osmos/model/dspark.h"
 #include "osmos/ds4/drafter.h"
 
@@ -10,6 +12,8 @@
 #define DRAFTER_EXPERTS 128       /* a block's routed experts */
 #define DRAFTER_SWIGLU_LIMIT 10.0f /* DeepSeek's config.json swiglu_limit, the routed and shared experts' */
 #define DRAFTER_PAIRS (DRAFTER_BLOCK * DRAFTER_TOPK)
+#define DRAFTER_ROWS (DRAFTER_LANES * DRAFTER_BLOCK)  /* a pass's rows: its lanes' blocks, lane i's from i * BLOCK */
+#define DRAFTER_LANE_PAIRS (DRAFTER_LANES * DRAFTER_PAIRS)
 /* the GGUF type ids of the drafter's weights (dspark.json's: its dense matrices Q8_0, gate and heads BF16, experts
    MXFP4, vectors F32 or BF16) */
 #define DRAFTER_F32 0
@@ -25,17 +29,20 @@ typedef struct DBlock
   const void *wq_a, *wq_b, *wkv, *wo_b, *sh1, *sh3, *sh2, *gate;
   const float *sink, *gate_bias, *hca_fn, *hca_base, *hca_scale, *hcf_fn, *hcf_base, *hcf_scale;
   float *q_norm, *kv_norm, *attn_norm, *ffn_norm;
-  const void **ex[3];    /* [w1, w3, w2][expert] (device) */
-  const void **oa_tab;   /* wo_a's 8 groups, [row][group], DRAFTER_BLOCK rows (device): mv_group's */
+  const void **ex_tab;   /* [3][DRAFTER_EXPERTS] contiguous for route_tok */
+  const void **ex[3];    /* views into ex_tab: [w1, w3, w2][expert] (device) */
+  const void **oa_tab;   /* wo_a's G groups, [row][group], DRAFTER_ROWS rows (first G rows: mm_group's) */
 } DBlock;
 
 /* host memory the GPU copies to and from (pinned) */
 typedef struct DPin
 {
-  int32_t ids[DRAFTER_BLOCK], pos_q[DRAFTER_BLOCK], pos_a[DRAFTER_BLOCK];
+  int32_t ids[DRAFTER_ROWS], pos_q[DRAFTER_ROWS], pos_a[DRAFTER_ROWS];
   int32_t tap_pos[FWD_MAX_BATCH];
-  float conf;
-  int32_t best; /* a row's greatest token (ops_argmax's): -1 for a NaN in it */
+  int32_t oa_cnt[FWD_MAX_GROUPS];
+  int32_t overflow;
+  float conf[DRAFTER_LANES];
+  int32_t best[DRAFTER_LANES]; /* each lane's row's greatest token (ops_argmax's): -1 for a NaN in it */
 } DPin;
 
 struct Drafter
@@ -52,18 +59,27 @@ struct Drafter
   const void *main_proj, *mk_embed, *mk_head;
   uint32_t main_type, rank;
   float *main_norm, *norm, *conf_w; /* widened */
-  /* a round's device scratch, DRAFTER_BLOCK rows */
+  /* a pass's device scratch, DRAFTER_ROWS rows (its lanes' blocks) */
   float *h, *mid, *x, *qa, *q, *kv, *o, *oa, *y, *xf, *logits, *rw, *ga, *up, *hh, *ye, *moe, *sga, *sup, *shh,
       *sye, *hcp, *a_pre, *a_post, *a_comb, *f_pre, *f_post, *f_comb, *pre0, *att, *xc, *xn, *vocab, *mk, *cat,
       *cval, *main_x, *kvs;
   uint8_t *kvs_p; /* those rows packed as the ring keeps them (kvfmt.h's KV_FP8) */
   int32_t *ridx, *sel, *n_sel, *pos_q, *pos_a, *ids, *pair, *tap_pos, *best;
   void *best_part; /* ops_argmax's scratch, a row */
-  const void **tab; /* [w1, w3, w2][pair]: a round's picks' pointers (gathered on the device) */
+  const void **tab; /* [w1, w3, w2][pair]: a pass's picks' pointers (route_tok / mv_group), DRAFTER_LANE_PAIRS */
+  void *x16;        /* mm_tokens / mm_x16_attn f16 activations for DRAFTER_ROWS */
+  int32_t *overflow, *oa_cnt;
+  OverflowFlag ovf;
+  int32_t *q_gidx, *q_sidx, *q_cnt, *q_xrow;
+  float *q_wsel, *q_xd, *q_hd;
+  int8_t *q_x, *q_h;
   DPin *pin;
 };
 
-/* hip_ds4_draft_round.c: a round's blocks on the d->ids rows at p0, into d->xc (the collapse) */
-bool drafter_blocks(Drafter *d, Seq *s, int32_t p0, char *err);
+/* hip_ds4_draft_round.c: a pass's blocks on the d->ids rows (lane i's sequence s[i], its rows from i * BLOCK), into
+   d->xc (the collapse) - the matrices once over every lane's rows, each lane's attention on its own ring */
+bool drafter_mat(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1, uint32_t r1,
+                 float *y1, uint32_t cols, const float *x, uint32_t n, bool *held);
+bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err);
 
 #endif

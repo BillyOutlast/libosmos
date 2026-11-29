@@ -141,6 +141,39 @@ int main(void)
       printf("  %u tokens: %.3f ms, the plain scan %.3f (at least %.0fx: %.1fx)\n", n, best, ref, kFaster, ref / best);
       assert(best * kFaster < ref);
     }
+    /* an int8 decode's entries (moe_q8_entries): every run's rows once, in parts of 1 .. chunk, the most rows first,
+       a count's in run then part order; a keep filter splits them in two, together the whole */
+    bool *keep = malloc(a->runs * sizeof *keep);
+    assert(keep);
+    for (uint32_t j = 0; j < a->runs; j++)
+      keep[j] = draw(3) == 0;
+    for (uint32_t q8c = 1; q8c <= 8; q8c += 3)
+    {
+      const uint32_t nq = moe_q8_entries(a, q8c, NULL, false, got.e);
+      uint32_t *seen = calloc(a->runs, sizeof *seen);
+      assert(seen && nq <= picks);
+      for (uint32_t m = 0; m < nq; m++)
+      {
+        const MoeEntry *x = &got.e[m];
+        assert(x->cnt >= 1 && x->cnt <= q8c && x->run < a->runs && x->off == seen[x->run] && x->off % q8c == 0);
+        seen[x->run] += x->cnt;
+        if (m)
+        {
+          const MoeEntry *p = &got.e[m - 1];
+          assert(p->cnt > x->cnt || (p->cnt == x->cnt && (p->run < x->run || (p->run == x->run && p->off < x->off))));
+        }
+      }
+      for (uint32_t j = 0; j < a->runs; j++)
+        assert(seen[j] == a->count[j]);
+      uint32_t kept = 0, rest = 0;
+      for (uint32_t m = 0, nk = moe_q8_entries(a, q8c, keep, true, got.e); m < nk; m++, kept++)
+        assert(keep[got.e[m].run]);
+      for (uint32_t m = 0, nk = moe_q8_entries(a, q8c, keep, false, got.e); m < nk; m++, rest++)
+        assert(!keep[got.e[m].run]);
+      assert(kept + rest == nq && moe_q8_entries(a, 0, NULL, false, got.e) == 0);
+      free(seen);
+    }
+    free(keep);
     uint32_t nx;
     assert(!moe_entries(&got.r, 0, got.e, got.key, &nx) && !moe_entries(&got.r, 4096, got.e, got.key, &nx));
     idx[picks / 2] = (int32_t)E; /* a pick out of range: refused */
@@ -149,6 +182,8 @@ int main(void)
     assert(!moe_route(idx, picks, k, E, TILE, &got.r));
     free(got.mem), free(want.mem), free(got.key), free(want.key), free(idx);
   }
+  printf("  an int8 decode's entries (moe_q8_entries): every run's rows once, parts of 1 .. chunk, the most rows first, "
+         "a count's in run then part order; a keep filter splitting them\n");
   printf("[test_moe_route] ok\n");
   return 0;
 }

@@ -26,69 +26,128 @@ __device__ inline float u_at(const float* bcx, const float* hist, uint32_t dim, 
   return r[c] * r[2 * dim + c];
 }
 
-// a thread a channel over kRun tokens: u' read once into a window of registers, the channel's taps once; each
-// token's sum its taps in order (the oldest first), then C times it
+struct ConvBatch {
+  Lfm3ConvRun r[LFM3_CONV_RUNS_MAX];
+};
+
+// single-token decode across m sequences at once: reads state once into registers, computes the conv output, and
+// writes the shifted state to (cur + 1) % slots in one launch (safe even when slots == 1: old state is in registers)
 template <int TAPS>
-__global__ void conv_kernel(const float* bcx, uint32_t n_tok, uint32_t dim, const float* w, const float* hist,
-                            float* out) {
-  const uint32_t c = blockIdx.x * kThreads + threadIdx.x, t0 = blockIdx.y * kRun;
+__global__ void conv1_runs_kernel(ConvBatch b, uint32_t dim, const float* w, uint32_t slots) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= dim) return;
+  const Lfm3ConvRun& run = b.r[blockIdx.y];
   constexpr uint32_t h = TAPS - 1;
+  const uint64_t slot = (uint64_t) h * dim;
+  const float* hist = run.ring + run.cur * slot;
+  float win[TAPS];
+#pragma unroll
+  for (uint32_t k = 0; k < h; k++) win[k] = hist[(uint64_t) k * dim + c];
+  win[h] = run.bcx[c] * run.bcx[2 * dim + c];
+  float s = 0.0f;
+#pragma unroll
+  for (int k = 0; k < TAPS; k++) s += w[(uint64_t) c * TAPS + k] * win[k];
+  run.out[c] = run.bcx[dim + c] * s;
+  float* next = run.ring + ((run.cur + 1) % slots) * slot;
+#pragma unroll
+  for (uint32_t k = 0; k < h; k++) next[(uint64_t) k * dim + c] = win[k + 1];
+}
+
+// a thread a channel over kRun tokens, across m runs in blockIdx.z: u' read once into a window of registers, the
+// channel's taps once; each token's sum its taps in order (the oldest first), then C times it
+template <int TAPS>
+__global__ void conv_runs_kernel(ConvBatch b, uint32_t dim, const float* w) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x, t0 = blockIdx.y * kRun;
+  const Lfm3ConvRun& run = b.r[blockIdx.z];
+  if (c >= dim || t0 >= run.n_tok) return;
+  constexpr uint32_t h = TAPS - 1;
+  const float* hist = run.ring + (uint64_t) run.cur * h * dim;
   float wk[TAPS], win[kRun + h];
 #pragma unroll
   for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) c * TAPS + k];
 #pragma unroll
   for (uint32_t i = 0; i < kRun + h; i++) {  // u' rows t0 .. t0 + kRun + h - 1: token t0 + i - h
     const int32_t t = (int32_t) (t0 + i) - (int32_t) h;
-    win[i] = t < (int32_t) n_tok ? u_at(bcx, hist, dim, t, h, c) : 0.0f;
+    win[i] = t < (int32_t) run.n_tok ? u_at(run.bcx, hist, dim, t, h, c) : 0.0f;
   }
 #pragma unroll
   for (uint32_t r = 0; r < kRun; r++) {
-    if (t0 + r >= n_tok) break;
+    if (t0 + r >= run.n_tok) break;
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < TAPS; k++) s += wk[k] * win[r + k];
-    out[(uint64_t) (t0 + r) * dim + c] = bcx[(uint64_t) (t0 + r) * 3 * dim + dim + c] * s;
+    run.out[(uint64_t) (t0 + r) * dim + c] = run.bcx[(uint64_t) (t0 + r) * 3 * dim + dim + c] * s;
   }
 }
 
-// after each of the step's last `keep` tokens, u''s last h rows up to it into its ring slot, a channel a thread: the
+// after each of a run's last `keep` tokens, u''s last h rows up to it into its ring slot, a channel a thread: the
 // slot read (cur) whole into registers first - a later token's slot may be it
-__global__ void state_kernel(const float* bcx, uint32_t n_tok, uint32_t dim, uint32_t h, float* ring, uint32_t slots,
-                             uint32_t cur, uint32_t keep) {
+__global__ void state_runs_kernel(ConvBatch b, uint32_t dim, uint32_t h, uint32_t slots) {
   const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= dim) return;
+  const Lfm3ConvRun& run = b.r[blockIdx.y];
+  const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
   const uint64_t slot = (uint64_t) h * dim;
   float old[LFM3_CONV_TAPS_MAX - 1];
-  for (uint32_t k = 0; k < h; k++) old[k] = ring[cur * slot + (uint64_t) k * dim + c];
-  for (uint32_t t = n_tok - keep; t < n_tok; t++)
+  for (uint32_t k = 0; k < h; k++) old[k] = run.ring[run.cur * slot + (uint64_t) k * dim + c];
+  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
     for (uint32_t k = 0; k < h; k++) {
       const int32_t at = (int32_t) (t + 1 + k) - (int32_t) h;  // token at's u (at < 0: the state's)
-      ring[(cur + 1 + t) % slots * slot + (uint64_t) k * dim + c] = at < 0 ? old[h + at] : u_at(bcx, nullptr, dim, at, h, c);
+      run.ring[(run.cur + 1 + t) % slots * slot + (uint64_t) k * dim + c] =
+          at < 0 ? old[h + at] : u_at(run.bcx, nullptr, dim, at, h, c);
     }
 }
 
 }  // namespace
 
+extern "C" bool lfm3_shortconv_runs(const Lfm3ConvRun* runs, uint32_t n_runs, uint32_t dim, uint32_t taps,
+                                    const float* w, uint32_t slots, void* stream) {
+  if (!runs || !n_runs || !dim || taps < 2 || taps > LFM3_CONV_TAPS_MAX || !w || !slots) return false;
+  for (uint32_t r = 0; r < n_runs; r++)
+    if (!runs[r].bcx || !runs[r].ring || !runs[r].out || !runs[r].n_tok || runs[r].cur >= slots) return false;
+  const uint32_t h = taps - 1, blocks_x = (dim + kThreads - 1) / kThreads;
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += LFM3_CONV_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < LFM3_CONV_RUNS_MAX ? n_runs - r0 : LFM3_CONV_RUNS_MAX;
+    ConvBatch b{};
+    uint32_t max_tok = 0;
+    bool all1 = true;
+    for (uint32_t i = 0; i < m; i++) {
+      b.r[i] = runs[r0 + i];
+      if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
+      if (b.r[i].n_tok != 1) all1 = false;
+    }
+    if (all1) {
+      const dim3 grid(blocks_x, m);
+      switch (taps) {
+#define TAPS1(n) \
+  case n: conv1_runs_kernel<n><<<grid, kThreads, 0, s>>>(b, dim, w, slots); break;
+        TAPS1(2) TAPS1(3) TAPS1(4) TAPS1(5) TAPS1(6) TAPS1(7) TAPS1(8)
+#undef TAPS1
+        default: return false;
+      }
+      if (!ok()) return false;
+      continue;
+    }
+    const dim3 grid(blocks_x, (max_tok + kRun - 1) / kRun, m);
+    switch (taps) {
+#define TAPS(n) \
+  case n: conv_runs_kernel<n><<<grid, kThreads, 0, s>>>(b, dim, w); break;
+      TAPS(2) TAPS(3) TAPS(4) TAPS(5) TAPS(6) TAPS(7) TAPS(8)
+#undef TAPS
+      default: return false;
+    }
+    if (!ok()) return false;
+    state_runs_kernel<<<dim3(blocks_x, m), kThreads, 0, s>>>(b, dim, h, slots);
+    if (!ok()) return false;
+  }
+  return true;
+}
+
 extern "C" bool lfm3_shortconv(const float* bcx, uint32_t n_tok, uint32_t dim, uint32_t taps, const float* w,
                                float* ring, uint32_t slots, uint32_t cur, float* out, void* stream) {
-  if (!bcx || !w || !ring || !out || !n_tok || !dim || taps < 2 || taps > LFM3_CONV_TAPS_MAX || !slots || cur >= slots)
-    return false;
-  const uint32_t h = taps - 1;
-  const float* hist = ring + (uint64_t) cur * h * dim;
-  const dim3 grid((dim + kThreads - 1) / kThreads, (n_tok + kRun - 1) / kRun);
-  const hipStream_t s = st(stream);
-  switch (taps) {
-#define TAPS(n) \
-  case n: conv_kernel<n><<<grid, kThreads, 0, s>>>(bcx, n_tok, dim, w, hist, out); break;
-    TAPS(2) TAPS(3) TAPS(4) TAPS(5) TAPS(6) TAPS(7) TAPS(8)
-#undef TAPS
-    default: return false;
-  }
-  if (!ok()) return false;
-  const uint32_t keep = n_tok < slots ? n_tok : slots;
-  state_kernel<<<(dim + kThreads - 1) / kThreads, kThreads, 0, s>>>(bcx, n_tok, dim, h, ring, slots, cur, keep);
-  return ok();
+  const Lfm3ConvRun run = {bcx, ring, out, n_tok, cur};
+  return lfm3_shortconv_runs(&run, 1, dim, taps, w, slots, stream);
 }
 
 namespace {

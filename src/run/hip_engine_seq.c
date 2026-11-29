@@ -143,9 +143,14 @@ int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t dr
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!s || !drafts || !conf || !osmos_block(s->e))
     return osmos_fail(err, "no drafter"), -1;
-  if (y < 0 || (uint32_t)y >= s->e->vocab) /* every family's */
-    return osmos_fail(err, "a draft after a token outside the vocabulary"), -1;
-  return engine_named_count(s->e->fam, err, s->e->fam->draft(s->e->impl, s->impl, y, conf_min, cum_min, drafts, conf, err));
+  int32_t d[1][OSMOS_MAX_BLOCK];
+  float c[1][OSMOS_MAX_BLOCK];
+  int count = 0;
+  OsmosSeq *const one[1] = {s};
+  if (!oseq_draft_all(one, &y, 1, conf_min, cum_min, d, c, &count, err))
+    return -1;
+  memcpy(drafts, d[0], (size_t)count * sizeof *drafts), memcpy(conf, c[0], (size_t)count * sizeof *conf);
+  return count;
 }
 
 bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf_min, float cum_min,
@@ -166,10 +171,5 @@ bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
   }
-  if (e->fam->draft_all)
-    return engine_named(e->fam, err, e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err));
-  for (uint32_t i = 0; i < n; i++)
-    if ((counts[i] = engine_named_count(e->fam, err, e->fam->draft(e->impl, s[i]->impl, y[i], conf_min, cum_min, drafts[i], conf[i], err))) < 0)
-      return false;
-  return true;
+  return engine_named(e->fam, err, e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err));
 }

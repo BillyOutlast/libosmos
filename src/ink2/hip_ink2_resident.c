@@ -248,7 +248,7 @@ bool ink2_whole_tables(Ink2Forward *f, char *err)
   if (!(f->whole = membrane_whole(f->mem)))
     return true;
   const uint64_t L = (uint64_t)g->n_layers, E = (uint64_t)g->n_experts, P = (uint64_t)f->max_tokens * g->n_used;
-  const uint64_t DK = (uint64_t)MV_MAX_TOKENS * g->n_used; /* a decode's picks at most (the int8 experts' tables) */
+  const uint64_t DK = (uint64_t)f->max_tokens * g->n_used; /* a decode's picks at most (the int8 experts' tables) */
   Q4xExpertBounds bd;
   q4x_expert_bounds((uint32_t)P, (uint32_t)E, &bd);
   const void **tab = malloc(L * 3 * E * sizeof *tab);

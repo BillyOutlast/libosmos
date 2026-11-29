@@ -118,6 +118,7 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
   e->fam = m->fam, e->vocab = (uint32_t)m->facts.vocab;
+  e->streams = m->facts.streams, e->round_tokens = m->facts.round_tokens;
   if (!(e->row = malloc((size_t)e->vocab * sizeof *e->row)))
     return free(e), osmos_fail(err, "out of memory"), NULL;
   e->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
@@ -211,6 +212,13 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
 }
 
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+
+bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e->impl) : !e->streams); }
+
+uint32_t osmos_round_tokens(const Osmos *e)
+{
+  return !e ? 0 : e->fam->round_tokens ? e->fam->round_tokens(e->impl) : e->round_tokens;
+}
 
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {

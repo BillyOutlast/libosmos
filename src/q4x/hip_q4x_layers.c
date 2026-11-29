@@ -157,7 +157,7 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
   /* a prompt's step: the norm and its inject one launch (q4x_hc_norm_inject: xn not read back, mv's bits) where the
      inject is F32. a small step keeps the two, the inject beside on s2 (fused, a block a token would be the one
      block: slower) */
-  if (n > Q4X_SIDE_STEP && inject && TY(inject) == QTYPE_F32 && inject->dims[0] == hd && inject->dims[1] == hc &&
+  if (n > MM_TILE && inject && TY(inject) == QTYPE_F32 && inject->dims[0] == hd && inject->dims[1] == hc &&
       q4x_hc_norm_inject(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
                          q4x_side(f, n, hd, &sd), q4x_fv(f, inject), b->inj, combine, NULL))
     return down_up(f, down, up, n, hc, D, r, ready);
@@ -187,16 +187,20 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
   f->st = NULL;
   ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
        q4x_mat2(f, L->qkv, ch, b->qkv, ch, L->gate, in, b->z, in, D, b->mixed, D, n, ready);
-  for (uint32_t i = 0; ok && i < runs; i++) /* a sequence's conv history and state over its own tokens */
+  const uint32_t kh = (uint32_t)g->ssm_groups, dim = (uint32_t)g->ssm_state;
+  Q4xConvRun cr[Q4X_MAX_RUNS];
+  Q4xDeltaRun dr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++)
   {
     const Q4xSeq *s = r[i].s;
     const uint64_t t0 = r[i].t0;
-    ok = q4x_conv(b->qkv + t0 * ch, r[i].n, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), s->conv[l], Q4X_SLOTS,
-                  s->cur, b->cv + t0 * ch, NULL) &&
-         (i || !side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
-         q4x_delta(b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, r[i].n, (uint32_t)g->ssm_groups, vh,
-                   (uint32_t)g->ssm_state, g->rms_eps, b->qkn, s->ssm[l], Q4X_SLOTS, s->cur, b->ro + t0 * in, NULL);
+    cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[l], b->cv + t0 * ch, r[i].n, s->cur};
+    dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[l],
+                          b->ro + t0 * in, r[i].n, s->cur};
   }
+  ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, NULL) &&
+       (!side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
+       q4x_delta_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, NULL);
   return ok &&
          q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps, b->fo,
                         q4x_side(f, n, in, &sd), NULL) &&
@@ -204,17 +208,17 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
 }
 
 /* QSA's keys: the step's raw indexer keys (b.ikr, from b.mixed), each run's blocks it completes pooled into its own
-   (q4x_ix_pool), its ring then its last raw keys */
+   (q4x_ix_pool_runs), its ring then its last raw keys */
 static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n)
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, ratio = (uint32_t)g->ix_ratio;
-  bool ok = mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM);
-  for (uint32_t i = 0; ok && i < runs; i++)
-    ok = q4x_ix_pool(b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, c[i].n, c[i].pos, ratio, c[i].ixr, Q4X_IX_RING(ratio),
-                     &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, c[i].ixk, f->st);
-  return ok;
+  Q4xIxPoolRun pr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++)
+    pr[i] = (Q4xIxPoolRun){b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, c[i].ixr, c[i].ixk, c[i].n, c[i].pos};
+  return mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM) &&
+         q4x_ix_pool_runs(pr, runs, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
 }
 
 /* QSA's picks: the step's indexer queries (b.iqr, from b.mixed), each run's normed and roped at its positions
@@ -225,20 +229,21 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, ratio = (uint32_t)g->ix_ratio, blocks = (uint32_t)g->ix_top_k / ratio;
   const uint32_t heads = (uint32_t)g->ix_heads, ixq = heads * Q4X_IX_DIM;
-  bool ok = mat(f, L->ix_q, ixq, D, b->mixed, D, n, b->iqr, ixq);
-  for (uint32_t i = 0; ok && i < runs; i++)
+  Q4xIxQRun qr[Q4X_MAX_RUNS];
+  Q4xIxPickRun pkr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++)
   {
     const uint64_t t0 = c[i].t0;
-    ok = q4x_ix_q(b->iqr + t0 * ixq, c[i].n, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, c[i].pos,
-                  b->iq + t0 * ixq, f->st) &&
-         q4x_ix_pick(b->iq + t0 * ixq, c[i].ixk, c[i].n, heads, c[i].pos, ratio, blocks, b->ixs,
-                     q4x_ix_scratch(f->max_ctx, ratio), b->sel + t0 * blocks, b->npick + t0, f->st);
+    qr[i] = (Q4xIxQRun){b->iqr + t0 * ixq, b->iq + t0 * ixq, c[i].n, c[i].pos};
+    pkr[i] = (Q4xIxPickRun){b->iq + t0 * ixq, c[i].ixk, b->sel + t0 * blocks, b->npick + t0, c[i].n, c[i].pos};
   }
-  return ok;
+  return mat(f, L->ix_q, ixq, D, b->mixed, D, n, b->iqr, ixq) &&
+         q4x_ix_q_runs(qr, runs, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, f->st) &&
+         q4x_ix_pick_runs(pkr, runs, heads, ratio, blocks, b->ixs, q4x_ix_scratch(f->max_ctx, ratio), f->st);
 }
 
 /* each run's k normed and roped at its own positions (b.kr -> b.kq; with heads, q and its gate too: b.qf -> b.q,
-   b.gt), then its k and v (b.vr) into its cache's rows (Q8_0: q4x_kv_put) */
+   b.gt), then its k and v (b.vr) into its cache's rows (Q8_0: q4x_kv_put_runs) */
 static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t heads)
 {
   const Q4xGeometry *g = &f->w->geo;
@@ -246,17 +251,19 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
   const uint32_t kvh = (uint32_t)g->n_kv_heads, hd = (uint32_t)g->head_dim, q = (uint32_t)g->n_heads * hd;
   const uint32_t kv = kvh * hd;
   const uint64_t row = q4x_kv_row_bytes(kv);
-  bool ok = true;
-  for (uint32_t i = 0; ok && i < runs; i++)
+  Q4xQkRun qr[Q4X_MAX_RUNS];
+  Q4xKvPutRun pr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++)
   {
     const uint64_t t0 = c[i].t0;
-    ok = q4x_qk(b->qf + t0 * 2 * q, b->kr + t0 * kv, c[i].n, heads, kvh, hd, &f->rope, q4x_fv(f, L->q_norm),
-                q4x_fv(f, L->k_norm), g->rms_eps, c[i].pos, b->q + t0 * q, b->gt + t0 * q,
-                b->kq + t0 * kv, NULL) &&
-         q4x_kv_put(b->kq + t0 * kv, b->vr + t0 * kv, c[i].n, kv, c[i].kc + (uint64_t)c[i].pos * row,
-                    c[i].vc + (uint64_t)c[i].pos * row, NULL);
+    qr[i] = (Q4xQkRun){b->qf + t0 * 2 * q, b->kr + t0 * kv, b->q + t0 * q, b->gt + t0 * q, b->kq + t0 * kv, c[i].n,
+                       c[i].pos};
+    pr[i] = (Q4xKvPutRun){b->kq + t0 * kv, b->vr + t0 * kv, c[i].kc + (uint64_t)c[i].pos * row,
+                          c[i].vc + (uint64_t)c[i].pos * row, c[i].n};
   }
-  return ok;
+  return q4x_qk_runs(qr, runs, heads, kvh, hd, &f->rope, q4x_fv(f, L->q_norm), q4x_fv(f, L->k_norm), g->rms_eps,
+                     NULL) &&
+         q4x_kv_put_runs(pr, runs, kv, NULL);
 }
 
 bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n)
@@ -283,22 +290,23 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
        q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready) && runs_kv(f, L, c, runs, heads) &&
        (side_ix || (runs_ix_keys(f, L, c, runs, n) && runs_ix_pick(f, L, c, runs, n))) &&
        (!side_ix || hipStreamWaitEvent(NULL, f->e_ix, 0) == hipSuccess); /* the picks done */
-  for (uint32_t i = 0; ok && i < runs; i++) /* each run over its own cache and picks, its output at its rows */
+  AttnStep st[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++) /* each run over its own cache and picks, its output at its rows */
   {
     const uint64_t t0 = c[i].t0;
-    const AttnStep st = {.q = b->q + t0 * q,
-                         .n_tok = c[i].n,
-                         .pos0 = (uint32_t)c[i].pos,
-                         .keys = {.k = c[i].kc, .v = c[i].vc, .n_keys = (uint32_t)c[i].pos + c[i].n,
-                                  .sel = b->sel + t0 * blocks, .npick = b->npick + t0, .stride = blocks},
-                         .gate = b->gt + t0 * q,
-                         .out = b->ao + t0 * q,
-                         .x16 = all ? all->x16 : NULL,
-                         .overflow = all ? all->overflow : NULL,
-                         .x16_row0 = (uint32_t)t0};
-    ok = attn_core_run(f->attn, &st, NULL);
+    st[i] = (AttnStep){.q = b->q + t0 * q,
+                       .n_tok = c[i].n,
+                       .pos0 = (uint32_t)c[i].pos,
+                       .keys = {.k = c[i].kc, .v = c[i].vc, .n_keys = (uint32_t)c[i].pos + c[i].n,
+                                .sel = b->sel + t0 * blocks, .npick = b->npick + t0, .stride = blocks},
+                       .gate = b->gt + t0 * q,
+                       .out = b->ao + t0 * q,
+                       .x16 = all ? all->x16 : NULL,
+                       .overflow = all ? all->overflow : NULL,
+                       .x16_row0 = (uint32_t)t0};
   }
-  return ok && q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready);
+  return ok && attn_core_run_many(f->attn, st, runs, NULL) &&
+         q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready);
 }
 
 /* the cache rows alone (the MTP head's seeding): k and v of b.mixed's tokens, k normed and roped; the indexer's keys */

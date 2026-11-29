@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
   double nll = 0;
   FILE* dump = getenv("Q4X_PPL_DUMP") ? std::fopen(getenv("Q4X_PPL_DUMP"), "wb") : nullptr;
   if (getenv("Q4X_PPL_DUMP") && !dump) return std::fprintf(stderr, "q4x_ppl: Q4X_PPL_DUMP not writable\n"), 2;
+  q4x_forward_reading(fw, true);  // every step a prompt's read, as osmos-serve reads one (never the int8 decode)
   for (uint32_t at = 0; at < n; at += step) {
     const uint32_t k = n - at < step ? n - at : step;
     if (!q4x_batch(fw, s, ids.data() + at, k, 0, ferr)) return std::fprintf(stderr, "q4x_ppl: %s\n", ferr), 1;

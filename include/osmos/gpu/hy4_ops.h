@@ -13,6 +13,40 @@
 #define HY4_ENGRAM_EPS 1.1920929e-07f   /* Engram's RMSNorms' eps: the reference's eps unset, F32's machine epsilon */
 #define HY4_MLA_MAX_KEYS 4096           /* the keys a query reads at most (a window's 512; the indexer's 2,048) */
 #define HY4_MLA_MAX_LATENT 512          /* the latent's width at most (Hy4-flash's kv_lora) */
+#define HY4_RUNS_MAX 16                 /* hy4_*_runs' most runs in one launch (chunked past it) */
+
+typedef struct Hy4KvRun
+{
+  const float *kva;
+  const int32_t *pos;
+  void *cache;
+  uint32_t n_tok;
+} Hy4KvRun;
+
+typedef struct Hy4RowsAtRun
+{
+  float *dst;
+  const float *src;
+  const int32_t *pos;
+  uint32_t n_tok;
+} Hy4RowsAtRun;
+
+typedef struct Hy4IxPoolRun
+{
+  const float *keys;
+  const int32_t *pos;
+  float *groups;
+  uint32_t n_tok;
+} Hy4IxPoolRun;
+
+typedef struct Hy4IxSelectRun
+{
+  const float *q, *w, *groups;
+  const int32_t *pos;
+  int32_t *sel, *n_sel;
+  uint32_t n_tok;
+  uint32_t max_groups;
+} Hy4IxSelectRun;
 
 uint64_t hy4_hc_scratch(uint32_t n_tok); /* hy4_hc_pre's scratch: floats for n_tok tokens */
 bool hy4_hc_pre(const float *h, const float *fn, const float *scale, const float *base, uint32_t rows, uint32_t hc,
@@ -28,6 +62,8 @@ uint64_t hy4_mla_row_bytes(uint32_t latent, uint32_t rope_dim, bool q8); /* a ca
 bool hy4_mla_kv(const float *kva, const float *norm_w, uint32_t latent, uint32_t rope_dim, float eps,
                 const float *freqs, const int32_t *pos, uint32_t n_tok, void *cache, uint32_t slots, bool q8,
                 void *stream);
+bool hy4_mla_kv_runs(const Hy4KvRun *runs, uint32_t n_runs, const float *norm_w, uint32_t latent, uint32_t rope_dim,
+                     float eps, const float *freqs, uint32_t slots, bool q8, void *stream);
 uint64_t hy4_mla_table_bytes(uint32_t n_tok, uint32_t heads); /* hy4_mla_q's and hy4_mla_out's table: bytes */
 bool hy4_mla_q(const float *q, const void *k_b, uint32_t heads, uint32_t nope, uint32_t latent, uint32_t rope_dim,
                const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *table, void *stream);
@@ -42,20 +78,36 @@ bool hy4_ix_pool(const float *keys, const void *w_value, const void *w_gate, con
 bool hy4_ix_pool_at(const float *keys, uint32_t slots, const void *w_value, const void *w_gate, const float *ape,
                     const float *norm_w, uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps, const float *freqs,
                     const int32_t *pos, uint32_t n_tok, float *groups, void *stream);
+bool hy4_ix_pool_at_runs(const Hy4IxPoolRun *runs, uint32_t n_runs, uint32_t slots, const void *w_value,
+                         const void *w_gate, const float *ape, const float *norm_w, uint32_t dim, uint32_t pool,
+                         uint32_t rope_dim, float eps, const float *freqs, void *stream);
 bool hy4_rows_at(float *dst, const float *src, const int32_t *pos, uint32_t n, uint32_t len, uint32_t slots,
                  void *stream);
+bool hy4_rows_at_runs(const Hy4RowsAtRun *runs, uint32_t n_runs, uint32_t len, uint32_t slots, void *stream);
 bool hy4_ix_query(float *q, float *w, uint32_t heads, uint32_t dim, uint32_t rope_dim, const float *freqs,
                   const int32_t *pos, uint32_t n_tok, void *stream);
 bool hy4_ix_select(const float *q, const float *w, const float *groups, uint32_t heads, uint32_t dim, uint32_t pool,
                    uint32_t top, const int32_t *pos, uint32_t n_tok, uint32_t max_groups, float *scores, int32_t *sel,
                    int32_t *n_sel, bool read, void *spread_scratch, void *stream);
+bool hy4_ix_select_runs(const Hy4IxSelectRun *runs, uint32_t n_runs, uint32_t heads, uint32_t dim, uint32_t pool,
+                        uint32_t top, float *scores, uint64_t score_floats, bool read, void *spread_scratch,
+                        void *stream);
 size_t hy4_ix_spread_bytes(void);
 
 /* DFly2's draft block */
 #define HY4_DFLY_MAX_ROWS 8 /* a draft block's rows at most (the anchor and its masks) */
+typedef struct Hy4DflySelRun
+{
+  const int32_t *snap, *snap_n;
+  int32_t anchor;
+  int32_t *sel, *n_sel;
+} Hy4DflySelRun;
 bool hy4_dfly_sel(const int32_t *snap, const int32_t *snap_n, int32_t anchor, uint32_t pool, uint32_t top,
                   uint32_t rows, uint32_t cap, int32_t *sel, int32_t *n_sel, void *stream);
+bool hy4_dfly_sel_runs(const Hy4DflySelRun *runs, uint32_t n_runs, uint32_t pool, uint32_t top, uint32_t rows,
+                       uint32_t cap, void *stream);
 bool hy4_dfly_pick(const float *logits, uint32_t n, int32_t *id, float *p, void *stream);
+bool hy4_dfly_pick_many(const float *logits, uint32_t n, uint32_t rows, int32_t *id, float *p, void *stream);
 
 #endif
 

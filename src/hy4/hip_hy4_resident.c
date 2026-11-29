@@ -162,10 +162,19 @@ static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t
           f->dev[i] = buf + at, f->in_joint[i] = true, at += m[b]->bytes;
         }
     }
+    uint32_t n_mem = 0;
+    uint8_t mem[HY4_JOINT_MAX] = {0};
+    uint32_t m_rows[HY4_JOINT_MAX] = {0};
     for (int b = a; b < k; b++)
-      if (m[b] && m[b]->type == type)
+      if (m[b] && !done[b] && m[b]->type == type)
+      {
+        mem[n_mem] = (uint8_t)b, m_rows[n_mem++] = rows[b];
         done[b] = true;
-    j->run[j->n_runs++] = (typeof(j->run[0])){type, sum, j->total, w};
+      }
+    j->run[j->n_runs] = (typeof(j->run[0])){type, sum, j->total, w, n_mem, {0}, {0}};
+    memcpy(j->run[j->n_runs].mem, mem, n_mem);
+    memcpy(j->run[j->n_runs].m_rows, m_rows, n_mem * sizeof(uint32_t));
+    j->n_runs++;
     j->total += sum;
   }
   return true;

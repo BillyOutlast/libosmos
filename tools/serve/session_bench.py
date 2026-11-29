@@ -8,7 +8,7 @@ own dialect, it does not loop, the same answer twice (--twice: a second replay),
 second replay with the drafter off), the GPU's memory where it started.
 
     python tools/serve/session_bench.py --fixture rig-resume-oneshot.json --config ~/Models/osmos/<pack>/osmos.json \\
-        [--api bin/osmos-api] [--max-tokens 192] [--steps 0] [--twice] [--plain] [--sampled] [--answers OUT.json] [--against BASE.json]
+        [--api bin/osmos-api] [--max-tokens 192] [--steps 0] [--fast] [--twice] [--plain] [--sampled] [--answers OUT.json] [--against BASE.json]
 
 the fixture: tools/serve/rig_session.py's (a rig session, sanitized). each step greedy (temperature 0), or with
 --sampled the pack's own sampling (a pack that samples by default - Mini, which loops greedy) under a fixed seed a
@@ -184,7 +184,9 @@ def main():
     ap.add_argument("--api", default="bin/osmos-api")
     ap.add_argument("--port", type=int, default=8250)
     ap.add_argument("--max-tokens", type=int, default=192, help="a step's answer at most")
-    ap.add_argument("--steps", type=int, default=0, help="the first N steps (0: all)")
+    ap.add_argument("--steps", type=int, default=0, help="the first N steps (0: all; 8 with --fast)")
+    ap.add_argument("--fast", action="store_true",
+                    help="fast regression preset (first 8 steps: fresh prefill, prompt-point & held reuse, tool calls, prefix-compatible with full --against baselines)")
     ap.add_argument("--twice", action="store_true", help="a second replay: every step's answer the same")
     ap.add_argument("--plain", action="store_true", help="a second replay drafter off: every step's answer the same")
     ap.add_argument("--sampled", action="store_true",
@@ -196,7 +198,9 @@ def main():
     ap.add_argument("--packs", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "install", "packs.json"))
     a = ap.parse_args()
     fx = json.load(open(a.fixture))
-    steps = fx["steps"][: a.steps] if a.steps else fx["steps"]
+    n_steps = a.steps if a.steps else (8 if a.fast else 0)
+    prefix = bool(n_steps and n_steps < len(fx["steps"]))
+    steps = fx["steps"][:n_steps] if n_steps else fx["steps"]
     log = a.log or os.path.join(tempfile.gettempdir(), "session_bench.api.log")
     settings = {}
     if a.pack:
@@ -204,7 +208,8 @@ def main():
         if a.pack not in packs:
             sys.exit(f"session_bench: no pack {a.pack!r} in {a.packs}")
         settings = packs[a.pack]["settings"]
-    print(f"session_bench: {fx['source']} - {len(steps)} steps, {a.config}" + (f" with {a.pack}'s settings {settings}" if a.pack else "")
+    print(f"session_bench: {fx['source']} - {len(steps)} steps{' (fast)' if a.fast else ''}, {a.config}"
+          + (f" with {a.pack}'s settings {settings}" if a.pack else "")
           + (f"; sampled (the pack's settings, seed {SEED} + step)" if a.sampled else "; greedy"))
     runs = [("replay", False)] + ([("again", False)] if a.twice else []) + ([("plain", True)] if a.plain else [])
     base = json.load(open(a.against)) if a.against else None
@@ -235,10 +240,13 @@ def main():
         was = base.get("replay", [])
         diff = [r["step"] for r, w in zip(results["replay"], was) if r["answer"] != w]
         n = min(len(was), len(steps))
+        len_ok = len(was) >= len(steps) if prefix else len(was) == len(steps)
         print(f"  against {a.against}: {n - len(diff)} of {n} steps the baseline's answer"
               + (f" (differ: steps {diff[:20]}{' ..' if len(diff) > 20 else ''})" if diff else "")
-              + ("" if len(was) == len(steps) else f" - the baseline {len(was)} steps, this {len(steps)}"))
-        ok &= not diff and len(was) == len(steps)
+              + ("" if len(was) == len(steps)
+                 else (f" (prefix of {len(was)}-step baseline)" if len_ok
+                       else f" - the baseline {len(was)} steps, this {len(steps)}")))
+        ok &= not diff and len_ok
     if a.answers:
         json.dump({"fixture": fx["source"], "config": a.config, "pack": a.pack, "sampled": a.sampled,
                    **{k: [r["answer"] for r in v] for k, v in results.items()}}, open(a.answers, "w"), indent=0)

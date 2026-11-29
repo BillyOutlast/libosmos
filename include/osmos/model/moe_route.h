@@ -41,3 +41,11 @@ moe_entries
 bool moe_route(const int32_t *idx, uint32_t picks, uint32_t k, uint32_t experts, uint32_t tile, MoeRoute *r);
 uint64_t moe_route_slots(uint64_t picks, uint64_t experts, uint32_t tile);
 bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint64_t *key, uint32_t *n);
+/*
+moe_q8_entries
+  an int8 decode's tables (q8_experts, every family's one way): r's runs - those with keep[j] == want (keep NULL: every
+  one) - in parts of at most chunk rows (q8_decode_chunk's), the most rows first, a count's in run then part order: a
+  count's entries together (h_cnt's runs) and by_count's order. its entries (at most the runs' rows: out's room); 0
+  for chunk 0.
+*/
+uint32_t moe_q8_entries(const MoeRoute *r, uint32_t chunk, const bool *keep, bool want, MoeEntry *out);

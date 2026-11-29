@@ -19,6 +19,8 @@ bool ops_embed(uint32_t type, const void *table, uint32_t dim, const int32_t *id
                float *h, void *stream);
 bool ops_rms(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
              uint32_t y_stride, void *stream);
+bool ops_rms_ptrs(const float *const *xs, uint32_t rows, uint32_t n, const float *w, float eps, float *y,
+                  uint32_t y_stride, void *stream);
 /* a block's post-norm into the residual and the next norm, one launch: y's rows normed (w_post), added to h's, then
    h's normed (w_next) into xn - ops_rms, ops_add and ops_rms in turn, their bits; w_next NULL: no next norm (xn
    untouched). y, h and xn dim floats a row (6,144 at most), rows apart; y overwritten with its normed rows */
@@ -78,6 +80,17 @@ bool ops_fp8_round(float *x, uint64_t n, void *packed, uint32_t dim, void *strea
 bool ops_kv_finish(float *kv, uint32_t head_dim, const float *w, float eps, uint32_t rope_dim, const float *freqs,
                    const int32_t *pos, void *ring, uint32_t slots, float *q, uint32_t q_heads, uint32_t n_tok,
                    void *stream);
+#define OPS_RUNS_MAX 16
+typedef struct OpsKvFinishRun
+{
+  float *kv;
+  const int32_t *pos;
+  void *ring;
+  float *q;
+  uint32_t n_tok;
+} OpsKvFinishRun;
+bool ops_kv_finish_runs(const OpsKvFinishRun *runs, uint32_t n_runs, uint32_t head_dim, const float *w, float eps,
+                        uint32_t rope_dim, const float *freqs, uint32_t slots, uint32_t q_heads, void *stream);
 bool ops_fp4_round(float *x, uint64_t n, uint32_t block, bool e4m3_scale, void *packed, uint32_t dim, void *stream);
 bool ops_kv_pack(uint32_t fmt, const float *src, uint64_t rows, uint32_t dim, void *dst, void *stream);
 bool ops_kv_unpack(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, float *dst, void *stream);
@@ -86,8 +99,26 @@ bool ops_engram_gate(float *h, const float *kv, const float *gate, uint32_t hc, 
                      uint32_t n_tok, void *stream);
 bool ops_compress(const float *kvc, const float *sc, uint32_t slots, const int32_t *pos, uint32_t ratio, uint32_t dim,
                   uint32_t n_tok, float *out, void *stream);
+typedef struct OpsCompressRun
+{
+  const float *kvc, *sc;
+  const int32_t *pos;
+  float *out;
+  uint32_t n_tok;
+} OpsCompressRun;
+bool ops_compress_runs(const OpsCompressRun *runs, uint32_t n_runs, uint32_t slots, uint32_t ratio, uint32_t dim,
+                       void *stream);
 bool ops_put_rows(void *dst, uint32_t slots, const void *src, const int32_t *pos, uint32_t every, uint32_t fmt,
                   uint32_t dim, uint32_t n_tok, void *stream);
+typedef struct OpsPutRun
+{
+  void *dst;
+  const void *src;
+  const int32_t *pos;
+  uint32_t n_tok;
+} OpsPutRun;
+bool ops_put_rows_runs(const OpsPutRun *runs, uint32_t n_runs, uint32_t slots, uint32_t every, uint32_t fmt,
+                       uint32_t dim, void *stream);
 bool ops_index_score(const float *q, const void *keys, uint32_t keys_fmt, const float *w, const int32_t *pos,
                      uint32_t ratio,
                      uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score, uint32_t stride,
@@ -103,6 +134,21 @@ bool ops_index_score_rows(const float *q, const void *keys, uint32_t keys_fmt, c
                           uint32_t ratio, const uint32_t *list, const uint32_t *n_list, uint32_t list_stride,
                           uint32_t block, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
                           uint32_t stride, void *stream);
+typedef struct OpsIndexRun
+{
+  const float *q;
+  const void *keys;
+  const float *w;
+  const int32_t *pos;
+  const uint32_t *list, *n_list;
+  float *score;
+  uint32_t n_tok, max_n;
+} OpsIndexRun;
+bool ops_index_score_dot4_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_t ratio, uint32_t heads,
+                               uint32_t head_dim, uint32_t stride, uint32_t *fallbacks, void *stream);
+bool ops_index_score_rows_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_t keys_fmt, uint32_t ratio,
+                               uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t head_dim,
+                               uint32_t stride, void *stream);
 bool ops_cand_list(const uint32_t *bits, uint32_t words, uint32_t n_tok, uint32_t *list, uint32_t list_stride,
                    uint32_t *n_list, void *stream);
 bool ops_topk(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t k, const uint32_t *keep,
@@ -138,6 +184,8 @@ bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t
                         const float *add, void *stream);
 bool ops_scale(float *x, uint64_t n, float s, void *stream);
 bool ops_add(float *y, const float *a, uint64_t n, void *stream);
+bool ops_add_strided(float *y, uint32_t y_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
+                     void *stream);
 bool ops_copy(void *dst, const void *src, uint64_t bytes, void *stream);
 uint64_t ops_argmax_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);

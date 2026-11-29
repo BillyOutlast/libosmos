@@ -116,15 +116,15 @@ static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
 }
 
-/* a streamed layer's int8 tables on the host (a decode's: n <= MV_MAX_TOKENS tokens, an expert's picks one entry):
-   host_route's runs sorted descending by count, staged compact via MoeStage in one async pinned copy */
-static bool host_q8(Q4xForward *f, int l, uint32_t n, uint32_t e, Q8Experts *q8n, const int32_t **sidx_out)
+/* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - MV_MAX_TOKENS
+   at most): host_route's runs' parts sorted descending by count, staged compact via MoeStage in one async pinned copy */
+static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts *q8n, const int32_t **sidx_out)
 {
   const uint32_t k = (uint32_t)f->w->geo.n_used;
   MoeRoute rt;
   if (!host_route(f, l, e, &rt))
     return false;
-  const uint32_t R = rt.runs;
+  const uint32_t R = moe_q8_entries(&rt, chunk, NULL, false, f->h_ent); /* the entries: each run's parts */
   MoeStage st = {f->moe_build, f->moe_dev, 0, f->moe_cap};
   int32_t *dcnt, *dxrow, *dgidx, *dsidx;
   const void **dwg, **dwu, **dwd;
@@ -137,16 +137,12 @@ static bool host_q8(Q4xForward *f, int l, uint32_t n, uint32_t e, Q8Experts *q8n
   const void **wd = moe_stage_carve(&st, (uint64_t)R * sizeof *wd, (void **)&dwd);
   if (!cnt || !rows || !tok || !sidx || !wg || !wu || !wd)
     return false;
-  uint32_t m = 0;
-  for (uint32_t c = n; c >= 1; c--)
-    for (uint32_t j = 0; j < R; j++)
-      if (rt.count[j] == c)
-      {
-        f->h_cnt[m] = cnt[m] = (int32_t)c, rows[m] = (int32_t)rt.start[j];
-        wg[m] = f->h_ex[j][0], wu[m] = f->h_ex[j][1], wd[m] = f->h_ex[j][2], m++;
-      }
-  if (m != R)
-    return false;
+  for (uint32_t m = 0; m < R; m++)
+  {
+    const MoeEntry *en = &f->h_ent[m];
+    f->h_cnt[m] = cnt[m] = (int32_t)en->cnt, rows[m] = (int32_t)(rt.start[en->run] + en->off);
+    wg[m] = f->h_ex[en->run][0], wu[m] = f->h_ex[en->run][1], wd[m] = f->h_ex[en->run][2];
+  }
   for (uint32_t q = 0; q < e; q++)
     tok[q] = (int32_t)(rt.by[q] / k), sidx[q] = (int32_t)rt.row[q];
   memcpy(f->moe_pin, f->moe_build, st.used);
@@ -196,10 +192,10 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      streamed the host's (host_q8: the membrane's addresses); each token's row
      rounded once, read by token; the activation unweighted (Qwen's weights at the sum), every row's output where sidx
      puts its pick. a prompt's on the matrix cores (f16, below): the two computed apart */
-  if (n <= MV_MAX_TOKENS && !f->reading && (tab || streamed) && !f->no_int8 && q8_enabled() && TY(t[0]) == TY(t[1]) &&
+  if (q8_decode_takes(n, f->max_tokens, f->reading) && (tab || streamed) && !f->no_int8 && TY(t[0]) == TY(t[1]) &&
       q8_takes(TY(t[0])) && q8_takes(TY(t[2])) && D % 32 == 0 && ff % 32 == 0)
   {
-    const uint32_t chunk = n;
+    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     Q8Experts q8n = {.gate_type = TY(t[0]), .up_type = TY(t[1]), .down_type = TY(t[2]), .wg = b->q_wptr,
                      .wu = b->q_wptr + e, .wd = b->q_wptr + 2 * (uint64_t)e, .cnt = b->q_cnt, .xrow = b->q_xrow,
                      .xin = b->q_gidx, .n = e, .max_cnt = chunk, .by_count = true, .d = D, .ff = ff, .x = b->mixed,
@@ -208,7 +204,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     const int32_t *sidx = b->q_sidx;
     const bool tables = tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
                                         b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
-                            : host_q8(f, (int)(L - f->w->layer), n, e, &q8n, &sidx);
+                            : host_q8(f, (int)(L - f->w->layer), chunk, e, &q8n, &sidx);
     const bool wait_sh = f->moe_side;
     f->moe_side = false;
     return tables && q8_experts(&q8n, NULL) &&
@@ -330,11 +326,13 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
          q4x_hc_norm(b->h, q4x_fv(f, L->ple_norm_query), n, hc, D, g->rms_eps, b->qn, NULL, NULL) &&
          q4x_ple_gate(b->kn, b->qn, b->val, n, hc, D, b->pg, b->gated, NULL) &&
          q4x_hc_norm(b->gated, q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, b->nrm, NULL, NULL);
-  for (uint32_t i = 0; ok && i < runs; i++) /* a sequence's conv history over its own tokens */
+  Q4xConvRun cr[Q4X_MAX_RUNS];
+  for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {
     const uint64_t t0 = r[i].t0 * (uint64_t)hd;
-    ok = q4x_conv(b->nrm + t0, r[i].n, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram, q4x_fv(f, L->ple_conv),
-                  r[i].s->ple_hist, Q4X_SLOTS, r[i].s->cur, b->conv + t0, NULL);
+    cr[i] = (Q4xConvRun){b->nrm + t0, r[i].s->ple_hist, b->conv + t0, r[i].n, r[i].s->cur};
   }
-  return ok && q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
+  return ok && q4x_conv_runs(cr, runs, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram, q4x_fv(f, L->ple_conv),
+                             Q4X_SLOTS, NULL) &&
+         q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
 }

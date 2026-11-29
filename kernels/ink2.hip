@@ -183,23 +183,37 @@ __device__ inline float conv_dyn_at(const float* x, uint32_t t, uint32_t c, uint
   return (sum + res * x[(uint64_t) t * ch + c]) * scale;
 }
 
-// add (not NULL): y the conv plus add's value (ink2_axpy's sum; add may be y)
-__global__ void conv_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, const float* w,
-                            const float* hist, float res, float scale, const float* add, float* y, float* keep) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  if (i >= (uint64_t) n_tok * ch) return;
+__device__ inline void conv_elem(uint64_t i, const float* x, uint32_t ch, uint32_t taps, const float* w,
+                                 const float* hist, float res, float scale, const float* add, float* y, float* keep) {
   if (keep) keep[i] = x[i];
   const float out = conv_at(x, (uint32_t) (i / ch), (uint32_t) (i % ch), ch, taps, w, hist, res, scale);
   y[i] = add ? add[i] + out : out;
 }
 
-// conv_kernel on the experts' sums, each tap's value moe_at's where it reads one (the step's tokens): ink2_moe_sum
-// then ink2_conv_keep's bits
-__global__ void moe_conv_kernel(const float* x, const float* a, const int32_t* row, uint32_t k, uint32_t n_tok,
-                                uint32_t ch, uint32_t taps, const float* w, const float* hist, float res, float scale,
-                                const float* add, float* y, float* keep) {
+// add (not NULL): y the conv plus add's value (ink2_axpy's sum; add may be y)
+__global__ void conv_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, const float* w,
+                            const float* hist, float res, float scale, const float* add, float* y, float* keep) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= (uint64_t) n_tok * ch) return;
+  conv_elem(i, x, ch, taps, w, hist, res, scale, add, y, keep);
+}
+
+template <uint32_t N>
+struct ConvRuns {
+  Ink2ConvRun r[N];
+};
+
+template <uint32_t N>
+__global__ void conv_runs_kernel(ConvRuns<N> b, uint32_t ch, uint32_t taps, const float* w, float res, float scale) {
+  const Ink2ConvRun& run = b.r[blockIdx.y];
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) run.n_tok * ch) return;
+  conv_elem(i, run.x, ch, taps, w, run.hist, res, scale, run.add, run.y, run.keep);
+}
+
+__device__ inline void moe_conv_elem(uint64_t i, const float* x, const float* a, const int32_t* row, uint32_t k,
+                                     uint32_t ch, uint32_t taps, const float* w, const float* hist, float res,
+                                     float scale, const float* add, float* y, float* keep) {
   const uint32_t c = (uint32_t) (i % ch), t = (uint32_t) (i / ch), h = taps - 1;
   float sum = 0, xt = 0;
   for (uint32_t j = 0; j < taps; j++) {
@@ -211,6 +225,30 @@ __global__ void moe_conv_kernel(const float* x, const float* a, const int32_t* r
   if (keep) keep[i] = xt;
   const float out = (sum + res * xt) * scale;
   y[i] = add ? add[i] + out : out;
+}
+
+// conv_kernel on the experts' sums, each tap's value moe_at's where it reads one (the step's tokens): ink2_moe_sum
+// then ink2_conv_keep's bits
+__global__ void moe_conv_kernel(const float* x, const float* a, const int32_t* row, uint32_t k, uint32_t n_tok,
+                                uint32_t ch, uint32_t taps, const float* w, const float* hist, float res, float scale,
+                                const float* add, float* y, float* keep) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) n_tok * ch) return;
+  moe_conv_elem(i, x, a, row, k, ch, taps, w, hist, res, scale, add, y, keep);
+}
+
+template <uint32_t N>
+struct MoeConvRuns {
+  Ink2MoeConvRun r[N];
+};
+
+template <uint32_t N>
+__global__ void moe_conv_runs_kernel(const float* x, uint32_t k, MoeConvRuns<N> b, uint32_t ch, uint32_t taps,
+                                     const float* w, float res, float scale) {
+  const Ink2MoeConvRun& run = b.r[blockIdx.y];
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) run.n_tok * ch) return;
+  moe_conv_elem(i, x, run.a, run.row, k, ch, taps, w, run.hist, res, scale, run.add, run.y, run.keep);
 }
 
 __global__ void conv_dyn_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t heads,
@@ -505,6 +543,45 @@ __global__ void attn_prep_kernel(Ink2Prep p, uint32_t each) {
   }
 }
 
+template <uint32_t N>
+struct PrepRuns {
+  Ink2PrepRun r[N];
+};
+
+template <uint32_t N>
+__global__ void attn_prep_runs_kernel(Ink2PrepShared sh, PrepRuns<N> b, uint32_t each) {
+  __shared__ float lds[kThreads], row[INK2_MAX_HEAD];
+  const Ink2PrepRun& r = b.r[blockIdx.y];
+  const Ink2Prep p = {r.n_tok,
+                      sh.heads,
+                      sh.kv_heads,
+                      sh.head_dim,
+                      sh.d_rel,
+                      sh.taps,
+                      r.q,
+                      r.rel,
+                      sh.q_w,
+                      sh.rel_w,
+                      sh.q_clip,
+                      sh.rel_clip,
+                      sh.k_clip,
+                      sh.eps,
+                      sh.conv_res,
+                      sh.conv_scale,
+                      {r.pos0, sh.alpha, sh.floor},
+                      sh.records,
+                      sh.v8,
+                      {r.kx, sh.kw, r.kdyn, r.khist, r.ky, r.kkeep, r.kstore},
+                      {r.vx, sh.vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore}};
+  const uint32_t rows = r.n_tok * (2 * sh.heads + 2 * sh.kv_heads);
+  for (uint32_t i = 0; i < each; i++) {
+    const uint32_t bi = blockIdx.x * each + i;
+    if (bi >= rows) break;
+    prep_row(p, bi, lds, row);
+    __syncthreads();
+  }
+}
+
 extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
   if (!p || !p->n_tok || !p->q || !p->rel || !p->heads || !p->kv_heads || p->head_dim != INK2_MAX_HEAD ||
       !p->d_rel || p->taps < 2 || p->taps > INK2_MAX_TAPS || (p->tau.alpha > 0 && !(p->tau.floor > 0)))
@@ -513,6 +590,58 @@ extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
     if (!s->x || !s->w || !s->y || !s->store) return false;
   const uint32_t rows = p->n_tok * (2 * p->heads + 2 * p->kv_heads), each = rows >= kPrepRowsFrom ? kPrepRows : 1;
   attn_prep_kernel<<<(rows + each - 1) / each, kThreads, 0, st(stream)>>>(*p, each);
+  return ok();
+}
+
+extern "C" bool ink2_attn_prep_runs(const Ink2PrepShared* sh, const Ink2PrepRun* runs, uint32_t n_runs, void* stream) {
+  if (!sh || !runs || !n_runs || n_runs > INK2_RUNS_MAX || !sh->heads || !sh->kv_heads ||
+      sh->head_dim != INK2_MAX_HEAD || !sh->d_rel || sh->taps < 2 || sh->taps > INK2_MAX_TAPS ||
+      (sh->alpha > 0 && !(sh->floor > 0)) || !sh->kw || !sh->vw)
+    return false;
+  if (n_runs == 1) {
+    const Ink2PrepRun& r = runs[0];
+    const Ink2Prep p = {r.n_tok,
+                        sh->heads,
+                        sh->kv_heads,
+                        sh->head_dim,
+                        sh->d_rel,
+                        sh->taps,
+                        r.q,
+                        r.rel,
+                        sh->q_w,
+                        sh->rel_w,
+                        sh->q_clip,
+                        sh->rel_clip,
+                        sh->k_clip,
+                        sh->eps,
+                        sh->conv_res,
+                        sh->conv_scale,
+                        {r.pos0, sh->alpha, sh->floor},
+                        sh->records,
+                        sh->v8,
+                        {r.kx, sh->kw, r.kdyn, r.khist, r.ky, r.kkeep, r.kstore},
+                        {r.vx, sh->vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore}};
+    return ink2_attn_prep(&p, stream);
+  }
+  const uint32_t per = 2 * sh->heads + 2 * sh->kv_heads;
+  uint32_t max_rows = 0;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    const Ink2PrepRun& r = runs[i];
+    if (!r.n_tok || !r.q || !r.rel || !r.kx || !r.ky || !r.kstore || !r.vx || !r.vy || !r.vstore) return false;
+    const uint32_t rows = r.n_tok * per;
+    if (rows > max_rows) max_rows = rows;
+  }
+  const uint32_t each = max_rows >= kPrepRowsFrom ? kPrepRows : 1;
+  const dim3 g((max_rows + each - 1) / each, n_runs);
+  if (n_runs <= 8) {
+    PrepRuns<8> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    attn_prep_runs_kernel<8><<<g, kThreads, 0, st(stream)>>>(*sh, b, each);
+  } else {
+    PrepRuns<INK2_RUNS_MAX> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    attn_prep_runs_kernel<INK2_RUNS_MAX><<<g, kThreads, 0, st(stream)>>>(*sh, b, each);
+  }
   return ok();
 }
 
@@ -638,12 +767,61 @@ extern "C" bool ink2_conv_keep(const float* x, uint32_t n_tok, uint32_t ch, uint
   return ok();
 }
 
+extern "C" bool ink2_conv_keep_runs(const Ink2ConvRun* runs, uint32_t n_runs, uint32_t ch, uint32_t taps,
+                                    const float* w, float res, float scale, void* stream) {
+  if (!runs || !n_runs || n_runs > INK2_RUNS_MAX || !w || !ch || taps < 2 || taps > INK2_MAX_TAPS) return false;
+  if (n_runs == 1)
+    return ink2_conv_keep(runs[0].x, runs[0].n_tok, ch, taps, w, runs[0].hist, res, scale, runs[0].add, runs[0].y,
+                          runs[0].keep, stream);
+  uint32_t max_tok = 0;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    if (!runs[i].x || !runs[i].y || !runs[i].n_tok) return false;
+    if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+  }
+  const dim3 g(grid((uint64_t) max_tok * ch), n_runs);
+  if (n_runs <= 8) {
+    ConvRuns<8> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    conv_runs_kernel<8><<<g, kThreads, 0, st(stream)>>>(b, ch, taps, w, res, scale);
+  } else {
+    ConvRuns<INK2_RUNS_MAX> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    conv_runs_kernel<INK2_RUNS_MAX><<<g, kThreads, 0, st(stream)>>>(b, ch, taps, w, res, scale);
+  }
+  return ok();
+}
+
 extern "C" bool ink2_moe_conv(const float* x, const float* a, const int32_t* row, uint32_t k, uint32_t n_tok,
                               uint32_t ch, uint32_t taps, const float* w, const float* hist, float res, float scale,
                               const float* add, float* y, float* keep, void* stream) {
   if (!x || !a || !row || !k || !w || !y || !n_tok || !ch || taps < 2 || taps > INK2_MAX_TAPS) return false;
   moe_conv_kernel<<<grid((uint64_t) n_tok * ch), kThreads, 0, st(stream)>>>(x, a, row, k, n_tok, ch, taps, w, hist,
                                                                              res, scale, add, y, keep);
+  return ok();
+}
+
+extern "C" bool ink2_moe_conv_runs(const float* x, uint32_t k, const Ink2MoeConvRun* runs, uint32_t n_runs, uint32_t ch,
+                                   uint32_t taps, const float* w, float res, float scale, void* stream) {
+  if (!x || !k || !runs || !n_runs || n_runs > INK2_RUNS_MAX || !w || !ch || taps < 2 || taps > INK2_MAX_TAPS)
+    return false;
+  if (n_runs == 1)
+    return ink2_moe_conv(x, runs[0].a, runs[0].row, k, runs[0].n_tok, ch, taps, w, runs[0].hist, res, scale,
+                         runs[0].add, runs[0].y, runs[0].keep, stream);
+  uint32_t max_tok = 0;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    if (!runs[i].a || !runs[i].row || !runs[i].y || !runs[i].n_tok) return false;
+    if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+  }
+  const dim3 g(grid((uint64_t) max_tok * ch), n_runs);
+  if (n_runs <= 8) {
+    MoeConvRuns<8> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    moe_conv_runs_kernel<8><<<g, kThreads, 0, st(stream)>>>(x, k, b, ch, taps, w, res, scale);
+  } else {
+    MoeConvRuns<INK2_RUNS_MAX> b{};
+    for (uint32_t i = 0; i < n_runs; i++) b.r[i] = runs[i];
+    moe_conv_runs_kernel<INK2_RUNS_MAX><<<g, kThreads, 0, st(stream)>>>(x, k, b, ch, taps, w, res, scale);
+  }
   return ok();
 }
 

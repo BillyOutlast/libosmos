@@ -5,7 +5,7 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint]
+                     [--no-fit-hint] [--draft-max N]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -35,6 +35,8 @@
    totals on stderr at the engine's destroy (OsmosOptions' profile: Inkling's; the others refuse it).
    --rope-stages: osmos1.7b's YaRN stages, "from:factor,..." (OsmosOptions' rope_stages: a table tried without a build;
    malformed, or another family's, refused).
+   --draft-max: a lane's most drafts a round (0, the default: its drafter's block) - the verify's rows a lane; the
+   drafter's block drafted whole either way, the answer's bits the same.
    --budget: GiB of experts and dense weights in GPU memory, or auto (the default): sized to this GPU (build.c).
    --fill: GiB of the system's RAM kept free - 8 by default (FIT_RAM_FREE: room for an editor, a browser, language
    servers and the agent harness beside the model), 0 or more: auto's sizing fills past it, and saved conversations'
@@ -190,7 +192,8 @@ int main(int argc, char **argv)
     return die("usage: osmos-serve --model <first shard> [--engram <gguf>] [--picks <file>] [--dspark <dir>] "
                "[--max-context N] [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] "
                "[--no-guess] [--stream-ngram] [--kv-q8] [--no-int8] [--npu <dir> [--npu-share F]] "
-               "[--overlay <gguf>] [--lsa <maps>] [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--serve]");
+               "[--overlay <gguf>] [--lsa <maps>] [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] "
+               "[--draft-max N] [--draft-cum F] [--serve]");
   SlotFlags sf = {opt(argc, argv, "--slot-dir", NULL), 0, 0, 0, 0, 0}; /* (read first: a bad one refused before a build) */
   if (!flag_num(argc, argv, "--slot-cap", 4, 1, 1e6, &sf.cap) || !flag_num(argc, argv, "--slot-gb", 16, 0.001, 1e6, &sf.gb) ||
       !flag_num(argc, argv, "--slot-ram-gb", -1, 0, 1e6, &sf.ram_gb) ||
@@ -202,6 +205,13 @@ int main(int argc, char **argv)
   sv.max_tokens = (uint32_t)atol(opt(argc, argv, "--max-tokens", "2048"));
   if (atol(opt(argc, argv, "--max-tokens", "2048")) < 1) /* 0: a prompt read 0 tokens a step, forever */
     return die("--max-tokens takes a step of 1 token or more");
+  double draft_max = 0, draft_cum = 0;
+  if (!flag_num(argc, argv, "--draft-max", 0, 0, OSMOS_MAX_BLOCK, &draft_max) || draft_max != (double)(uint32_t)draft_max)
+    return die("--draft-max takes a whole count of drafts, 0 (the drafter's block) .. OSMOS_MAX_BLOCK");
+  if (!flag_num(argc, argv, "--draft-cum", 0, 0, 1.0, &draft_cum))
+    return die("--draft-cum takes a cumulative confidence floor in [0, 1] (0: engine default)");
+  sv.draft_max = (uint32_t)draft_max;
+  sv.draft_cum = (float)draft_cum;
   const char *budget_arg = opt(argc, argv, "--budget", "auto");
   const double budget = strcmp(budget_arg, "auto") ? atof(budget_arg) : 0; /* 0: sized to this GPU (build.c) */
   if (strcmp(budget_arg, "auto") && budget <= 0)
@@ -249,6 +259,8 @@ int main(int argc, char **argv)
     return die("out of memory");
   if (!serve_build(&sv, conv, lanes, m, o, err))
     return die(err);
+  sv.whole = osmos_whole(sv.e);
+  sv.round_tokens = osmos_round_tokens(sv.e);
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   if (!has(argc, argv, "--no-slots") && !open_slots(&sv, model, &sf, err))

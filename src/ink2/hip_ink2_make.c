@@ -113,9 +113,9 @@ static bool buffers(Ink2Forward *f)
       {(void **)&f->head, f->head_rows * VR * 4}, {(void **)&f->logits, (uint64_t)f->logit_rows * f->vocab * 4},
       {(void **)&f->gid, T * 4}, {&f->amax, ops_argmax_scratch((uint32_t)T)},
       {(void **)&f->res_sc, INK2_RES_SCRATCH * 4}, {&f->bx16, INK2_BX16 * MM_BATCH_TOKENS * CH * 2},
-      /* a decode's int8 experts: x and the activations rounded (MV_MAX_TOKENS tokens, their picks) */
-      {(void **)&f->q_x, MV_MAX_TOKENS * C}, {(void **)&f->q_xd, MV_MAX_TOKENS * (C / 32) * 4},
-      {(void **)&f->q_h, MV_MAX_TOKENS * K * F}, {(void **)&f->q_hd, MV_MAX_TOKENS * K * (F / 32) * 4},
+      /* a decode's int8 experts: x and the activations rounded (a step's tokens, any size: their picks) */
+      {(void **)&f->q_x, T * C}, {(void **)&f->q_xd, T * (C / 32) * 4},
+      {(void **)&f->q_h, T * K * F}, {(void **)&f->q_hd, T * K * (F / 32) * 4},
   };
   for (size_t i = 0; i < sizeof b / sizeof *b; i++)
     if (!ink2_dalloc(f, b[i].p, b[i].bytes))

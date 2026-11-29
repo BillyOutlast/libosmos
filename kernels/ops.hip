@@ -113,6 +113,22 @@ __global__ void rms_many_kernel(RmsParts p, uint32_t n, float eps, uint32_t rows
   rms_row(p.x[b], n, p.xs[b], p.w[b], eps, p.y[b], p.ys[b], rows, p.x16[b], overflow, p.xts[b], p.c0[b], blockIdx.x, lds);
 }
 
+struct RmsPtrs {
+  const float* x[OPS_RUNS_MAX];
+};
+__global__ void rms_ptrs_kernel(RmsPtrs p, uint32_t n, const float* w, float eps, float* y, uint32_t ys) {
+  __shared__ float lds[kThreads];
+  const uint32_t r = blockIdx.x;
+  rms_row(p.x[r], n, n, w, eps, y + (uint64_t) r * ys, ys, 1, nullptr, nullptr, n, 0, 0, lds);
+}
+
+__global__ void add_strided_kernel(float* y, uint32_t ys, const float* a, uint32_t as, uint32_t n, uint32_t rows) {
+  const uint64_t idx = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (idx >= (uint64_t) rows * n) return;
+  const uint32_t r = (uint32_t) (idx / n), c = (uint32_t) (idx % n);
+  y[(uint64_t) r * ys + c] += a[(uint64_t) r * as + c];
+}
+
 // the hc mixes' dots and the stream's sum of squares, a block a part of 64 tokens: block (p, tt) the part p of every
 // row r's dot with each token's stream (r = nm: the stream with itself), into partial[t][r][p] - fn's part read once
 // for the tokens, staged with theirs a step at a time; each a sum over the part in order (fmaf), whatever the tile
@@ -417,12 +433,9 @@ __global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_
 // rotation of the last rope_dim, round.h's FP8 a wave a block of 32, then the row to kv and to the ring at pos % slots
 // - each step the separate kernel's arithmetic in its order, so its bits. q (or NULL): the token's qh heads' queries
 // roped too, rope_kernel's arithmetic pair for pair
-__global__ void kv_finish_kernel(float* kv, uint32_t hd, const float* w, float eps, uint32_t rd, const float* freqs,
-                                 const int32_t* pos, uint8_t* ring, uint32_t slots, float* q, uint32_t qh) {
-  __shared__ float lds[kThreads];
-  __shared__ float row[OPS_MAX_KV_DIM];
-  const uint32_t t = blockIdx.x;
-  float* x = kv + (uint64_t) t * hd;
+__device__ inline void kv_finish_tok(float* x, uint32_t hd, const float* w, float eps, uint32_t rd, const float* freqs,
+                                     int32_t p_tok, uint8_t* ring, uint32_t slots, float* qt, uint32_t qh, float* lds,
+                                     float* row) {
   float ss = 0;
   for (uint32_t i = threadIdx.x; i < hd; i += kThreads) ss += x[i] * x[i];
   const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) hd + eps);
@@ -430,7 +443,7 @@ __global__ void kv_finish_kernel(float* kv, uint32_t hd, const float* w, float e
   __syncthreads();
   for (uint32_t p = threadIdx.x; p < rd / 2; p += kThreads) {
     float* v = row + (hd - rd) + 2 * p;
-    const float ang = (float) pos[t] * freqs[p];
+    const float ang = (float) p_tok * freqs[p];
     const float c = cosf(ang), sn = sinf(ang);
     const float a = v[0], b = v[1];
     v[0] = a * c - b * sn;
@@ -438,7 +451,7 @@ __global__ void kv_finish_kernel(float* kv, uint32_t hd, const float* w, float e
   }
   __syncthreads();
   const uint32_t lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  uint8_t* out = ring + (uint64_t) ((uint32_t) pos[t] % slots) * kv_row_bytes(KV_FP8, hd);  // its KV_FP8 row
+  uint8_t* out = ring + (uint64_t) ((uint32_t) p_tok % slots) * kv_row_bytes(KV_FP8, hd);  // its KV_FP8 row
   for (uint32_t b = wave; b < hd / rnd::kFp8Block; b += kThreads / kWave) {  // the whole wave a block
     const uint32_t i = b * rnd::kFp8Block + lane;
     uint32_t code, scale;
@@ -446,17 +459,43 @@ __global__ void kv_finish_kernel(float* kv, uint32_t hd, const float* w, float e
     out[i] = (uint8_t) code;
     if (!lane) out[hd + b] = (uint8_t) scale;
   }
-  if (!q) return;
+  if (!qt) return;
   const uint32_t half = rd / 2;
   for (uint32_t i = threadIdx.x; i < qh * half; i += kThreads) {
     const uint32_t p = i % half;
-    float* v = q + ((uint64_t) t * qh + i / half) * hd + (hd - rd) + 2 * p;
-    const float ang = (float) pos[t] * freqs[p];
+    float* v = qt + (uint64_t) (i / half) * hd + (hd - rd) + 2 * p;
+    const float ang = (float) p_tok * freqs[p];
     const float c = cosf(ang), s = sinf(ang);
     const float a = v[0], b = v[1];
     v[0] = a * c - b * s;
     v[1] = a * s + b * c;
   }
+}
+
+__global__ void kv_finish_kernel(float* kv, uint32_t hd, const float* w, float eps, uint32_t rd, const float* freqs,
+                                 const int32_t* pos, uint8_t* ring, uint32_t slots, float* q, uint32_t qh) {
+  __shared__ float lds[kThreads];
+  __shared__ float row[OPS_MAX_KV_DIM];
+  const uint32_t t = blockIdx.x;
+  kv_finish_tok(kv + (uint64_t) t * hd, hd, w, eps, rd, freqs, pos[t], ring, slots,
+                q ? q + (uint64_t) t * qh * hd : nullptr, qh, lds, row);
+}
+
+template <uint32_t N>
+struct KvFinishBatch {
+  OpsKvFinishRun r[N];
+};
+
+template <uint32_t N>
+__global__ void kv_finish_runs_kernel(KvFinishBatch<N> b, uint32_t hd, const float* w, float eps, uint32_t rd,
+                                      const float* freqs, uint32_t slots, uint32_t qh) {
+  __shared__ float lds[kThreads];
+  __shared__ float row[OPS_MAX_KV_DIM];
+  const OpsKvFinishRun& run = b.r[blockIdx.y];
+  const uint32_t t = blockIdx.x;
+  if (t >= run.n_tok) return;
+  kv_finish_tok(run.kv + (uint64_t) t * hd, hd, w, eps, rd, freqs, run.pos[t], (uint8_t*) run.ring, slots,
+                run.q ? run.q + (uint64_t) t * qh * hd : nullptr, qh, lds, row);
 }
 
 // (BF16); dot = sum((h * w) * key) * (rstd(h) * rstd(key)) * scale; h += sigmoid(signed sqrt(dot)) * value
@@ -799,6 +838,23 @@ extern "C" bool ops_rms(const float* x, uint32_t n, uint32_t xs, const float* w,
   return ok();
 }
 
+extern "C" bool ops_rms_ptrs(const float* const* xs, uint32_t rows, uint32_t n, const float* w, float eps, float* y,
+                             uint32_t ys, void* stream) {
+  if (!xs || !rows || !n || !y || ys < n) return false;
+  for (uint32_t i = 0; i < rows; i++)
+    if (!xs[i]) return false;
+  if (rows == 1) return ops_rms(xs[0], n, n, w, eps, 1, y, ys, stream);
+  const hipStream_t ss = st(stream);
+  for (uint32_t a = 0; a < rows; a += OPS_RUNS_MAX) {
+    const uint32_t c = rows - a < OPS_RUNS_MAX ? rows - a : OPS_RUNS_MAX;
+    RmsPtrs p{};
+    for (uint32_t i = 0; i < c; i++) p.x[i] = xs[a + i];
+    rms_ptrs_kernel<<<c, kThreads, 0, ss>>>(p, n, w, eps, y + (uint64_t) a * ys, ys);
+    if (!ok()) return false;
+  }
+  return true;
+}
+
 static uint32_t tiles(uint32_t n) { return (n + mm::kTile - 1) / mm::kTile * mm::kTile; }  // n to a whole x16 tile
 
 extern "C" bool ops_rms_x16(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows,
@@ -857,6 +913,39 @@ extern "C" bool ops_kv_finish(float* kv, uint32_t head_dim, const float* w, floa
   kv_finish_kernel<<<n_tok, kThreads, 0, st(stream)>>>(kv, head_dim, w, eps, rope_dim, freqs, pos, (uint8_t*) ring,
                                                        slots, q, q_heads);
   return ok();
+}
+
+extern "C" bool ops_kv_finish_runs(const OpsKvFinishRun* runs, uint32_t n_runs, uint32_t head_dim, const float* w,
+                                   float eps, uint32_t rope_dim, const float* freqs, uint32_t slots, uint32_t q_heads,
+                                   void* stream) {
+  if (!runs || !n_runs || !w || !slots || !head_dim || head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block ||
+      rope_dim > head_dim || rope_dim % 2)
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].kv || !runs[i].pos || !runs[i].ring || !runs[i].n_tok || (runs[i].q && !q_heads)) return false;
+  if (n_runs == 1)
+    return ops_kv_finish(runs[0].kv, head_dim, w, eps, rope_dim, freqs, runs[0].pos, runs[0].ring, slots, runs[0].q,
+                         q_heads, runs[0].n_tok, stream);
+  const hipStream_t ss = st(stream);
+  for (uint32_t a = 0; a < n_runs; a += OPS_RUNS_MAX) {
+    const uint32_t c = n_runs - a < OPS_RUNS_MAX ? n_runs - a : OPS_RUNS_MAX;
+    uint32_t max_tok = 0;
+    for (uint32_t i = 0; i < c; i++)
+      if (runs[a + i].n_tok > max_tok) max_tok = runs[a + i].n_tok;
+    if (c <= 8) {
+      KvFinishBatch<8> b{};
+      for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+      kv_finish_runs_kernel<8><<<dim3(max_tok, c), kThreads, 0, ss>>>(b, head_dim, w, eps, rope_dim, freqs, slots,
+                                                                      q_heads);
+    } else {
+      KvFinishBatch<OPS_RUNS_MAX> b{};
+      for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+      kv_finish_runs_kernel<OPS_RUNS_MAX><<<dim3(max_tok, c), kThreads, 0, ss>>>(b, head_dim, w, eps, rope_dim, freqs,
+                                                                                 slots, q_heads);
+    }
+    if (!ok()) return false;
+  }
+  return true;
 }
 
 extern "C" bool ops_hc_dot(const float* fn, const float* h, uint32_t hc, uint32_t dim, uint32_t n_tok, float* partial,
@@ -1032,6 +1121,14 @@ extern "C" bool ops_scale(float* x, uint64_t n, float s, void* stream) {
 extern "C" bool ops_add(float* y, const float* a, uint64_t n, void* stream) {
   if (!n) return false;
   add_kernel<<<grid(n), kThreads, 0, st(stream)>>>(y, a, n);
+  return ok();
+}
+
+extern "C" bool ops_add_strided(float* y, uint32_t ys, const float* a, uint32_t as, uint32_t n, uint32_t rows,
+                                void* stream) {
+  if (!y || !a || !n || !rows || ys < n || as < n) return false;
+  if (rows == 1) return ops_add(y, a, n, stream);
+  add_strided_kernel<<<grid((uint64_t) rows * n), kThreads, 0, st(stream)>>>(y, ys, a, as, n, rows);
   return ok();
 }
 

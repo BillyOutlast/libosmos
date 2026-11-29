@@ -108,6 +108,8 @@ static void rp_print(const Rounds *rp)
 typedef struct Eng
 {
   OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
+  uint32_t round_tokens; /* a decode round's most tokens: INK2_LOGIT_ROWS when whole, else (E - 1) / K */
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
   Ink2Forward *f;
   Gguf *mg;        /* the drafter's file, or NULL */
@@ -162,16 +164,23 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!(e->mtp = ink2_mtp_create(e->mg, m->w, ierr)))
       return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
   }
-  const Ink2Options io = {o->max_ctx, osmos_step_tokens(o, INK2_STEP_TOKENS), 0, e->picks, e->mtp, o->budget,
+  const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
+  const Ink2Options io = {o->max_ctx, step, 0, e->picks, e->mtp, o->budget,
                           INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
+  const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
+  const uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  e->round_tokens = ink2_forward_whole(e->f) ? max_r : (stream_r < step ? stream_r : step);
   return e;
 }
 
 static uint64_t e_identity(const void *p) { return ink2_identity(((const Eng *)p)->f); }
 
-static void e_stats(const void *p, OsmosStats *s) { s->budget = ink2_forward_bytes(((const Eng *)p)->f); }
+static void e_stats(const void *p, OsmosStats *s)
+{
+  s->budget = ink2_forward_bytes(((const Eng *)p)->f), s->draft_passes = ((const Eng *)p)->draft_passes;
+}
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence
    met again after another's refused */
@@ -200,6 +209,8 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { ink2_kept_view(((const Eng *)p)->f, k); }
 
 static bool e_apart(const void *p) { return ink2_forward_int8(((const Eng *)p)->f); }
+static bool e_whole(const void *p) { return ink2_forward_whole(((const Eng *)p)->f); }
+static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 
 static uint32_t e_block(const void *p)
 {
@@ -216,20 +227,37 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return ok;
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
+
+/* the sequences' drafts in passes of INK2_DRAFT_LANES (ink2_seq_draft_all: the drafter once a pass for them all) */
+static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
+                        int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
+                        char err[OSMOS_ERR])
 {
+  Eng *e = p;
   /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
      confidences than the engine's floor */
-  const float floor_ = ink2_forward_whole(((Eng *)p)->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;
+  const float floor_ = ink2_forward_whole(e->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;
   if (cum_min < floor_)
     cum_min = floor_;
-  const uint32_t most = e_block(p);
-  const double t0 = ((Eng *)p)->rp.on ? now_s() : 0;
-  const int got = ink2_seq_draft(((Eng *)p)->f, s, y, most, conf_min, cum_min, drafts, conf, err);
-  if (((Eng *)p)->rp.on)
-    ((Eng *)p)->rp.draft_s += now_s() - t0, ((Eng *)p)->rp.drafts++, ((Eng *)p)->rp.drafted += got > 0 ? (uint64_t)got : 0;
-  return got;
+  Ink2Seq *s[INK2_DRAFT_LANES];
+  for (uint32_t at = 0; at < n; at += INK2_DRAFT_LANES)
+  {
+    const uint32_t k = n - at < INK2_DRAFT_LANES ? n - at : INK2_DRAFT_LANES;
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    const double t0 = e->rp.on ? now_s() : 0;
+    if (!ink2_seq_draft_all(e->f, s, y + at, k, e_block(e), conf_min, cum_min, drafts[at], conf[at], OSMOS_MAX_BLOCK,
+                            counts + at, err))
+      return false;
+    e->draft_passes++;
+    if (e->rp.on)
+    {
+      e->rp.draft_s += now_s() - t0;
+      for (uint32_t i = 0; i < k; i++)
+        e->rp.drafts++, e->rp.drafted += (uint64_t)counts[at + i];
+    }
+  }
+  return true;
 }
 
 static void *s_create(void *p, char err[OSMOS_ERR]) { return ink2_seq_create(((Eng *)p)->f, err); }
@@ -266,8 +294,10 @@ const OsmosFamily osmos_ink2 = {
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE, /* its options (engine_impl.h) */
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,     e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
-    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft, NULL,
+    s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     false, /* f16 alone: one math for every step */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the conv tails and windows (ink2_seq_mark_save) */
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
+    e_whole,
+    e_round_tokens,
 };

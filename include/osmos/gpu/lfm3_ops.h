@@ -8,10 +8,22 @@
 
 #include "osmos/gpu/q4x_ops.h"
 
-#define LFM3_CONV_TAPS_MAX 8 /* the short convolution's taps at most (its state taps - 1 rows) */
+#define LFM3_CONV_TAPS_MAX 8  /* the short convolution's taps at most (its state taps - 1 rows) */
+#define LFM3_CONV_RUNS_MAX 16 /* lfm3_shortconv_runs' most sequences in one launch (chunked past it) */
+
+typedef struct Lfm3ConvRun
+{
+  const float *bcx; /* this run's slice: n_tok rows of 3 * dim */
+  float *ring;      /* this sequence's state ring: slots x (taps - 1) x dim */
+  float *out;       /* this run's output: n_tok rows of dim */
+  uint32_t n_tok;
+  uint32_t cur; /* current ring slot (< slots) */
+} Lfm3ConvRun;
 
 bool lfm3_shortconv(const float *bcx, uint32_t n_tok, uint32_t dim, uint32_t taps, const float *w, float *ring,
                     uint32_t slots, uint32_t cur, float *out, void *stream);
+bool lfm3_shortconv_runs(const Lfm3ConvRun *runs, uint32_t n_runs, uint32_t dim, uint32_t taps, const float *w,
+                         uint32_t slots, void *stream);
 bool lfm3_kv_turn(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim, const Q4xRope *from, const Q4xRope *to,
                   void *stream);
 

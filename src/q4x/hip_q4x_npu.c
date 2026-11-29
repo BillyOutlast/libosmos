@@ -112,8 +112,9 @@ int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBo
 {
   const Q4xGeometry *g = &f->w->geo;
   const int l = (int)(L - f->w->layer);
-  /* a prompt's steps, a layer of the model's (not the MTP head's) with kernels, a 128-token run */
-  if (!f->npu || l < 0 || l >= g->n_layers || !f->npu_layer[l] || n <= Q4X_SIDE_STEP || !bd->count[Q4X_TILE_RUNS - 1])
+  /* a prompt's steps (a read: never a decode's or a verify's, whatever its size - drafted == plain), a layer of the
+     model's (not the MTP head's) with kernels, a 128-token run */
+  if (!f->npu || !f->reading || l < 0 || l >= g->n_layers || !f->npu_layer[l] || n <= Q4X_SIDE_STEP || !bd->count[Q4X_TILE_RUNS - 1])
     return 0;
   uint32_t want = (uint32_t)(f->npu_share / f->npu_cost[l] * (double)n * (double)g->n_used / NPU_TOKENS);
   if (want > NPU_SELECT_MAX)

@@ -76,6 +76,7 @@ typedef struct OsmosStats
   uint64_t streamed, guessed, guess_read;
   uint64_t waits[2], wait_ns[2]; /* reads waited for: [not guessed, guessed] */
   uint64_t held;                 /* the bytes the engine's ledger holds (osmos/mem/ledger.h): its tree's memory */
+  uint64_t draft_passes;         /* the drafter's passes: one an oseq_draft_all, whatever its sequences */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);
@@ -92,6 +93,8 @@ void osmos_stats(const Osmos *e, OsmosStats *s);
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
+bool osmos_whole(const Osmos *e);
+uint32_t osmos_round_tokens(const Osmos *e);
 const float *osmos_logits(const Osmos *e, uint32_t row);
 bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR]);
@@ -187,6 +190,11 @@ osmos_read
   conversation's state at its prompt's end and reads a turn's earlier answer again, never continues on it). false:
   one math for both (Qwen's), osmos_read osmos_batch.
 
+osmos_whole, osmos_round_tokens
+  whether every routed expert of this build is resident in GPU memory (false when experts stream from SSD), and this
+  build's decode round token limit (a resident MoE build can verify full multi-lane draft blocks without hitting the
+  streamed P < E threshold).
+
 osmos_greedy_except
   row's greatest token among those not in `except` (osmos/text/answer.h's answer_best: ties to the lower id, NaNs
   never), from its logits copied to the host - osmos-serve's pick where an end is not taken (the answer rule). false
@@ -229,7 +237,6 @@ osmos_block, oseq_seed, oseq_draft, oseq_draft_all
   them); oseq_draft: up to osmos_block drafts after token y, each kept while its confidence is at least conf_min
   and their product at least cum_min - the count, or -1 with why. drafts are proposals: a batched step verifies
   them, and they change no bit of the sequence's. oseq_draft_all: n sequences of one engine (each once), sequence i's
-  after y[i] at drafts[i] / conf[i], its count counts[i] - each its oseq_draft's, bit for bit; the family's drafter on
-  all of them at once where it has one (Qwen's MTP head: a draft's depth one step for those still drafting), else one
-  after another. false with why.
+  after y[i] at drafts[i] / conf[i], its count counts[i] - each its oseq_draft's, bit for bit; the family's drafter one
+  pass for them all (OsmosStats' draft_passes: one a call), oseq_draft that of one. false with why.
 */

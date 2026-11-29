@@ -123,9 +123,12 @@ static int round_drafted(Server *sv, Conv *c, int32_t *t, Answer *a, Lines *l, C
       a->finish = "stop";
     return 0;
   }
-  int k = oseq_draft(c->s, *t, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, dr, cf, c->err);
+  const float cum_min = sv->draft_cum > 0.0f ? sv->draft_cum : OSMOS_DRAFT_CUM_MIN;
+  int k = oseq_draft(c->s, *t, OSMOS_DRAFT_CONF_MIN, cum_min, dr, cf, c->err);
   if (k < 0)
     return -1;
+  if (sv->draft_max && k > (int)sv->draft_max) /* --draft-max: the verify's rows */
+    k = (int)sv->draft_max;
   const long long room = a->limit - a->produced;
   if (k > room - 1)
     k = room > 1 ? (int)(room - 1) : 0;

@@ -74,8 +74,8 @@ static bool block(Drafter *d, int b)
   bool ok = k->wq_a && k->wq_b && k->wkv && k->wo_b && k->sh1 && k->sh3 && k->sh2 && k->gate && k->sink &&
             k->gate_bias && k->hca_fn && k->hca_base && k->hca_scale && k->hcf_fn && k->hcf_base && k->hcf_scale &&
             wide && wo_a; /* (a widen that failed partway: its buffer made, its values not - refused) */
-  /* the experts' tables, and wo_a's groups a row (group g's rows g * o_lora on, its 4,096 columns Q8_0) */
-  const void *host[DRAFTER_EXPERTS];
+  /* the experts' tables ([3][DRAFTER_EXPERTS] contiguous for route_tok), and wo_a's groups a row */
+  const void *host[3 * DRAFTER_EXPERTS];
   static const char *role[3] = {"w1", "w3", "w2"};
   for (int r = 0; ok && r < 3; r++)
   {
@@ -84,29 +84,36 @@ static bool block(Drafter *d, int b)
       char n[DSPARK_NAME_MAX];
       uint32_t type = 0;
       snprintf(n, sizeof n, "ffn.experts.%d.%s.weight", e, role[r]);
-      ok = (host[e] = dev(d, b, n, &type)) != NULL;
+      ok = (host[(size_t)r * DRAFTER_EXPERTS + e] = dev(d, b, n, &type)) != NULL;
       if (ok && !d->ex_type) /* the first expert's type: every one's (one matvec a role) */
         d->ex_type = type;
       ok = ok && type == d->ex_type && (qtype_paths(type) & QTYPE_MV);
     }
-    ok = ok && fwd_alloc(&d->bufs, &k->ex[r], sizeof host) && fwd_put(k->ex[r], host, sizeof host);
   }
+  ok = ok && fwd_alloc(&d->bufs, &k->ex_tab, sizeof host) && fwd_put(k->ex_tab, host, sizeof host);
+  for (int r = 0; ok && r < 3; r++)
+    k->ex[r] = k->ex_tab + (size_t)r * DRAFTER_EXPERTS;
   const uint32_t G = (uint32_t)d->f->g->o_groups, OL = (uint32_t)d->f->g->o_lora;
   const uint32_t oin = (uint32_t)d->f->g->n_heads * hd / G;
-  const void *oa[DRAFTER_BLOCK * FWD_MAX_GROUPS];
-  for (uint32_t t = 0; t < DRAFTER_BLOCK; t++)
+  const void *oa[DRAFTER_ROWS * FWD_MAX_GROUPS];
+  for (uint32_t t = 0; t < DRAFTER_ROWS; t++)
     for (uint32_t g = 0; g < G; g++)
       oa[t * G + g] = (const uint8_t *)wo_a + (uint64_t)g * OL * gguf_bytes(DRAFTER_Q8_0, oin);
-  return ok && fwd_alloc(&d->bufs, &k->oa_tab, DRAFTER_BLOCK * G * sizeof *oa) &&
-         fwd_put(k->oa_tab, oa, DRAFTER_BLOCK * G * sizeof *oa);
+  return ok && fwd_alloc(&d->bufs, &k->oa_tab, DRAFTER_ROWS * G * sizeof *oa) &&
+         fwd_put(k->oa_tab, oa, DRAFTER_ROWS * G * sizeof *oa);
 }
 
 static bool scratch(Drafter *d)
 {
   const Geometry *g = d->f->g;
-  const uint64_t T = DRAFTER_BLOCK, D = g->n_embd, hc = g->hc, F = sizeof(float);
+  const uint64_t T = DRAFTER_ROWS, B = DRAFTER_BLOCK, L = DRAFTER_LANES, D = g->n_embd, hc = g->hc, F = sizeof(float);
   const uint64_t HQ = (uint64_t)g->n_heads * g->head_dim;
-  const uint64_t FF = g->expert_ff, P = DRAFTER_PAIRS, V = g->n_vocab, hd = g->head_dim;
+  const uint64_t FF = g->expert_ff, P = DRAFTER_LANE_PAIRS, V = g->n_vocab, hd = g->head_dim;
+  const uint64_t X16 = (T + MM_TILE - 1) / MM_TILE * MM_TILE;
+  uint64_t wide = D > (uint64_t)g->q_lora ? D : (uint64_t)g->q_lora;
+  if (HQ > wide) wide = HQ;
+  if ((uint64_t)g->o_groups * g->o_lora > wide) wide = (uint64_t)g->o_groups * g->o_lora;
+  if (FF > wide) wide = FF;
   struct
   {
     void *p;
@@ -120,42 +127,49 @@ static bool scratch(Drafter *d)
       {&d->hcp, T * ((2 + hc) * hc + 1) * OPS_HC_PARTS * F}, {&d->a_pre, T * hc * F}, {&d->a_post, T * hc * F},
       {&d->a_comb, T * hc * hc * F}, {&d->f_pre, T * hc * F}, {&d->f_post, T * hc * F},
       {&d->f_comb, T * hc * hc * F}, {&d->pre0, T * hc * F},
-      {&d->att, OPS_ATTN_SCRATCH(T, g->n_heads, (uint64_t)g->window + T) * F}, {&d->xc, T * D * F},
-      {&d->xn, T * D * F}, {&d->vocab, T * V * F}, {&d->mk, V * F}, {&d->cat, (D + d->rank) * F},
-      {&d->cval, F}, {&d->main_x, (uint64_t)FWD_MAX_BATCH * D * F}, {&d->kvs, (uint64_t)FWD_MAX_BATCH * hd * F},
+      {&d->att, OPS_ATTN_SCRATCH(T, g->n_heads, (uint64_t)g->window + B) * F}, {&d->xc, T * D * F},
+      {&d->xn, T * D * F}, {&d->vocab, T * V * F}, {&d->mk, L * V * F}, {&d->cat, L * (D + d->rank) * F},
+      {&d->cval, L * F}, {&d->main_x, (uint64_t)FWD_MAX_BATCH * D * F}, {&d->kvs, (uint64_t)FWD_MAX_BATCH * hd * F},
       {&d->kvs_p, (uint64_t)FWD_MAX_BATCH * kv_row_bytes(KV_FP8, hd)},
-      {&d->ridx, P * 4}, {&d->sel, T * OPS_MAX_SELECT * 4}, {&d->n_sel, T * 4}, {&d->pos_q, T * 4},
-      {&d->pos_a, T * 4}, {&d->ids, T * 4}, {&d->pair, P * 4}, {&d->tap_pos, FWD_MAX_BATCH * 4}, {&d->best, 4},
-      {&d->best_part, ops_argmax_scratch(1)},
+      {&d->ridx, P * 4}, {&d->sel, B * OPS_MAX_SELECT * 4}, {&d->n_sel, B * 4}, {&d->pos_q, T * 4},
+      {&d->pos_a, T * 4}, {&d->ids, T * 4}, {&d->pair, P * 4}, {&d->tap_pos, FWD_MAX_BATCH * 4}, {&d->best, L * 4},
+      {&d->best_part, ops_argmax_scratch((uint32_t)L)},
       {&d->tab, 3 * P * sizeof(void *)},
+      {&d->x16, X16 * wide * 2}, {&d->overflow, 4}, {&d->oa_cnt, FWD_MAX_GROUPS * 4},
+      {&d->q_gidx, P * 4}, {&d->q_sidx, P * 4}, {&d->q_cnt, P * 4}, {&d->q_xrow, P * 4},
+      {&d->q_wsel, P * F}, {&d->q_x, T * D}, {&d->q_xd, T * (D / 32) * F},
+      {&d->q_h, P * FF}, {&d->q_hd, P * (FF / 32) * F},
   };
   for (size_t i = 0; i < sizeof want / sizeof *want; i++)
     if (!fwd_alloc(&d->bufs, want[i].p, want[i].bytes))
       return false;
-  /* constant: the block's own rows every row's selected keys (no causal mask in a block), each pair its own row
-     in the routed sum, the first block's pre one-hot on stream 0 */
-  int32_t sel[DRAFTER_BLOCK * OPS_MAX_SELECT] = {0}, n_sel[DRAFTER_BLOCK], pair[DRAFTER_PAIRS];
-  float pre0[DRAFTER_BLOCK * OPS_MAX_HC] = {0};
-  for (uint32_t t = 0; t < T; t++)
+  /* constant: a block's own rows every row's selected keys (no causal mask in a block; a lane's attention its
+     block's), each pair its own row in the routed sum, the first block's pre one-hot on stream 0 */
+  int32_t sel[DRAFTER_BLOCK * OPS_MAX_SELECT] = {0}, n_sel[DRAFTER_BLOCK], pair[DRAFTER_LANE_PAIRS];
+  float pre0[DRAFTER_ROWS * OPS_MAX_HC] = {0};
+  for (uint32_t t = 0; t < B; t++)
   {
-    n_sel[t] = (int32_t)T, pre0[t * hc] = 1.0f;
-    for (uint32_t j = 0; j < T; j++)
+    n_sel[t] = (int32_t)B;
+    for (uint32_t j = 0; j < B; j++)
       sel[t * OPS_MAX_SELECT + j] = (int32_t)j;
   }
+  for (uint32_t t = 0; t < T; t++)
+    pre0[t * hc] = 1.0f;
   for (uint32_t m = 0; m < P; m++)
     pair[m] = (int32_t)m;
   const uint32_t W = (uint32_t)g->window;
   const AttnCoreDesc ad = {.heads = g->n_heads, .kv_heads = 1, .dk = g->head_dim, .dv = g->head_dim,
-                           .k_rows = ATTN_ROWS_FP8, .v_rows = ATTN_ROWS_FP8, .s_rows = ATTN_ROWS_F32, .max_sel = (uint32_t)T,
+                           .k_rows = ATTN_ROWS_FP8, .v_rows = ATTN_ROWS_FP8, .s_rows = ATTN_ROWS_F32, .max_sel = (uint32_t)B,
                            .window = W, .slots = W, .scaling = (float)(1.0 / sqrt((double)hd)), .term = ATTN_TERM_NONE,
                            .sink = ATTN_SINK_HEAD, .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_HEADS,
-                           .max_tokens = (uint32_t)T, .max_keys = W + (uint32_t)T};
+                           .max_tokens = (uint32_t)B, .max_keys = W + (uint32_t)B};
   char aerr[OSMOS_ERR];
-  if (!(d->latent = attn_core_create(&ad, d->att, OPS_ATTN_SCRATCH(T, g->n_heads, (uint64_t)W + T) * F, aerr)))
+  if (!(d->latent = attn_core_create(&ad, d->att, OPS_ATTN_SCRATCH(T, g->n_heads, (uint64_t)W + B) * F, aerr)))
     return false;
+  d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
   return fwd_put(d->sel, sel, sizeof sel) && fwd_put(d->n_sel, n_sel, sizeof n_sel) &&
          fwd_put(d->pair, pair, sizeof pair) && fwd_put(d->pre0, pre0, T * hc * F) &&
-         fwd_pinned(&d->bufs, &d->pin, sizeof *d->pin);
+         fwd_pinned(&d->bufs, &d->pin, sizeof *d->pin) && overflow_reset(&d->ovf, aerr);
 }
 
 /* the trunk's layers the drafter taps: the model's GGUF's where it names them, else dspark.json's; both named, equal */
@@ -311,62 +325,123 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
   return true;
 }
 
-/* the confidence of row t: sigmoid(conf_w . [x_t ; E[prev]]), E[prev] already in cat's tail */
-static bool confidence(Drafter *d, uint32_t t, float *out)
+/* a pass past f16's range: every lane's drafts none (the round plain), the flag cleared for the next */
+static bool drafter_none(Drafter *d, int *counts, uint32_t lanes, char err[OSMOS_ERR])
 {
-  const uint32_t D = d->f->g->n_embd, n = D + d->rank;
-  if (!fwd_copy(d->cat, d->xc + (uint64_t)t * D, (uint64_t)D * sizeof(float)) ||
-      !mv_strided(DRAFTER_F32, d->conf_w, 1, n, d->cat, n, 1, d->cval, 1, NULL) ||
-      hipMemcpyAsync(&d->pin->conf, d->cval, 4, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
-      !fwd_settle_spin(d->f))
+  for (uint32_t i = 0; i < lanes; i++)
+    counts[i] = 0;
+  return overflow_reset(&d->ovf, err);
+}
+
+bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lanes, float conf_min, float cum_min,
+                       int32_t *drafts, float *conf, uint32_t stride, int *counts, char err[OSMOS_ERR])
+{
+  Forward *f = d ? d->f : NULL;
+  if (!f || !s || !y || !drafts || !conf || !counts || !lanes || lanes > DRAFTER_LANES || stride < DRAFTER_BLOCK)
+    return osmos_fail(err, "no drafter, no sequences or room, or not 1 .. DRAFTER_LANES of them");
+  const Geometry *g = f->g;
+  const uint32_t D = g->n_embd, V = (uint32_t)g->n_vocab, T = DRAFTER_BLOCK, C = D + d->rank, n = lanes * T;
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    if (!s[i] || s[i]->f != f || !s[i]->dring || !s[i]->dseeded || y[i] < 0 || y[i] >= g->n_vocab)
+      return osmos_fail(err, "no drafter, an unseeded sequence or a token outside the vocabulary");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "a sequence twice");
+    counts[i] = 0;
+    for (uint32_t t = 0; t < T; t++)
+      d->pin->ids[i * T + t] = t ? DRAFTER_NOISE : y[i], d->pin->pos_q[i * T + t] = s[i]->pos + (int32_t)t,
+                  d->pin->pos_a[i * T + t] = s[i]->pos - 1;
+  }
+  if (!overflow_settle(&d->ovf, err))
     return false;
-  *out = 1.0f / (1.0f + expf(-d->pin->conf));
+  for (int g_ = 0; g_ < g->o_groups; g_++)
+    d->pin->oa_cnt[g_] = (int32_t)n;
+  if (!fwd_put_async(d->ids, d->pin->ids, n * 4) || !fwd_put_async(d->pos_q, d->pin->pos_q, n * 4) ||
+      !fwd_put_async(d->pos_a, d->pin->pos_a, n * 4) ||
+      !fwd_put_async(d->oa_cnt, d->pin->oa_cnt, (uint64_t)g->o_groups * 4) || !drafter_blocks(d, s, lanes, err))
+    return err[0] ? false : osmos_fail(err, "a GPU call failed (the drafter's blocks)");
+  /* the rounds' steps, every lane's together: a lane's row n's confidence sigmoid(conf_w . [x_n ; E[prev]]) - the cut
+     before its head and markov step - then the head (every row of every lane, the first time a row passes: the head
+     read once), the markov head on each lane's E[prev] and its row's pick. a lane past its cut computed beside the
+     others, its rows unread */
+  int32_t prev[DRAFTER_LANES];
+  float cum[DRAFTER_LANES];
+  bool live[DRAFTER_LANES], head = false;
+  uint32_t nlive = lanes;
+  for (uint32_t i = 0; i < lanes; i++)
+    prev[i] = y[i], cum[i] = 1.0f, live[i] = true;
+  for (uint32_t t = 0; nlive && t < T; t++)
+  {
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < lanes; i++) /* [x_t ; E[prev]] a lane's row of cat */
+    {
+      const uint8_t *e_row = (const uint8_t *)d->mk_embed + (uint64_t)prev[i] * d->rank * sizeof(uint16_t);
+      ok = fwd_copy(d->cat + (uint64_t)i * C, d->xc + ((uint64_t)i * T + t) * D, (uint64_t)D * sizeof(float)) &&
+           quant_dequant(DRAFTER_BF16, e_row, d->rank, d->cat + (uint64_t)i * C + D, NULL);
+    }
+    ok = ok && mv_strided(DRAFTER_F32, d->conf_w, 1, C, d->cat, C, lanes, d->cval, 1, NULL) &&
+         hipMemcpyAsync(d->pin->conf, d->cval, lanes * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+         (t > 0 || hipMemcpyAsync(&d->pin->overflow, d->overflow, 4, hipMemcpyDeviceToHost, NULL) == hipSuccess) &&
+         fwd_settle_spin(d->f);
+    if (!ok)
+      return osmos_fail(err, "a GPU call failed (the drafter's confidence)");
+    if (t == 0 && d->pin->overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+      return drafter_none(d, counts, lanes, err);
+    bool any = false;
+    for (uint32_t i = 0; i < lanes; i++)
+    {
+      if (!live[i])
+        continue;
+      const float c = 1.0f / (1.0f + expf(-d->pin->conf[i]));
+      conf[(uint64_t)i * stride + t] = c;
+      if (!draft_accept(c, conf_min, cum_min, &cum[i]))
+        live[i] = false, nlive--;
+      else
+        any = true;
+    }
+    if (!any)
+      break;
+    bool head_ran = false;
+    if (!head)
+    {
+      bool held_head = false;
+      head = ops_rms(d->xc, D, D, d->norm, g->rms_eps, n, d->xn, D, NULL) &&
+             drafter_mat(d, fwd_type(f, f->w->output), fwd_dev(f, f->w->output), V, d->vocab, NULL, 0, NULL, D,
+                         d->xn, n, &held_head);
+      if (!head)
+        return osmos_fail(err, "a GPU call failed (the drafter's head)");
+      head_ran = true;
+    }
+    ok = mv_strided(DRAFTER_BF16, d->mk_head, V, d->rank, d->cat + D, C, lanes, d->mk, V, NULL) &&
+         ops_add_strided(d->vocab + (uint64_t)t * V, T * V, d->mk, V, V, lanes, NULL) &&
+         ops_argmax(d->vocab + (uint64_t)t * V, V, lanes, T * V, d->best, d->best_part, NULL) &&
+         hipMemcpyAsync(d->pin->best, d->best, lanes * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+         (!head_ran || hipMemcpyAsync(&d->pin->overflow, d->overflow, 4, hipMemcpyDeviceToHost, NULL) == hipSuccess) &&
+         fwd_settle_spin(d->f);
+    if (!ok)
+      return osmos_fail(err, "a GPU call failed (the drafter's markov step)");
+    if (head_ran && d->pin->overflow) /* (the same: no drafts this pass) */
+      return drafter_none(d, counts, lanes, err);
+    for (uint32_t i = 0; i < lanes; i++)
+    {
+      if (!live[i])
+        continue;
+      if (d->pin->best[i] < 0) /* a NaN in the row: no draft from it, nor past it */
+      {
+        live[i] = false, nlive--;
+        continue;
+      }
+      drafts[(uint64_t)i * stride + t] = prev[i] = d->pin->best[i]; /* greedy: the most, ties to the lowest token */
+      counts[i] = (int)t + 1;
+    }
+  }
   return true;
 }
 
 int drafter_draft(Drafter *d, Seq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[DRAFTER_BLOCK],
                   float conf[DRAFTER_BLOCK], char err[OSMOS_ERR])
 {
-  Forward *f = d ? d->f : NULL;
-  if (!f || !s || s->f != f || !s->dring || !s->dseeded || y < 0 || y >= f->g->n_vocab)
-    return osmos_fail(err, "no drafter, an unseeded sequence or a token outside the vocabulary"), -1;
-  const Geometry *g = f->g;
-  const uint32_t D = g->n_embd, V = (uint32_t)g->n_vocab, T = DRAFTER_BLOCK;
-  const int32_t p0 = s->pos;
-  for (uint32_t t = 0; t < T; t++)
-    d->pin->ids[t] = t ? DRAFTER_NOISE : y, d->pin->pos_q[t] = p0 + (int32_t)t, d->pin->pos_a[t] = p0 - 1;
-  if (!fwd_put_async(d->ids, d->pin->ids, T * 4) || !fwd_put_async(d->pos_q, d->pin->pos_q, T * 4) ||
-      !fwd_put_async(d->pos_a, d->pin->pos_a, T * 4) || !drafter_blocks(d, s, p0, err))
-    return err[0] ? -1 : (osmos_fail(err, "a GPU call failed (the drafter's blocks)"), -1);
   int n = 0;
-  float cum = 1.0f;
-  bool head = false;
-  for (int32_t prev = y; n < (int)T; prev = drafts[n++])
-  {
-    /* E[prev] into cat's tail (the confidence's and the markov step's), then the confidence: the cut before the
-       row's head and markov step */
-    const uint8_t *e_row = (const uint8_t *)d->mk_embed + (uint64_t)prev * d->rank * sizeof(uint16_t);
-    if (!quant_dequant(DRAFTER_BF16, e_row, d->rank, d->cat + D, NULL) ||
-        !confidence(d, (uint32_t)n, &conf[n]))
-      return osmos_fail(err, "a GPU call failed (the drafter's confidence)"), -1;
-    if (!draft_accept(conf[n], conf_min, cum_min, &cum))
-      break;
-    if (!head) /* the head for every row at once, the first time a row passes: the head read once */
-    {
-      head = ops_rms(d->xc, D, D, d->norm, g->rms_eps, T, d->xn, D, NULL) &&
-             mv_strided(fwd_type(f, f->w->output), fwd_dev(f, f->w->output), V, D, d->xn, D, T, d->vocab, V, NULL);
-      if (!head)
-        return osmos_fail(err, "a GPU call failed (the drafter's head)"), -1;
-    }
-    float *row = d->vocab + (uint64_t)n * V;
-    if (!mv_strided(DRAFTER_BF16, d->mk_head, V, d->rank, d->cat + D, d->rank, 1, d->mk, V, NULL) ||
-        !ops_add(row, d->mk, V, NULL) || !ops_argmax(row, V, 1, V, d->best, d->best_part, NULL) ||
-        hipMemcpyAsync(&d->pin->best, d->best, 4, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
-        !fwd_settle_spin(d->f))
-      return osmos_fail(err, "a GPU call failed (the drafter's markov step)"), -1;
-    if (d->pin->best < 0) /* a NaN in the row: no draft from it, nor past it */
-      break;
-    drafts[n] = d->pin->best; /* greedy: the most, ties to the lowest token (ops_argmax's) */
-  }
-  return n;
+  return drafter_draft_all(d, &s, &y, 1, conf_min, cum_min, drafts, conf, DRAFTER_BLOCK, &n, err) ? n : -1;
 }

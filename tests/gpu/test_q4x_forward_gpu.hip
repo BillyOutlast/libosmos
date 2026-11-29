@@ -94,6 +94,14 @@ static bool same_rows(const Q4xForward* f, uint32_t at, uint32_t rows, const std
 
 // sequences at 100, 0 and 200 tokens in one step, then two of them again: each its own rows, the one batch's bits;
 // a sequence twice, or one past max_ctx, refused with every position kept
+// a prompt's read of n tokens (the matrix cores at any size, never int8 - a decode's step int8 at any size)
+static bool read(Q4xForward* f, Q4xSeq* s, const int32_t* ids, uint32_t n, uint32_t row0, char* ferr) {
+  q4x_forward_reading(f, true);
+  const bool ok = q4x_batch(f, s, ids, n, row0, ferr);
+  q4x_forward_reading(f, false);
+  return ok;
+}
+
 static void shared_steps(Q4xForward* f, const std::vector<int32_t>& ids, const std::vector<float>& logits,
                          uint32_t vocab) {
   char ferr[OSMOS_ERR] = "";
@@ -198,7 +206,7 @@ int main() {
   q4x_forward_probe(f, probe, &seen);
   Q4xSeq* s = q4x_seq_create(f, ferr);
   CHECK(s && !q4x_batch(f, s, ids.data(), kTok + 1, 0, ferr) && q4x_seq_position(s) == 0);
-  CHECK(q4x_batch(f, s, ids.data(), kTok, 0, ferr) && q4x_seq_position(s) == (int32_t) kTok);
+  CHECK(read(f, s, ids.data(), kTok, 0, ferr) && q4x_seq_position(s) == (int32_t) kTok);
   q4x_forward_probe(f, nullptr, nullptr);
   const std::vector<float> logits = host_of(q4x_logits(f), (size_t) kTok * vocab);
   CHECK(seen.layer.size() == (size_t) w->geo.n_layers);
@@ -227,7 +235,7 @@ int main() {
   Forced forced;
   q4x_forward_probe(f, force, &forced);
   s = q4x_seq_create(f, ferr);
-  CHECK(q4x_batch(f, s, ids.data(), kTok, 0, ferr));
+  CHECK(read(f, s, ids.data(), kTok, 0, ferr));
   q4x_forward_probe(f, nullptr, nullptr);
   double fw = 0;
   int at = -1;
@@ -240,14 +248,14 @@ int main() {
 
   // the same tokens as 128 + 128, and as 255 + 1: the same bits
   s = q4x_seq_create(f, ferr);
-  CHECK(q4x_batch(f, s, ids.data(), kHalf, 0, ferr) && q4x_batch(f, s, ids.data() + kHalf, kHalf, kHalf, ferr));
+  CHECK(read(f, s, ids.data(), kHalf, 0, ferr) && read(f, s, ids.data() + kHalf, kHalf, kHalf, ferr));
   CHECK(std::memcmp(host_of(q4x_logits(f), (size_t) kTok * vocab).data(), logits.data(),
                     (size_t) kTok * vocab * 4) == 0);  // each half's rows where its row0 put them
   q4x_seq_destroy(s);
   {  // 255 + 1 on the f16 path: a decode step the prompt's bits (its contract)
     const Q8Off off;
     s = q4x_seq_create(f, ferr);
-    CHECK(q4x_batch(f, s, ids.data(), kTok - 1, 0, ferr) && q4x_batch(f, s, ids.data() + kTok - 1, 1, kTok - 1, ferr));
+    CHECK(read(f, s, ids.data(), kTok - 1, 0, ferr) && q4x_batch(f, s, ids.data() + kTok - 1, 1, kTok - 1, ferr));
     CHECK(std::memcmp(host_of(q4x_logits(f) + (size_t) (kTok - 1) * vocab, vocab).data(),
                       &logits[(size_t) (kTok - 1) * vocab], vocab * 4) == 0);
     q4x_seq_destroy(s);
@@ -257,7 +265,7 @@ int main() {
   for (int pass = 0; pass < 2; pass++) {
     if (pass) q4x_seq_destroy(s);
     s = q4x_seq_create(f, ferr);
-    CHECK(q4x_batch(f, s, ids.data(), kTok - 1, 0, ferr) && q4x_batch(f, s, ids.data() + kTok - 1, 1, kTok - 1, ferr));
+    CHECK(read(f, s, ids.data(), kTok - 1, 0, ferr) && q4x_batch(f, s, ids.data() + kTok - 1, 1, kTok - 1, ferr));
     const std::vector<float> got = host_of(q4x_logits(f) + (size_t) (kTok - 1) * vocab, vocab);
     if (pass) CHECK(std::memcmp(got.data(), once.data(), vocab * 4) == 0);
     once = got;

@@ -47,6 +47,18 @@ static int cmp_u64(const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
+uint32_t moe_q8_entries(const MoeRoute *r, uint32_t chunk, const bool *keep, bool want, MoeEntry *out)
+{
+  uint32_t ne = 0;
+  for (uint32_t c = chunk; c >= 1; c--)
+    for (uint32_t j = 0; j < r->runs; j++)
+      if (!keep || keep[j] == want)
+        for (uint32_t off = 0; off < r->count[j]; off += chunk)
+          if ((r->count[j] - off < chunk ? r->count[j] - off : chunk) == c)
+            out[ne++] = (MoeEntry){j, off, c};
+  return ne;
+}
+
 bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint64_t *key, uint32_t *n)
 {
   /* a key a part: its count, run and first row (MOE_CHUNK_BITS, MOE_RUN_BITS, 32) - sorted, the count's order then

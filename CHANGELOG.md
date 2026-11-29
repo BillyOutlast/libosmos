@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.20.0]: multi-lane throughput — batched decode, batched drafters, and bit-exact multi-stream scaling
+
+Every pack's answers are unchanged, bit for bit: across 1, 2, 4, and 8 concurrent streams, plain and drafted match each
+other and the 0.19.0 baselines with 0 hash diffs (`throughput_bench.py` and `decode_bench.py`), and all 9 recorded
+agent session replays (`session_bench.py --fast`, 6 greedy + 3 sampled, 72/72 steps) match 0.18.0's baselines and
+drafted == plain bit for bit. Zero single-stream regressions — every drafted pack is faster at 1 stream as well.
+
+- **Measured performance** (`performance` profile; 1-8 stream clean decode and 4×8 agents vs 0.19.0 / pre-change baseline):
+  - **Multi-stream throughput (`throughput_bench.py`, clean decode tok/s, 1 / 2 / 4 / 8 streams; baseline in parentheses):**
+    - `osmos1.7b` (plain): 90.1 / 160.6 / 257.6 / **343.5** (89.0 / 139.9 / 197.3 / 238.8, **+43.9%** at S=8; wall 64.6 -> **49.8 s**, -22.9%).
+    - `inkling-2-mini`: drafted 36.8 / 40.0 / 52.4 / **57.0** (36.0 / 36.9 / 43.2 / 44.6, **+28.0%** at S=8; wall 218.3 -> **171.8 s**, -21.3%); plain 28.4 / 32.7 / 44.0 / **50.9** (27.9 / 30.5 / 39.4 / 45.0, **+13.1%**).
+    - `hy4-flash`: drafted 28.7 / 30.3 / 31.5 / **35.1** (27.1 / 27.6 / 26.0 / 29.4, **+19.5%** at S=8, **+21.3%** at S=4, **+5.9%** at S=1; wall 393.0 -> **350.7 s**); plain 18.0 / 20.7 / 20.8 / **29.6** (17.6 / 19.7 / 19.6 / 25.9, **+14.0%**).
+    - `qwen38-ud-iq3_xxs`: drafted 75.9 / 67.6 / 63.5 / **70.6** (75.8 / 63.8 / 65.7 / 64.7, **+9.2%** at S=8; wall 187.0 -> **178.6 s**); plain 30.4 / 32.9 / 41.4 / **56.9** (30.2 / 33.6 / 40.6 / 51.9, **+9.7%**).
+    - `osmos-evo-1017`: drafted 33.2 / 37.9 / 36.0 / **34.6** (32.5 / 33.6 / 33.3 / 32.1, **+12.7%** at S=2, **+8.0%** at S=8); plain 18.3 / 24.3 / 29.6 / **36.4** (18.7 / 23.6 / 29.5 / 34.6, **+5.2%**).
+    - `osmos-evo-inkling` (1 / 2 / 4 streams): drafted 19.5 (warm) / **20.6** / 18.7 (19.3 / 19.5 / 18.8, **+5.5%** at S=2); plain 16.0 / 15.7 / **16.6** (15.5 / 14.6 / 15.1, **+10.2%** at S=4).
+  - **Pure 2K decode scaling (`decode_bench.py`, 2K prompt / 128 decode, S=1 -> S=8; Small S=1 -> S=4):**
+    - `osmos1.7b` plain **95.2 -> 543.8 tok/s (5.71x)**; `qwen38-ud-iq3_xxs` plain 30.0 -> **96.5 (3.22x)**, drafted 39.7 -> **106.7 (2.69x)**; `inkling-2-mini` plain 28.6 -> **81.2 (2.84x)**, drafted 34.7 -> **96.0 (2.77x)**; `osmos-evo-1017` plain 17.3 -> **62.0 (3.58x)**, drafted 27.4 -> **64.7 (2.37x)**; `hy4-flash` plain 14.1 -> **47.4**, drafted 18.5 -> **52.5**; `osmos-evo-inkling` (S=1 -> S=4) plain 12.5 -> **26.4 (2.11x)**, drafted 15.4 -> **30.6 (1.99x)**.
+  - **Agents (4 at once, 8 turns; vs 0.19.0):** `osmos1.7b` **78.2 s** (88.6 s, **-11.7%**; turn done p50 6.5 vs 8.1 s), `inkling-2-mini` **162.2 s** (201.4 s, **-19.5%**; turn done p50 10.2 vs 18.4 s), `qwen38-ud-iq3_xxs` **178.0 s** (187.7 s, **-5.2%**; turn done p50 9.7 vs 19.0 s), `hy4-flash` **383.1 s** (418.7 s, **-8.5%**; turn done p50 37.3 vs 44.4 s), `osmos-evo-1017` 433.7 s at 109.2 GiB budget (426.0 s at 110.4 GiB; turn done p95 83.9 vs 84.1 s).
+- **Multi-lane plain decode and shared kernels:**
+  - **Unified int8 MoE decode (`kernels/q8.h`, `kernels/q8.hip`, `src/model/moe_route.c`):** every MoE family decodes through one shared int8 path at any batch size (no threshold switch to f16 that alters bits). Pipelined `q8.h` input loads and width-tuned `osmos_waves_per_eu` occupancy (`kGroupWaves`, `kGateUpWaves`, guarded behind `#if defined(__HIP__)` in `kernels/port.h` for CUDA portability) cut Q4x register spills from 842 to 20.
+  - **Multi-run attention and matvec (`kernels/attn_core*.h`, `kernels/mv.h`, `kernels/mv.hip`):** added `attn_core_run_many()` across heads, MLA, latent, Q35, draft, and Ink2 split kernels (with zero-spill `fa_split_many_kernel`), plus `mv_run` multi-token `wide_kernel` for batches past 8 rows.
+  - **Per-family batched multi-run ops:** batched LFM3 conv/RoPE/LSA (`kernels/lfm3.hip`, `kernels/lsa.hip`, `src/lfm3/hip_lfm3_step.c`); batched Q4x QK-norm/RoPE, DeltaNet recurrence, and QSA indexing (`kernels/q4x_*.hip`, `src/q4x/hip_q4x_layers.c`, `Q4X_SIDE_STEP` 16 -> 64); unified Hy4 MLA split/merge, Engram/indexer/residual ops (`kernels/hy4.hip`, `src/hy4/hip_hy4_layer.c`); DS4 multi-run latent attention and index scoring (`kernels/attn.hip`, `src/ds4/hip_ds4_attn.c`); Ink2 multi-sequence layer execution, batched convs, and batched projections (`kernels/ink2.hip`, `src/ink2/hip_ink2_step.c`, `src/ink2/hip_ink2_ctrl.c`).
+- **Multi-lane batched drafting and deterministic draft budgeting:**
+  - **One batched draft pass (`oseq_draft_all`):** Ink2, Hy4, and DS4 draft up to `N` active lanes in one batched forward (`src/run/hip_engine*.c`, `src/{ink2,hy4,ds4}/hip_*_draft.c`).
+  - **Drafter WMMA and grouped MoE upgrades:** Ink2 `dmat()` now uses `ink2_mm_takes()` (fixing 7x redundant reads of Mini's 1.2 GB BF16 LM head, cutting 8-lane draft pass `43 -> 16.8 ms`) and batched Markov step kernels (`kernels/ink2_mtp.hip`); Hy4 DFly2's 5 Q8_0 layers run on `mm_tokens` with fused `q_a+kv_a` and `ffn_gate+ffn_up` (`-21.3%` at 8 lanes); DS4 DSpark's Q8_0 dense/LM head run on `mm_tokens`, `wo_a` on `mm_x16_attn` + `mm_group`, and 128 `IQ2_XS` routed experts on `route_tok` + `q8_experts`.
+  - **Deterministic multi-lane draft policy (`include/osmos/run/draft.h`, `tools/serve/`):** added `osmos_whole()` and `osmos_round_tokens()` (unlocking full multi-lane verify budgets on resident Ink2 Mini and Q4x), `draft_rank_alloc()` (deterministic cumulative-confidence-ranked allocation across lanes, fail-closed on NaN/out-of-range), residency-aware `draft_lane_cum_min()` (S=1 untouched; multi-lane `0.30` resident, `0.55` / `0.70` SSD-streamed), and `--draft-max` / `--draft-cum` flags on `osmos-serve`.
+- **Benchmarks and tests:**
+  - Added `tools/serve/throughput_bench.py` (1/2/4/8-stream seeded multi-conversation scaling with cross-stream/mode hash checks) and `tools/serve/decode_bench.py` (fast 2K pure-decode scaling & bit-exactness check).
+  - Added `--fast`, `--plain`, `--json`, and fail-closed `--against` to `tools/serve/agent_bench.py`, and `--fast` (8-step prefix-compatible regression preset) to `tools/serve/session_bench.py`.
+  - Added `test_multi_runs_gpu`, `test_engine_draft_all_gpu`, `test_ink2_batch_gpu`, and expanded `test_draft` and `test_moe_route`. Full verification: all host tests, ASan/UBSan/LSan, TSan, 102/102 API tests, 80/80 installer tests, 117/117 GPU tests on `gfx1151`, 9/9 `session_bench.py --fast` replays, and 5/5 full 4×8 `agent_bench.py` runs.
+
 ## [0.19.0]: runtime audit — structural cleanup, correctness fixes, and hot-path optimizations
 
 Every pack's answers are unchanged, token for token: all 6 packs match 0.18.2's speed-harness hashes (drafted == plain),

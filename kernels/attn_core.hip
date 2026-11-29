@@ -18,7 +18,8 @@ using namespace attn;
 
 struct AttnCore {
   AttnCoreDesc d;
-  float* part;  // the borrowed scratch: a split decode's units' partials
+  float* part;            // the borrowed scratch: a split decode's units' partials
+  uint64_t scratch_bytes; // its size in bytes (attn_core_run_many's chunk bound)
 };
 
 namespace {
@@ -36,47 +37,98 @@ Kv kv_of(const AttnCoreDesc& d) {
 }
 
 template <class KV>
-bool launch(const AttnCore& c, const AttnStep& s, const KV* k, const KV* v, hipStream_t stream) {
+bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_steps, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
   const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling};
-  const uint32_t n_tok = s.n_tok, n_keys = s.keys.n_keys, pos0 = s.keys.key0;
-  const float *q = s.q, *rel = s.rel, *sink = s.sink, *gate = s.gate, *rel_proj = s.rel_proj;
-  float *out = s.out, *scratch = c.part;
   const uint32_t G = d.heads / d.kv_heads;
-  if (n_tok <= (uint32_t) kFaTile) {  // a decode's: a block a unit and KV head, then the fold
-    const uint32_t qlo = n_keys - n_tok, qhi = n_keys - 1;
-    const uint32_t klo = d.window && qlo + 1 > d.window ? (qlo + 1 - d.window) / kFaTile * kFaTile : 0;
-    const uint32_t u0 = (pos0 + klo) / kFaUnit, units = (pos0 + qhi) / kFaUnit - u0 + 1;
-    const dim3 grid(1, d.kv_heads, units);
-    const uint32_t rows = s.x16 ? (n_tok + mm::kTile - 1) / mm::kTile * mm::kTile : n_tok;  // x16's: a whole tile
-    // the waves the (token, head) rows fill (n_tok G of them, 16 a wave), then more while the call's blocks leave
-    // the GPU idle: a decode's blocks are latency-bound (waiting on memory at one wave), and a block's waves past
-    // its rows only load its tiles - each row's sums its own, so the same bits at any W
-    const uint32_t need = (n_tok * G + kFaTile - 1) / kFaTile, blocks = d.kv_heads * units;
-    uint32_t W = need <= 1 ? 1 : need <= 2 ? 2 : need <= 4 ? 4 : 8;
+  const float* rel_proj = steps[0].rel_proj;
+  _Float16* x16 = (_Float16*) steps[0].x16;
+  int32_t* overflow = steps[0].overflow;
+  const uint64_t scratch_floats = c.scratch_bytes / sizeof(float);
+
+  uint32_t grand_tok = 0;
+  bool pad_x16 = x16 != nullptr;
+  for (uint32_t i = 0; i < n_steps; i++) {
+    if (steps[i].x16_row0 != grand_tok) pad_x16 = false;
+    grand_tok += steps[i].n_tok;
+  }
+  const uint32_t pad_total = pad_x16 ? (grand_tok + mm::kTile - 1) / mm::kTile * mm::kTile - grand_tok : 0;
+
+  constexpr uint32_t kBatch = 8;
+  FaBatch<KV, kBatch> sb{};
+  FaFoldBatch<kBatch> fb{};
+  uint32_t nr = 0, max_units = 0, total_units = 0, max_tok = 0, tok_acc = 0;
+  uint64_t used_floats = 0;
+
+  auto flush = [&](bool is_last) -> bool {
+    if (!nr) return true;
+    fb.n_runs = nr;
+    fb.total_tok = tok_acc;
+    const dim3 grid(nr, d.kv_heads, max_units);
+    const uint32_t need = (max_tok * G + kFaTile - 1) / kFaTile;
+    const uint32_t blocks = d.kv_heads * total_units;
+    uint32_t W = need <= 1 ? (sizeof(KV) == 1 ? 1u : 2u) : need <= 2 ? 2u : need <= 4 ? 4u : 8u;
     while (W < 8 && blocks * W * 2 <= kFaDecodeWaves) W *= 2;
-#define FSW(g, w)                                                                                                 \
-  if (G == g && W == w) {                                                                                         \
-    fa_kernel<g, 1, KV, true, w><<<grid, w * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0,   \
-                                                               rel_proj, out, u0, scratch);                       \
-    fa_fold_kernel<<<rows * d.heads, kFaHead, 0, stream>>>(scratch, units, n_tok, d.heads, sink, gate, out,       \
-                                                           (_Float16*) s.x16, s.overflow);                        \
-    return hipGetLastError() == hipSuccess;                                                                       \
+    const uint32_t fold_rows = tok_acc + (is_last ? pad_total : 0);
+    bool launched = false;
+#define FSW(g, w)                                                                                                  \
+  if (G == g && W == w) {                                                                                          \
+    fa_split_many_kernel<g, KV, w, kBatch><<<grid, w * 32, 0, stream>>>(a, sb, rel_proj);                          \
+    if (hipGetLastError() == hipSuccess) {                                                                         \
+      fa_fold_many_kernel<kBatch><<<fold_rows * d.heads, kFaHead, 0, stream>>>(fb, d.heads, x16, overflow,         \
+                                                                               grand_tok);                         \
+      launched = hipGetLastError() == hipSuccess;                                                                  \
+    }                                                                                                              \
   }
 #define FS(g) FSW(g, 1) FSW(g, 2) FSW(g, 4) FSW(g, 8)
     FS(1) FS(2) FS(3) FS(4) FS(6) FS(8)
 #undef FS
 #undef FSW
-    return false;
+    nr = 0, max_units = 0, total_units = 0, max_tok = 0, tok_acc = 0, used_floats = 0;
+    return launched;
+  };
+
+  for (uint32_t i = 0; i < n_steps; i++) {
+    const AttnStep& s = steps[i];
+    const uint32_t n_tok = s.n_tok, n_keys = s.keys.n_keys, pos0 = s.keys.key0;
+    const uint32_t qlo = n_keys - n_tok, qhi = n_keys - 1;
+    const uint32_t klo = d.window && qlo + 1 > d.window ? (qlo + 1 - d.window) / kFaTile * kFaTile : 0;
+    const uint32_t u0 = (pos0 + klo) / kFaUnit, units = (pos0 + qhi) / kFaUnit - u0 + 1;
+    const uint64_t need_f = (uint64_t) units * n_tok * d.heads * (kFaHead + 2);
+    if (need_f > scratch_floats) return false;
+    if (nr > 0 && (nr == kBatch || used_floats + need_f > scratch_floats)) {
+      if (!flush(false)) return false;
+    }
+    float* part_r = c.part + used_floats;
+    sb.r[nr] = {s.q, s.rel, (const KV*) s.keys.k, (const KV*) s.keys.v, part_r, n_tok, n_keys, pos0, u0, units};
+    fb.r[nr] = {part_r, s.sink, s.gate, s.out, units, n_tok, tok_acc, s.x16_row0};
+    nr++;
+    used_floats += need_f;
+    tok_acc += n_tok;
+    total_units += units;
+    if (units > max_units) max_units = units;
+    if (n_tok > max_tok) max_tok = n_tok;
   }
+  return flush(true);
+}
+
+template <class KV>
+bool launch(const AttnCore& c, const AttnStep& s, const KV* k, const KV* v, hipStream_t stream) {
+  if (s.n_tok <= (uint32_t) kFaTile) return launch_split_many<KV>(c, &s, 1, stream);
+  const AttnCoreDesc& d = c.d;
+  const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling};
+  const uint32_t n_tok = s.n_tok, n_keys = s.keys.n_keys, pos0 = s.keys.key0;
+  const float *q = s.q, *rel = s.rel, *sink = s.sink, *gate = s.gate, *rel_proj = s.rel_proj;
+  float* out = s.out;
+  const uint32_t G = d.heads / d.kv_heads;
   // a block's waves G R: Mini's 3 heads a KV head 8 row tiles (24 waves, Small's 6 x 4) - every key tile decoded once
   // for twice the rows; the tiles a query's keys are cut into are the same in any block, so R changes no bit
   const uint32_t R = G == 3 ? 8u : kFaRowTiles;
   const dim3 grid_fa((n_tok + kFaTile * R - 1) / (kFaTile * R), d.kv_heads);
 #define FA(g, r)                                                                                                 \
   if (G == g && R == r) {                                                                                        \
-    fa_kernel<g, r, KV, false><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, n_keys,    \
-                                                                   pos0, rel_proj, out, 0, nullptr);             \
+    fa_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0,    \
+                                                            rel_proj, out);                                      \
     return hipGetLastError() == hipSuccess;                                                                      \
   }
   FA(1, 4) FA(2, 4) FA(3, 8) FA(4, 4) FA(6, 4) FA(8, 4)
@@ -286,7 +338,7 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
     if (bad) return refuse(err, bad), nullptr;
     AttnCore* c = (AttnCore*) std::calloc(1, sizeof *c);
     if (!c) return refuse(err, "out of memory"), nullptr;
-    c->d = *d, c->part = (float*) scratch;
+    c->d = *d, c->part = (float*) scratch, c->scratch_bytes = scratch_bytes;
     return c;
   }
   if (d->block == ATTN_BLOCK_HEADS) {
@@ -297,7 +349,7 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
     if (bad) return refuse(err, bad), nullptr;
     AttnCore* c = (AttnCore*) std::calloc(1, sizeof *c);
     if (!c) return refuse(err, "out of memory"), nullptr;
-    c->d = *d, c->part = (float*) scratch;
+    c->d = *d, c->part = (float*) scratch, c->scratch_bytes = scratch_bytes;
     return c;
   }
   const uint32_t G = d->kv_heads && !(d->heads % d->kv_heads) ? d->heads / d->kv_heads : 0;
@@ -322,32 +374,58 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
   if (bad) return refuse(err, bad), nullptr;
   AttnCore* c = (AttnCore*) std::calloc(1, sizeof *c);
   if (!c) return refuse(err, "out of memory"), nullptr;
-  c->d = *d, c->part = (float*) scratch;
+  c->d = *d, c->part = (float*) scratch, c->scratch_bytes = scratch_bytes;
   return c;
 }
 
 extern "C" void attn_core_destroy(AttnCore* c) { std::free(c); }
 
+namespace {
+
+bool step_valid(const AttnCore& c, const AttnStep& s) {
+  if (!s.q || !s.out || !s.keys.k || !s.keys.v) return false;
+  const AttnCoreDesc& d = c.d;
+  const AttnKeys& k = s.keys;
+  if (d.block == ATTN_BLOCK_DRAFT)
+    return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
+           !s.x16 && s.pos0 <= (uint32_t) INT32_MAX;
+  if (d.block == ATTN_BLOCK_HEADS && is_mla(d))
+    return s.pos && s.sink && k.k == k.v && !k.lists && (k.sel != nullptr) == (d.ratio != 0) &&
+           (!k.sel || (k.npick && k.stride && (uint64_t) k.stride * d.ratio <= d.max_keys)) && !s.x16 && s.n_tok &&
+           s.n_tok <= d.max_tokens;
+  if (d.block == ATTN_BLOCK_HEADS && is_latent(d))
+    return s.pos && s.sink && k.k == k.v && !k.lists && s.n_tok && s.n_tok <= d.max_tokens && k.floor >= 0 && !s.x16 &&
+           (!k.rows || (k.sel && k.npick && k.stride >= d.max_sel && d.max_sel)) && (k.rows || !k.sel);
+  if (d.block == ATTN_BLOCK_HEADS) {
+    if (!s.n_tok || s.n_tok > d.max_tokens || k.key0 || k.n_keys > d.max_keys || !s.gate ||
+        (!k.lists && !d.slots && s.pos0 + s.n_tok > k.n_keys) || (k.lists && (!k.counts || !k.stride || k.sel)) ||
+        (k.sel != nullptr) != (k.npick != nullptr) || (k.sel && (!d.ratio || !k.stride)) || (s.x16 && !s.overflow) ||
+        (s.x16 && (k.lists || (d.apart && !s.read))))
+      return false;
+    if (k.lists && (d.window || d.slots)) return false;
+    if (k.lists && !(d.apart && !s.read) &&
+        (d.dk != Q4X_QK_HEAD_NARROW || d.heads / d.kv_heads > (uint32_t) attn_q4x::kListGqa))
+      return false;
+    return true;
+  }
+  if (!s.rel || !s.rel_proj || !s.sink) return false;
+  if (!s.n_tok || s.n_tok > d.max_tokens || k.n_keys > d.max_keys || s.n_tok > k.n_keys || k.key0 % ATTN_TILE ||
+      k.lists || k.sel || k.npick || (s.x16_row0 && !s.x16) || s.pos0 != k.key0 + k.n_keys - s.n_tok)
+    return false;
+  if (s.x16 && (s.n_tok > (uint32_t) kFaTile || !s.overflow)) return false;
+  return true;
+}
+
+}  // namespace
+
 extern "C" bool attn_core_run(const AttnCore* c, const AttnStep* s, void* stream) {
-  if (!c || !s || !s->q || !s->out || !s->keys.k || !s->keys.v) return false;
+  if (!c || !s || !step_valid(*c, *s)) return false;
   const AttnCoreDesc& d = c->d;
   const AttnKeys& k = s->keys;
   if (d.block == ATTN_BLOCK_DRAFT) return draft_launch(*c, *s, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) return mla_launch(*c, *s, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) return latent_launch(*c, *s, (hipStream_t) stream);
-  if (d.block == ATTN_BLOCK_HEADS) {  // positions from key0 (the cache's rows), or picks of them
-    if (!s->n_tok || s->n_tok > d.max_tokens || k.key0 || k.n_keys > d.max_keys || !s->gate ||
-        (!k.lists && !d.slots && s->pos0 + s->n_tok > k.n_keys) || (k.lists && (!k.counts || !k.stride || k.sel)) ||
-        (k.sel != nullptr) != (k.npick != nullptr) || (k.sel && (!d.ratio || !k.stride)) || (s->x16 && !s->overflow) ||
-        (s->x16 && (k.lists || (d.apart && !s->read))))  // (the cache's rows from 0: key0 0; a gate; a side the prompt's)
-      return false;
-    return heads_launch(*c, *s, (hipStream_t) stream);
-  }
-  if (!s->rel || !s->rel_proj || !s->sink) return false;
-  if (!s->n_tok || s->n_tok > d.max_tokens || k.n_keys > d.max_keys || s->n_tok > k.n_keys || k.key0 % ATTN_TILE ||
-      k.lists || k.sel || k.npick || s->x16_row0 || s->pos0 != k.key0 + k.n_keys - s->n_tok)  // (B2: positions, the step's tokens its keys' last)
-    return false;
-  if (s->x16 && (s->n_tok > (uint32_t) kFaTile || !s->overflow)) return false;  // a split decode's alone
+  if (d.block == ATTN_BLOCK_HEADS) return heads_launch(*c, *s, (hipStream_t) stream);
   hipStream_t st = (hipStream_t) stream;
   switch (kv_of(d)) {
     case Kv::F32: return launch<float>(*c, *s, (const float*) k.k, (const float*) k.v, st);
@@ -356,4 +434,61 @@ extern "C" bool attn_core_run(const AttnCore* c, const AttnStep* s, void* stream
     case Kv::KV85: return launch<Kv85>(*c, *s, (const Kv85*) k.k, (const Kv85*) k.v, st);
     default: return false;
   }
+}
+
+extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uint32_t n_steps, void* stream) {
+  if (!c || !steps || !n_steps) return false;
+  if (n_steps == 1) return attn_core_run(c, &steps[0], stream);
+  for (uint32_t i = 0; i < n_steps; i++)
+    if (!step_valid(*c, steps[i])) return false;
+  const AttnCoreDesc& d = c->d;
+  if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F16)
+    return attn_mtp::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+  if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
+    bool all_decode = true;
+    const float* sinks = steps[0].sink;
+    for (uint32_t i = 0; i < n_steps; i++)
+      if (steps[i].read || steps[i].sink != sinks) all_decode = false;
+    if (all_decode) return attn_hy4::run_many(d, steps, n_steps, c->part, (hipStream_t) stream);
+  }
+  if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) {
+    bool same_sink = true;
+    const float* sinks = steps[0].sink;
+    for (uint32_t i = 0; i < n_steps; i++)
+      if (steps[i].sink != sinks) same_sink = false;
+    if (same_sink) return attn_ds4::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+  }
+  if (d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d)) {
+    if (d.apart) {
+      bool all_decode = true;
+      for (uint32_t i = 0; i < n_steps; i++)
+        if (steps[i].read) all_decode = false;
+      if (all_decode) return attn_q35::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+    } else if (d.dk == Q4X_HEAD_DIM) {
+      bool all_plain = true;
+      for (uint32_t i = 0; i < n_steps; i++)
+        if (steps[i].keys.lists) all_plain = false;
+      if (all_plain) return attn_q4x::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+    }
+  }
+  if (d.block == ATTN_BLOCK_TOKENS) {
+    bool all_split = true;
+    for (uint32_t i = 0; i < n_steps; i++)
+      if (steps[i].n_tok > (uint32_t) kFaTile || steps[i].rel_proj != steps[0].rel_proj ||
+          steps[i].x16 != steps[0].x16 || steps[i].overflow != steps[0].overflow)
+        all_split = false;
+    if (all_split) {
+      hipStream_t st = (hipStream_t) stream;
+      switch (kv_of(d)) {
+        case Kv::F32: return launch_split_many<float>(*c, steps, n_steps, st);
+        case Kv::F16: return launch_split_many<_Float16>(*c, steps, n_steps, st);
+        case Kv::KV8: return launch_split_many<Kv8>(*c, steps, n_steps, st);
+        case Kv::KV85: return launch_split_many<Kv85>(*c, steps, n_steps, st);
+        default: return false;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < n_steps; i++)
+    if (!attn_core_run(c, &steps[i], stream)) return false;
+  return true;
 }

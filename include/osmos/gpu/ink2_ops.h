@@ -110,20 +110,71 @@ typedef struct Ink2Prep
   bool v8;      /* with records, the values Q8 records too, not Q5 */
   Ink2PrepKv k, v;
 } Ink2Prep;
+#define INK2_RUNS_MAX 16
+
+typedef struct Ink2ConvRun
+{
+  const float *x, *hist, *add;
+  float *y, *keep;
+  uint32_t n_tok;
+} Ink2ConvRun;
+bool ink2_conv_keep_runs(const Ink2ConvRun *runs, uint32_t n_runs, uint32_t ch, uint32_t taps, const float *w,
+                         float res, float scale, void *stream);
+
+typedef struct Ink2MoeConvRun
+{
+  const float *a;
+  const int32_t *row;
+  const float *hist, *add;
+  float *y, *keep;
+  uint32_t n_tok;
+} Ink2MoeConvRun;
+bool ink2_moe_conv_runs(const float *x, uint32_t k, const Ink2MoeConvRun *runs, uint32_t n_runs, uint32_t ch,
+                        uint32_t taps, const float *w, float res, float scale, void *stream);
+
+typedef struct Ink2PrepShared
+{
+  uint32_t heads, kv_heads, head_dim, d_rel, taps;
+  const float *q_w, *rel_w, *kw, *vw;
+  float q_clip, rel_clip, k_clip, eps, conv_res, conv_scale, alpha, floor;
+  bool records, v8;
+} Ink2PrepShared;
+typedef struct Ink2PrepRun
+{
+  uint32_t n_tok, pos0;
+  float *q, *rel;
+  const float *kx, *kdyn, *khist, *vx, *vdyn, *vhist;
+  float *ky, *kkeep, *vy, *vkeep;
+  void *kstore, *vstore;
+} Ink2PrepRun;
+bool ink2_attn_prep_runs(const Ink2PrepShared *sh, const Ink2PrepRun *runs, uint32_t n_runs, void *stream);
+
 bool ink2_attn_prep(const Ink2Prep *p, void *stream);
 
 /* the drafter's (kernels/ink2_mtp.hip; src/ink2/hip_ink2_draft.c) */
 bool ink2_mtp_mix(const float *taps, uint32_t n_taps, const float *alpha, uint32_t n, uint32_t dim, float *out,
                   void *stream);
+bool ink2_mtp_mix_ptrs(const float *const *taps, uint32_t lanes, uint32_t n_taps, const float *alpha, uint32_t dim,
+                       float *out, void *stream);
+bool ink2_mtp_fill_mask(float *x, const float *mask, uint32_t lanes, uint32_t block, uint32_t dim, void *stream);
+bool ink2_mtp_pack_hf(const float *nrm, const float *f_rnn, uint32_t lanes, uint32_t block, uint32_t steps,
+                      uint32_t dim, float *hf, float *head_in, void *stream);
 bool ink2_mtp_kv_put(uint16_t *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0,
                      void *stream);
 bool ink2_mtp_markov_in(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t rank, float *vec,
                         void *stream);
+bool ink2_mtp_markov_in_many(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t prev_stride,
+                             uint32_t lanes, uint32_t rank, float *vec, void *stream);
 bool ink2_mtp_markov_gru(const float *p, const float *inv, const float *bias, uint32_t rank, float *state,
                          float *latent, void *stream);
+bool ink2_mtp_markov_gru_many(const float *p, const float *inv, uint32_t inv_stride, const float *bias, uint32_t lanes,
+                              uint32_t rank, float *state, float *latent, void *stream);
 uint64_t ink2_mtp_pick_scratch(void);
 bool ink2_mtp_markov_pick(const float *base, const float *corr, const float *fold_b, float cap, uint32_t n,
                           float *scratch, int32_t *id, float *p, void *stream);
+bool ink2_mtp_markov_pick_many(const float *base, uint32_t base_stride, const float *corr, uint32_t corr_stride,
+                               const float *fold_b, float cap, uint32_t n, uint32_t lanes, float *scratch, int32_t *id,
+                               uint32_t id_stride, float *p, uint32_t p_stride, void *stream);
 bool ink2_transpose_q8_0(const float *in, uint32_t rows, uint32_t cols, void *out, void *stream);
 
 #endif

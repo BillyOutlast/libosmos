@@ -37,12 +37,35 @@ bool q4x_hc_combine_norm(float *h, const float *out, const float *inject, uint32
 bool q4x_hc_combine(float *h, const float *out, const float *inject, uint32_t n_tok, uint32_t hc, uint32_t dim,
                     float inject_scale, void *stream);
 
+#define Q4X_SSM_RUNS_MAX 16 /* q4x_conv_runs / q4x_delta_runs' most runs in one launch (chunked past it) */
+
+typedef struct Q4xConvRun
+{
+  const float *x;
+  float *ring;
+  float *y;
+  uint32_t n_tok;
+  uint32_t cur;
+} Q4xConvRun;
+
+typedef struct Q4xDeltaRun
+{
+  const float *qkv, *g, *b;
+  float *qk, *ring, *out;
+  uint32_t n_tok;
+  uint32_t cur;
+} Q4xDeltaRun;
+
 bool q4x_conv(const float *x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t dilation, const float *w,
               float *ring, uint32_t slots, uint32_t cur, float *y, void *stream);
+bool q4x_conv_runs(const Q4xConvRun *runs, uint32_t n_runs, uint32_t ch, uint32_t taps, uint32_t dilation,
+                   const float *w, uint32_t slots, void *stream);
 bool q4x_ssm_gates(const float *alpha, const float *beta, const float *dt, const float *a, uint32_t n_tok,
                    uint32_t heads, float *g, float *b, void *stream);
 bool q4x_delta(const float *qkv, const float *g, const float *b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads,
                uint32_t dim, float eps, float *qk, float *ring, uint32_t slots, uint32_t cur, float *out, void *stream);
+bool q4x_delta_runs(const Q4xDeltaRun *runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
+                    float eps, uint32_t slots, void *stream);
 bool q4x_gated_norm(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
                     float eps, float *y, const Q4xX16 *side, void *stream);
 bool q4x_gated_norm_silu(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
@@ -79,13 +102,34 @@ typedef struct Q4xRope
 bool q4x_rope(uint32_t dim, uint32_t pairs, float base, uint32_t native_ctx, uint32_t ctx, Q4xTheta theta,
               Q4xRope *rope);
 #define Q4X_QK_HEAD_NARROW 128 /* q4x_qk's other head (LFM3's): its heads Q4X_HEAD_DIM wide or this */
+#define Q4X_ATTN_RUNS_MAX 32   /* q4x_qk_runs / q4x_kv_put_runs' most runs in one launch (chunked past it) */
+
+typedef struct Q4xQkRun
+{
+  const float *qfull, *k;
+  float *q, *gate, *k_out;
+  uint32_t n_tok;
+  int32_t pos0;
+} Q4xQkRun;
+
 bool q4x_qk(const float *qfull, const float *k, uint32_t n_tok, uint32_t heads, uint32_t kv_heads, uint32_t dim,
             const Q4xRope *rope, const float *q_norm, const float *k_norm, float eps, int32_t pos0, float *q,
             float *gate, float *k_out, void *stream);
+bool q4x_qk_runs(const Q4xQkRun *runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
+                 const Q4xRope *rope, const float *q_norm, const float *k_norm, float eps, void *stream);
 #define Q4X_KV_BLOCK 32       /* the cache's Q8_0: 32 values a block */
 #define Q4X_KV_BLOCK_BYTES 34 /* its f16 scale, then 32 int8 */
 uint64_t q4x_kv_row_bytes(uint32_t values);
+
+typedef struct Q4xKvPutRun
+{
+  const float *k, *v;
+  void *kc, *vc;
+  uint32_t n_tok;
+} Q4xKvPutRun;
+
 bool q4x_kv_put(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, void *stream);
+bool q4x_kv_put_runs(const Q4xKvPutRun *runs, uint32_t n_runs, uint32_t values, void *stream);
 /* QSA's picks (q4x_ix_pick): a token's blocks of `ratio` keys, `blocks` at most - sel[t][i] ascending, npick[t] of
    them; npick[t] the token's visible blocks every one (none read from sel) */
 typedef struct Q4xPick
@@ -106,14 +150,46 @@ typedef struct Q4xPick
 #define Q4X_FF_TILE 16      /* an expert's width in whole tiles of: q4x_moe's (mm's MM_TILE) */
 /* the types q4x_rows decodes a row of (the n-gram table's) */
 #define Q4X_ROWS_TYPES ((1u << 8) | (1u << 14) | (1u << 20)) /* Q8_0, Q6_K, IQ4_NL (ggml's ids) */
+#define Q4X_IX_RUNS_MAX 16 /* q4x_ix_*_runs' most runs in one launch (chunked past it) */
+
+typedef struct Q4xIxQRun
+{
+  const float *x;
+  float *q;
+  uint32_t n_tok;
+  int32_t pos0;
+} Q4xIxQRun;
+
+typedef struct Q4xIxPoolRun
+{
+  const float *raw;
+  float *ring, *pooled;
+  uint32_t n_tok;
+  int32_t pos0;
+} Q4xIxPoolRun;
+
+typedef struct Q4xIxPickRun
+{
+  const float *q, *pooled;
+  int32_t *sel, *npick;
+  uint32_t n_tok;
+  int32_t pos0;
+} Q4xIxPickRun;
+
 bool q4x_ix_q(const float *x, uint32_t n_tok, uint32_t heads, const Q4xRope *rope, const float *norm, float eps,
               int32_t pos0, float *q, void *stream);
+bool q4x_ix_q_runs(const Q4xIxQRun *runs, uint32_t n_runs, uint32_t heads, const Q4xRope *rope, const float *norm,
+                   float eps, void *stream);
 bool q4x_ix_pool(const float *raw, uint32_t n_tok, int32_t pos0, uint32_t ratio, float *ring, uint32_t ring_rows,
                  const Q4xRope *rope, const float *norm, float eps, float *pooled, void *stream);
+bool q4x_ix_pool_runs(const Q4xIxPoolRun *runs, uint32_t n_runs, uint32_t ratio, uint32_t ring_rows,
+                      const Q4xRope *rope, const float *norm, float eps, void *stream);
 uint64_t q4x_ix_scratch(uint32_t max_ctx, uint32_t ratio);
 void q4x_ix_score_naive(bool on); /* (tests, qxbench) q4x_ix_pick's scores on the plain kernel: the reference */
 bool q4x_ix_pick(const float *q, const float *pooled, uint32_t n_tok, uint32_t heads, int32_t pos0, uint32_t ratio,
                  uint32_t blocks, float *scratch, uint64_t scratch_floats, int32_t *sel, int32_t *npick, void *stream);
+bool q4x_ix_pick_runs(const Q4xIxPickRun *runs, uint32_t n_runs, uint32_t heads, uint32_t ratio, uint32_t blocks,
+                      float *scratch, uint64_t scratch_floats, void *stream);
 
 bool q4x_route(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, int32_t *ids, float *w,
                int32_t *rows, void *stream);

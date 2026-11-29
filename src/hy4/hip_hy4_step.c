@@ -42,13 +42,15 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
     if (ok && f->tap && (ok = hipStreamSynchronize(f->st) == hipSuccess))
       f->tap(f->tap_arg, l, f->h, n, hc, D);
   }
-  for (uint32_t row = 0; ok && row < n; row++)
-    if (f->slot[row] >= 0)
-      ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D, (uint64_t)hc * D * F,
-                          hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  ok = ok && (!kept || hy4_hc_pre(f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale), hy4_fv(f, f->w->out_hc_base), hc,
-                                  hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude, hy4_fv(f, f->w->output_norm), kept,
-                                  f->xn, NULL, f->hcs, f->st));
+  const bool dense_kept = kept == n;
+  if (!dense_kept)
+    for (uint32_t row = 0; ok && row < n; row++)
+      if (f->slot[row] >= 0)
+        ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D, (uint64_t)hc * D * F,
+                            hipMemcpyDeviceToDevice, f->st) == hipSuccess;
+  ok = ok && (!kept || hy4_hc_pre(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
+                                  hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
+                                  hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs, f->st));
   /* DFly2's snapshot: each run's last rows' normed head input (its fusion's target hidden), where the head ran */
   for (uint32_t r = 0; ok && f->dfly && r < runs; r++)
   {
