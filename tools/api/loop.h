@@ -9,7 +9,8 @@
    agent's loops are a trajectory's property, invisible a step at a time: these are the cheap ones a server can see */
 
 #define LOOP_TURNS 3          /* assistant turns since its last tool call that make `stuck` (loop 1: "Let me try.") */
-#define LOOP_TEXT_REPEATS 3   /* consecutive trailing identical non-empty assistant text blocks that make `stuck` */
+#define LOOP_TEXT_REPEATS 3   /* consecutive trailing assistant turns with identical non-empty text (and, with calls,
+                                 the same calls or the same results) that make `stuck` */
 #define LOOP_PROMPT_REPEATS 3 /* identical multi-turn tokenized prompt resent this many times -> `stuck` */
 #define LOOP_UNCHANGED 2      /* the last call (or turn batch) made this many times in a row, each after the same result -
                                  an agent asking again for what it was just told */
@@ -27,8 +28,10 @@
 typedef struct Loop
 {
   unsigned turns_without_call; /* assistant messages since the last one with a tool call (all of them, with none) */
-  unsigned assistant_repeats;  /* consecutive trailing assistant turns with identical normalized non-empty content */
-  unsigned prompt_repeats;     /* times this exact multi-turn prompt was seen recently on this server (0: single-turn) */
+  unsigned assistant_repeats;  /* consecutive trailing assistant turns with identical normalized non-empty content and,
+                                  with calls, the same calls or the same results */
+  unsigned prompt_repeats;     /* times this exact multi-turn prompt was seen recently on this server with the same
+                                  sampling - the same answer again (0: single-turn) */
   unsigned repeat_count;       /* the recent calls' most repeated (name, arguments): its count (0: no calls) */
   unsigned unchanged_repeats;  /* the last call (or turn batch) run at the history's end with identical results */
   char repeat_name[LOOP_NAME_MAX];

@@ -210,13 +210,26 @@ static unsigned next_mark(Api *a, const Request *rq, const int32_t *ids, size_t 
   return k + 1 < n ? (unsigned)k : 0;
 }
 
-/* 64-bit FNV-1a over a prompt's token ids; bounded ring on Api counts exact multi-turn prompt retries */
-static uint64_t prompt_hash_ids(const int32_t *ids, size_t n)
+static uint64_t fnv(uint64_t h, const void *p, size_t n)
 {
-  uint64_t h = 14695981039346656037ull;
-  const uint8_t *b = (const uint8_t *)ids;
-  for (size_t i = 0; i < n * sizeof *ids; i++)
+  const uint8_t *b = p;
+  for (size_t i = 0; i < n; i++)
     h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+/* 64-bit FNV-1a over a prompt's token ids and what decides its answer beside them: a frozen prompt is one that gets
+   the same answer again. greedy: the ids alone (any seed the same answer); sampled: its temperature, top_p, top_k and
+   seed too - a regeneration, best-of-N or a client's retry with no seed (one drawn each time) is a new answer, not a
+   loop. the bounded ring on Api counts the exact retries */
+static uint64_t prompt_hash_ids(const int32_t *ids, size_t n, const Sampling *s)
+{
+  uint64_t h = fnv(14695981039346656037ull, ids, n * sizeof *ids);
+  if (s->temperature > 0)
+  {
+    const double v[2] = {s->temperature, s->top_p};
+    h = fnv(fnv(fnv(h, v, sizeof v), &s->top_k, sizeof s->top_k), &s->seed, sizeof s->seed);
+  }
   return h;
 }
 
@@ -264,7 +277,6 @@ void api_chat(Api *a, Http *h)
   }
   size_t n = 0;
   int32_t *ids = prompt_ids(a, &rq, &n, err);
-  const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n) : 0;
   unsigned ctx = 0;
   bool loading = false, over = false; /* the refusal's kind: a 503 to retry, OpenAI's context_length_exceeded */
   if (ids && !engine_ready(&a->engine, &ctx)) /* loading: no context known yet (its 503 below, said as it is) */
@@ -274,6 +286,7 @@ void api_chat(Api *a, Http *h)
   if (ids && rq.max_tokens && n + rq.max_tokens > ctx)
     rq.max_tokens = (unsigned)(ctx - n); /* past the context: as many as it leaves (finish "length") */
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
+  const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   Run *r = ids ? engine_run(&a->engine, ids, n, rq.max_tokens, next_mark(a, &rq, ids, n), &samp, err) : NULL;
   free(ids);
   if (!r) /* 503 for loading alone (a request's own fault - its template's - a 400 then too, never retried) */

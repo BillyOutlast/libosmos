@@ -324,8 +324,19 @@ int main(void)
   /* a conversation under min_tokens is not kept: asked first (conv.c), so its set-aside moves nothing (0.7.1: room
      was made for it - a kept one pushed to the folder, one there dropped - and then it was refused) */
   assert(slots_keeps(s, 1024) && !slots_keeps(s, 1023) && !slots_keeps(NULL, 1 << 20));
+  assert(slots_evictions(s) == 0); /* (moved to the folder: kept, not evicted) */
   take_back(s, 1, N, STATE);
+  slots_destroy(s);
+  /* room with no folder: RAM's least recently used dropped, and counted (a set-aside's room made before its put) */
   ram = opts(NULL, 8, 0, 0, 7), ram.ram_bytes = 2 * STATE;
+  assert((s = slots_create(&ram, err)));
+  put(s, 1, N, STATE, true), put(s, 2, N, STATE, true);
+  assert(slots_room(s, STATE, err) && slots_in_ram(s) == 1 && slots_evictions(s) == 1);
+  int32_t *c1n = conv(1, N);
+  assert(slots_find(s, c1n, N, 0, &len) < 0);
+  free(c1n);
+  put(s, 3, N, STATE, true);
+  assert(slots_in_ram(s) == 2 && slots_evictions(s) == 1);
   ram.ram_bytes = 0; /* none in RAM, no folder: nothing kept */
   slots_destroy(s);
   assert((s = slots_create(&ram, err)));

@@ -1918,6 +1918,28 @@ class LoopAndPrefill(Served, unittest.TestCase):
             ]
         _, j2 = self.ask({"messages": empty_msgs, "tools": TOOLS})
         self.assertEqual((j2["osmos"]["loop"]["assistant_repeats"], j2["osmos"]["loop"]["stuck"]), (0, False))
+        # The same preamble before different calls whose results differ is progress, not a loop
+        pre = [{"role": "user", "content": "look around"}]
+        for i in range(4):
+            pre += [
+                {"role": "assistant", "content": "Let me check.", "tool_calls": [
+                    {"id": f"p{i}", "type": "function",
+                     "function": {"name": "read", "arguments": json.dumps({"path": f"f{i}"})}}]},
+                {"role": "tool", "tool_call_id": f"p{i}", "content": f"contents of f{i}"},
+            ]
+        _, j3 = self.ask({"messages": pre, "tools": TOOLS})
+        self.assertEqual((j3["osmos"]["loop"]["assistant_repeats"], j3["osmos"]["loop"]["stuck"]), (1, False))
+        # ... but the same preamble before the very same call (whatever its results) is
+        same = [{"role": "user", "content": "look around"}]
+        for i in range(3):
+            same += [
+                {"role": "assistant", "content": "Let me check.", "tool_calls": [
+                    {"id": f"s{i}", "type": "function",
+                     "function": {"name": "read", "arguments": json.dumps({"path": "clock"})}}]},
+                {"role": "tool", "tool_call_id": f"s{i}", "content": f"tick {i}"},
+            ]
+        _, j4 = self.ask({"messages": same, "tools": TOOLS})
+        self.assertEqual((j4["osmos"]["loop"]["assistant_repeats"], j4["osmos"]["loop"]["stuck"]), (3, True))
 
     def test_1_multicall_turn_batch_unchanged_repeats(self):
         self.ready()
@@ -1950,6 +1972,19 @@ class LoopAndPrefill(Served, unittest.TestCase):
             self.assertEqual(loop["prompt_repeats"], expected)
             self.assertEqual(loop["stuck"], expected >= 3)
             self.assertIn(f"prompt-repeats={expected}", r.getheader("x-osmos-loop"))
+        # Greedy: the seed changes nothing, so another seed is the same frozen prompt
+        _, j = self.ask({"messages": msgs, "seed": 7})
+        self.assertEqual(j["osmos"]["loop"]["prompt_repeats"], 4)
+        # Sampled with no seed (one drawn each time): a new answer each time, never a repeat
+        sampled = msgs[:2] + [{"role": "user", "content": "continue, sampled"}]
+        for _ in range(4):
+            _, j = self.ask({"messages": sampled, "temperature": 0.8})
+            self.assertEqual((j["osmos"]["loop"]["prompt_repeats"], j["osmos"]["loop"]["stuck"]), (1, False))
+        # Sampled with one seed: the same answer again, a repeat
+        for expected in (1, 2, 3):
+            _, j = self.ask({"messages": sampled, "temperature": 0.8, "seed": 11})
+            self.assertEqual((j["osmos"]["loop"]["prompt_repeats"], j["osmos"]["loop"]["stuck"]),
+                             (expected, expected >= 3))
         # Single-turn fresh user prompt resent 4x must NOT trigger prompt_repeats or stuck
         for _ in range(4):
             _, j = self.ask({"messages": [{"role": "user", "content": "fresh greeting"}]})

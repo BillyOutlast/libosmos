@@ -100,35 +100,66 @@ static void assistant_text(const Json *m, JsonBuf *b)
     }
 }
 
-/* consecutive trailing assistant turns with identical normalized non-empty content (regardless of tool_calls) */
+/* a turn's parts the text run compares: its normalized text, its calls' identities and their results (each in order;
+   empty for a turn without calls, a missing result marked) */
+typedef struct TextTurn
+{
+  JsonBuf text, calls, results;
+} TextTurn;
+
+static void text_turn(const Json *ms, size_t i, TextTurn *t)
+{
+  *t = (TextTurn){{0}, {0}, {0}};
+  assistant_text(ms->item[i], &t->text);
+  const Json *c = calls_of(ms->item[i]);
+  for (size_t q = 0; c && q < c->n; q++)
+  {
+    json_put(&t->calls, "\x1f", 1), identity(c->item[q], &t->calls);
+    const Json *r = result_of(ms, i, q);
+    json_put(&t->results, "\x1f", 1);
+    if (r)
+      json_dump_with(&t->results, r, kCanon);
+    else
+      json_put(&t->results, "\x1d", 1);
+  }
+}
+
+static bool buf_same(const JsonBuf *a, const JsonBuf *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
+static bool turn_oom(const TextTurn *t) { return t->text.oom || t->calls.oom || t->results.oom; }
+static void turn_free(TextTurn *t) { free(t->text.p), free(t->calls.p), free(t->results.p); }
+
+/* consecutive trailing assistant turns with identical normalized non-empty content and, for turns with calls, the
+   same calls or the same results: the same words before the same failure with new arguments (#47: a write timing out
+   each time) is a loop; the same preamble before calls that each return something new ("Let me check.") is progress */
 static unsigned assistant_text_run(const Json *ms)
 {
-  JsonBuf want = {0};
+  TextTurn want = {{0}, {0}, {0}};
   unsigned run = 0;
   for (size_t i = ms->n; i-- > 0;)
   {
     if (!is_role(ms->item[i], "assistant"))
       continue;
-    JsonBuf cur = {0};
-    assistant_text(ms->item[i], &cur);
+    TextTurn cur;
+    text_turn(ms, i, &cur);
     if (!run)
     {
-      if (!cur.n || cur.oom)
+      if (!cur.text.n || turn_oom(&cur))
       {
-        free(cur.p);
+        turn_free(&cur);
         break;
       }
       want = cur, run = 1;
       continue;
     }
-    const bool same = !cur.oom && cur.n == want.n && !memcmp(cur.p, want.p, cur.n);
-    free(cur.p);
+    const bool same = !turn_oom(&cur) && buf_same(&cur.text, &want.text) &&
+                      (buf_same(&cur.calls, &want.calls) || buf_same(&cur.results, &want.results));
+    turn_free(&cur);
     if (same)
       run++;
     else
       break;
   }
-  free(want.p);
+  turn_free(&want);
   return run;
 }
 
