@@ -7656,7 +7656,9 @@ Measured on `session_bench.py --fast` (8-step recorded rig session in each pack'
 Key bit-exact changes:
 - **Multi-block GPU sampling (`kernels/ops.hip`, `src/run/hip_engine.c`, `tools/serve/`):** replaced single-workgroup
   `ops_sample` with multi-block split-reduction + `ops_sample_batch()` (one launch + one sync for all drafted verify
-  rows, exact `top_k` / `top_p` / CDF bits verified in `test_sample_gpu`), cutting sampled overhead sharply on
+  rows, verified in `test_sample_gpu`: greedy, `top_k`, and `top_p: 1` match `0.20.1` bit-for-bit; `top_p < 1` on
+  vocabularies > 4,096 cuts on fixed-point `2^-40` mass steps instead of float bisection — still deterministic and
+  `drafted == plain`, while every shipped pack defaults to `top_p: 1`), cutting sampled overhead sharply on
   `osmos1.7b` (+19.8% decode), `osmos-evo-inkling` (+25.4% decode), `inkling-2-mini`, and `osmos-evo-1017`.
 - **Shared attention & GEMM kernels:**
   - `kernels/attn_core_kernel.h`: halved prompt stage `ST` 4 -> 2, split `Q` fragments across Wave32 halves via
@@ -7678,8 +7680,10 @@ Key bit-exact changes:
 #### Part 2: AMD XDNA 2 NPU redesign (`--npu`)
 Full hardware record in `spikes/npu/RESEARCH.md` ("0.21.0"). Highlights:
 - **2 MiB THP host slots & zero-churn async XRT driver (`src/mem/hip_host_slots.c`, `src/npu/npu_xrt.cpp`):**
-  `host_slots_create` backs caches >= 2 MiB with 2 MiB-aligned `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`
-  (verified `AnonHugePages=8192 kB` on 8 MiB in `test_npu_live_gpu`, 512x fewer IOMMU walks). `npu_xrt.cpp`
+  under `--npu` (`ExpertsPlan.huge_pages` on DS4 & Q4x), `host_slots_create` backs caches >= 2 MiB with 2 MiB-aligned
+  `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` (failing cleanly on OOM rather than page-touching; verified
+  `AnonHugePages=8192 kB` on 8 MiB in `test_npu_live_gpu`, 512x fewer IOMMU walks; non-NPU paths stay on plain
+  populated 4 KiB pages as in `0.20.1`). `npu_xrt.cpp`
   pre-allocates `a_sub` sub-BOs once at `npu_open`, adds async `npu_submit`/`npu_wait`, and tracks `Dma::off` +
   `Dma::bytes` so ROCm suballocated (`< 2 MiB`, `off != 0`) `hipMalloc` buffers export/import cleanly at any
   `--max-tokens`.
