@@ -15,6 +15,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/gpu/overflow.h"
+#include "../q4x/dflash_core.h"
 
 /* a conv tail's rows past its 2 keep: a step of at most these appended in place (a decode's, a drafted round's); a
    larger step's inputs read from the step's buffer, the tail keeping their last keep rows (ink2_tail_put) */
@@ -97,6 +98,9 @@ struct Ink2Seq
   int32_t mfrom, mend, tap_pos0;
   uint32_t tap_row0;
   uint64_t tap_step; /* the forward's step that wrote its taps (Ink2Forward.steps; 0: none) - a seed reads its own */
+  /* DFlash2's context rings (when f->df): ring rows of kv floats per layer, seeded df_lo .. df_pos - 1 */
+  float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
+  int32_t df_lo, df_pos;
 };
 
 #define INK2_PF_N 9 /* the profile's sections (PF_*, below) */
@@ -116,6 +120,14 @@ struct Ink2Forward
   uint64_t passes; /* the layer stack's passes (ink2_forward_passes) */
   const Ink2Weights *w;
   const Ink2Mtp *mtp; /* the drafter, or NULL */
+  const Q4xDflash *df; /* DFlash2 drafter, or NULL (mutually exclusive with mtp) */
+  void **df_dev;
+  DfBuf df_buf;
+  float *df_taps;
+  void *df_x16;
+  int32_t *df_overflow, *df_pin_overflow;
+  OverflowFlag df_ovf;
+  uint32_t df_ring;
   ink2_tap_fn tap;    /* the per-slot checks' (ink2_forward_tap), or NULL */
   /* the loop's step buffers (NULL without one): the prelude's output, the pass before's bank (its core blocks after
      the first, [row][maxbank][C]) and output, the messages [ctrl][row][C], the controlled q / k / v [3][row][C], a
@@ -217,6 +229,15 @@ bool ink2_mtp_up(Ink2Forward *f, char *err);
 bool ink2_mtp_seq_make(Ink2Seq *s);
 void ink2_mtp_seq_free(Ink2Seq *s);
 bool ink2_mtp_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t row0);
+/* hip_ink2_dflash.c: DFlash2 drafter on Ink2Forward (src/q4x/dflash_core.h) */
+bool ink2_df_make(Ink2Forward *f, char *err);
+void ink2_df_free(Ink2Forward *f);
+bool ink2_df_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t row0);
+bool ink2_df_seq_make(Ink2Seq *s);
+void ink2_df_seq_free(Ink2Seq *s);
+bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
+                  float *conf, char err[OSMOS_ERR]);
 void *ink2_tail_row(const Ink2Tail *t, uint32_t r);
 
 /* the forward's parts (hip_ink2_make.c / _moe.c / _ctrl.c / _step.c): what one calls of another */

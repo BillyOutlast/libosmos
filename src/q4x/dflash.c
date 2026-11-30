@@ -116,6 +116,9 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
 {
   GgufMeta m = {gg, err, NULL, 0};
   int embd = 0, vocab = 0, target_layers = 0, kernel = 0;
+  const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
+  if (valid < 1 || valid > t->n_vocab)
+    return osmos_fail(err, "q4x_dflash_create: target valid_vocab past n_vocab");
   if (!meta_text_is(&m, "general.architecture", "dflash2"))
     return false;
   if (!in(&m, KEY("block_count"), 1, Q4X_DFLASH_MAX_LAYERS, "its layers past Q4X_DFLASH_MAX_LAYERS", &g->n_layers) ||
@@ -131,7 +134,7 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
       !in(&m, KEY("attention.sliding_window"), 1, Q4X_DFLASH_WINDOW_MAX, "a window past Q4X_DFLASH_WINDOW_MAX",
           &g->window) ||
       !in(&m, KEY("block_size"), 2, Q4X_DFLASH_BLOCK_MAX, "a block past Q4X_DFLASH_BLOCK_MAX", &g->block) ||
-      !in(&m, KEY("mask_token_id"), 0, t->n_vocab - 1, "not a token of the vocabulary", &g->mask_token) ||
+      !in(&m, KEY("mask_token_id"), 0, valid - 1, "not a token of the vocabulary", &g->mask_token) ||
       !in(&m, KEY("conv.kernel"), Q4X_DFLASH_CONV, Q4X_DFLASH_CONV, "not the kernel's taps (2)", &kernel) ||
       !in(&m, KEY("conv.group"), 1, t->n_embd, "no group", &g->conv_group) ||
       !in(&m, KEY("selector.rank"), 1, INT_MAX, "no rank", &g->sel_rank) ||
@@ -152,11 +155,31 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
     return false;
   for (size_t i = 0; i < n; i++)
   {
-    if (taps[i] < 0 || taps[i] >= t->n_layers || (i && taps[i] <= taps[i - 1]))
+    const bool last_final = t->final_tap && i + 1 == n;
+    const bool bad = last_final ? taps[i] != t->n_layers : (taps[i] < 0 || taps[i] >= t->n_layers);
+    if (bad || (i && taps[i] <= taps[i - 1]))
       return meta_fail(&m, KEY("target_layers"), "a tap past the target's layers, or out of order");
     g->taps[i] = (int32_t)taps[i];
   }
-  g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = vocab;
+  g->softcap = 0.0f, g->softcap_after = false;
+  if (gguf_kv(gg, KEY("final_logit_softcapping")))
+  {
+    if (!meta_real(&m, KEY("final_logit_softcapping"), &g->softcap))
+      return false;
+  }
+  const GgufKv *mode = gguf_kv(gg, KEY("selector_softcap_mode"));
+  if (mode)
+  {
+    if (mode->type != GGUF_STRING || !mode->v.s)
+      return meta_fail(&m, KEY("selector_softcap_mode"), "not a string");
+    if (!strcmp(mode->v.s, "after_correction"))
+      g->softcap_after = true;
+    else if (strcmp(mode->v.s, "before_correction") != 0)
+      return meta_fail(&m, KEY("selector_softcap_mode"), "must be after_correction or before_correction");
+    if (!(g->softcap > 0.0f))
+      return meta_fail(&m, KEY("selector_softcap_mode"), "set without final_logit_softcapping");
+  }
+  g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = vocab, g->valid_vocab = valid, g->final_tap = t->final_tap;
   return true;
 }
 
@@ -164,7 +187,7 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 {
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
-  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers};
+  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false};
   return q4x_dflash_create_for(g, &t, err);
 }
 

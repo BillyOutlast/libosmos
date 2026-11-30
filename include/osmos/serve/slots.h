@@ -50,6 +50,7 @@ uint32_t slots_in_ram(const Slots *s);
 uint64_t slots_ram_bytes(const Slots *s);
 uint32_t slots_in_dir(const Slots *s);
 uint64_t slots_dir_bytes(const Slots *s);
+uint64_t slots_evictions(const Slots *s);
 
 #endif
 

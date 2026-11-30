@@ -190,6 +190,24 @@ static void q8_row(uint8_t* out, uint32_t rank, std::vector<float>& deq) {
   }
 }
 
+static void softcap() {
+  const uint32_t n = 4099;
+  std::vector<float> x = rand_vec(n);
+  for (uint32_t i = 0; i < n; i++) x[i] *= 40.0f;
+  x[0] = 0.0f, x[1] = 300.0f, x[2] = -300.0f;
+  const float cap = 30.0f;
+  std::vector<float> want(n);
+  for (uint32_t i = 0; i < n; i++) want[i] = cap * std::tanh(x[i] / cap);
+  float* dx = dev_of(x);
+  CHECK(q4x_df_softcap(dx, n, cap, nullptr));
+  const std::vector<float> got = host_of(dx, n);
+  const double e = max_rel(got, want);
+  CHECK(e < 1e-6);
+  CHECK(!q4x_df_softcap(dx, n, 0.0f, nullptr) && !q4x_df_softcap(dx, n, -1.0f, nullptr));
+  std::printf("  softcap: %u values cap=%.1f max rel error %.2e; non-positive refused\n", n, cap, e);
+  hipFree(dx);
+}
+
 static void select() {
   const uint32_t rows = 7, k = 16, rank = 256, vocab = 4096, rb = rank / 32 * 34;
   std::vector<uint8_t> pred(vocab * rb), succ(vocab * rb);
@@ -200,31 +218,39 @@ static void select() {
   for (uint32_t j = 0; j < rows; j++)
     for (uint32_t c = 0; c < k; c++) val[j * k + c] = 3.0f - 0.01f * (float) c, idx[j * k + c] = (int32_t) ((j * 131 + c * 17) % vocab);
   const int32_t anchor = 77;
-  std::vector<int32_t> want(rows);
-  int32_t prev = anchor;
-  for (uint32_t j = 0; j < rows; j++) {
-    float best = -INFINITY;
-    int32_t pick = -1;
-    for (uint32_t c = 0; c < k; c++) {
-      float s = 0;
-      for (uint32_t r = 0; r < rank; r++) s += dp[(size_t) prev * rank + r] * hp[j * rank + r] * ds[(size_t) idx[j * k + c] * rank + r];
-      s = val[j * k + c] + s;
-      if (s > best) best = s, pick = idx[j * k + c];
+  auto ref_path = [&](float cap) {
+    std::vector<int32_t> want(rows);
+    int32_t prev = anchor;
+    for (uint32_t j = 0; j < rows; j++) {
+      float best = -INFINITY;
+      int32_t pick = -1;
+      for (uint32_t c = 0; c < k; c++) {
+        float s = 0;
+        for (uint32_t r = 0; r < rank; r++) s += dp[(size_t) prev * rank + r] * hp[j * rank + r] * ds[(size_t) idx[j * k + c] * rank + r];
+        s = val[j * k + c] + s;
+        if (cap > 0.0f) s = cap * std::tanh(s / cap);
+        if (s > best) best = s, pick = idx[j * k + c];
+      }
+      want[j] = prev = pick;
     }
-    want[j] = prev = pick;
-  }
+    return want;
+  };
+  const std::vector<int32_t> want = ref_path(0.0f), want_cap = ref_path(30.0f);
   uint8_t *dpd = dev_of(pred), *dsc = dev_of(succ);
   float *dv = dev_of(val), *dh = dev_of(hp);
   int32_t *di = dev_of(idx), *dpath;
   CHECK(hipMalloc(&dpath, rows * 4) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
   const std::vector<int32_t> got = host_of(dpath, rows);
   CHECK(std::memcmp(got.data(), want.data(), rows * 4) == 0);
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 30.0f, dpath, nullptr));
+  const std::vector<int32_t> got_cap = host_of(dpath, rows);
+  CHECK(std::memcmp(got_cap.data(), want_cap.data(), rows * 4) == 0);
   // the score's val counted: candidate 5 lifted past every rank sum, its token each row's pick
   std::vector<float> lift = val;
   for (uint32_t j = 0; j < rows; j++) lift[j * k + 5] += 1000.0f;
   CHECK(hipMemcpy(dv, lift.data(), lift.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
   const std::vector<int32_t> lifted = host_of(dpath, rows);
   for (uint32_t j = 0; j < rows; j++) CHECK(lifted[j] == idx[j * k + 5]);
   // a tie: candidates 3 and 9 of row 0 the same val and the same successor row (so the same score), both lifted
@@ -234,10 +260,11 @@ static void select() {
   lift = val, lift[3] = lift[9] = 1000.0f;
   CHECK(hipMemcpy(dv, lift.data(), lift.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
         hipMemcpy(dsc, tied.data(), tied.size(), hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, 1, k, dh, rank, dpd, dsc, anchor, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, 1, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
   CHECK(host_of(dpath, 1)[0] == idx[3]);
-  CHECK(!q4x_df_select(dv, di, rows, Q4X_DF_TOPK + 1, dh, rank, dpd, dsc, anchor, dpath, nullptr));
-  std::printf("  select: the greedy path through %u rows of %u candidates the reference's (%d %d %d ..); its val"
+  CHECK(!q4x_df_select(dv, di, rows, Q4X_DF_TOPK + 1, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
+  CHECK(!q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, -1.0f, dpath, nullptr));
+  std::printf("  select: the greedy path through %u rows of %u candidates the reference's (%d %d %d ..; post_softcap 30 ok); its val"
               " counted; a tie the lower candidate\n", rows, k, got[0], got[1], got[2]);
   hipFree(dpd), hipFree(dsc), hipFree(dv), hipFree(dh), hipFree(di), hipFree(dpath);
 }
@@ -251,6 +278,7 @@ int main() {
   conv();
   ring_attn();
   topk();
+  softcap();
   select();
   std::printf("[test_q4x_dflash_ops_gpu] ok\n");
   return 0;

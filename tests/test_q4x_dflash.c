@@ -14,6 +14,7 @@
 
 #define QWEN "%s/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf"
 #define DRAFT "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf"
+#define INK2_DF "%s/Models/inkling2-mini/osmos/ink2-mini-dflash2-q8.gguf"
 #define T_F32 0
 #define T_BF16 30
 
@@ -68,6 +69,75 @@ static void key(const char *name, uint64_t v, const char *needle)
   accepted();
 }
 
+static void ink2_mini_dflash(const char *home)
+{
+  char path[512], gerr[OSMOS_ERR] = "", err[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, INK2_DF, home);
+  Gguf *df = gguf_create(path, gerr);
+  if (!df)
+  {
+    printf("  Inkling-2-Mini DFlash2: not on this machine, skipped (%s)\n", gerr);
+    return;
+  }
+  const Q4xDflashTarget t = {2304, 201024, 48, 200058, true};
+  Q4xDflash *d = q4x_dflash_create_for(df, &t, err);
+  if (!d)
+    printf("  ink2 dflash refused: %s\n", err), exit(1);
+  const Q4xDflashGeometry *g = &d->geo;
+  assert(g->n_layers == 5 && g->n_embd == 2304 && g->n_heads == 32 && g->n_kv_heads == 8 && g->head_dim == 128);
+  assert(g->ff == 6912 && g->n_vocab == 201024 && g->valid_vocab == 200058 && g->window == 2048 && g->block == 8);
+  assert(g->mask_token == 200056 && g->n_taps == 4 && g->taps[0] == 5 && g->taps[3] == 48);
+  assert(g->softcap == 30.0f && g->softcap_after && g->final_tap);
+  q4x_dflash_destroy(d);
+
+  /* final_tap == false refuses tap == n_layers (48) */
+  Q4xDflashTarget no_final = t;
+  no_final.final_tap = false;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &no_final, err) && strstr(err, "tap"));
+
+  /* valid_vocab > n_vocab refused; mask_token >= valid_vocab refused */
+  Q4xDflashTarget bad_v = t;
+  bad_v.valid_vocab = 201025;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &bad_v, err));
+  bad_v.valid_vocab = 200056;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &bad_v, err) && strstr(err, "vocabulary"));
+
+  /* final_tap == true requires last tap == n_layers */
+  GgufKv *taps = (GgufKv *)gguf_kv(df, "dflash2.target_layers");
+  int32_t *tl = (int32_t *)taps->v.items, t3 = tl[3];
+  tl[3] = 47;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "tap"));
+  tl[3] = t3;
+
+  /* invalid softcap & unknown selector_softcap_mode refused */
+  GgufKv *cap = (GgufKv *)gguf_kv(df, "dflash2.final_logit_softcapping");
+  assert(cap);
+  const float old_cap = cap->v.f;
+  cap->v.f = -1.0f;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "softcapping"));
+  cap->v.f = old_cap;
+
+  GgufKv *mode = (GgufKv *)gguf_kv(df, "dflash2.selector_softcap_mode");
+  assert(mode);
+  char m0 = mode->v.s[0];
+  mode->v.s[0] = 'x';
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "selector_softcap_mode"));
+  mode->v.s[0] = m0;
+
+  osmos_clear(err);
+  d = q4x_dflash_create_for(df, &t, err);
+  assert(d);
+  q4x_dflash_destroy(d);
+  gguf_destroy(df);
+  printf("  Inkling-2-Mini DFlash2: 5 layers, taps [5..48], valid_vocab 200058/201024, post-softcap 30: ok\n");
+}
+
 int main(void)
 {
   printf("[test_q4x_dflash] start\n");
@@ -76,6 +146,7 @@ int main(void)
   osmos_clear(err);
   assert(!q4x_dflash_create(NULL, NULL, err) && err[0]);
   q4x_dflash_destroy(NULL);
+  ink2_mini_dflash(home);
   snprintf(path, sizeof path, QWEN, home);
   Gguf *model = gguf_create(path, gerr);
   snprintf(path, sizeof path, DRAFT, home);

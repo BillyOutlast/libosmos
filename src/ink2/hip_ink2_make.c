@@ -20,6 +20,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/run/gpu.h"
 #include "osmos/mem/arena.h"
 #include "osmos/err.h"
@@ -170,6 +171,8 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
 {
   if (!w || !o || !o->max_ctx || !o->max_tokens)
     return osmos_fail(err, "no weights, or max_ctx / max_tokens 0"), NULL;
+  if (o->mtp && o->dflash)
+    return osmos_fail(err, "ink2: both mtp and dflash drafters set"), NULL;
   Ink2Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
@@ -198,10 +201,12 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
   f->mtp = o->mtp;
   if (f->mtp && !ink2_mtp_up(f, err))
     return ink2_forward_destroy(f), NULL;
+  f->df = o->dflash;
+  if (f->df && !ink2_df_make(f, err))
+    return ink2_forward_destroy(f), NULL;
   if (!(f->picks = calloc((size_t)w->geo.n_layers * w->geo.n_experts, sizeof *f->picks)))
     return osmos_fail(err, "out of memory"), ink2_forward_destroy(f), NULL;
-  f->fixed_bytes = f->bufs.bytes; /* the fixed part, counted: its record (the dense weights, the buffers, the drafter) -
-                                     not the GPU's free memory before and after, which anything else moves */
+  f->fixed_bytes = f->bufs.bytes + (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->df_buf.bufs.bytes : 0);
   if (!ink2_experts(f, o->room, o->budget, o->picks, err) || !ink2_whole_tables(f, err))
     return ink2_forward_destroy(f), NULL;
   return f;
@@ -240,6 +245,7 @@ void ink2_forward_destroy(Ink2Forward *f)
   attn_core_destroy(f->attn[0]), attn_core_destroy(f->attn[1]);
   for (int l = 0; l < INK2_MTP_MAX_LAYERS; l++)
     attn_core_destroy(f->md.attn[l]);
+  ink2_df_free(f);
   membrane_destroy(f->mem);
   host_slots_destroy(f->slots), host_slots_destroy(f->stream);
   for (int i = 0; f->fds && i < f->w->model->n_files; i++)

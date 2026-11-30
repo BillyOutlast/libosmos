@@ -5,7 +5,8 @@
      osmos-api --tokenize --model <first shard>     (stdin's text as the prompt's ids, one line: for tests)
      osmos-api --version
 
-   POST /v1/chat/completions, GET /v1/models, GET /health (503 while the engine loads). osmos-serve - beside this
+   POST /v1/chat/completions, GET /v1/models, GET /health (503 while the engine loads), GET /metrics (Prometheus).
+   osmos-serve - beside this
    binary unless --engine names another - runs as the child with the pack's settings (osmos.json, the installer's);
    its exit ends this server (the launcher restarts it). --allow-origin (repeatable): a web page's origin whose
    requests are taken - its preflight answered, every response carrying CORS's headers for it; any other browser's
@@ -138,12 +139,14 @@ static void answer(Http *h)
       http_send(h, 200, "application/json", b.p, b.n);
     free(b.p);
   }
+  else if (!strcmp(h->path, "/metrics") && get)
+    api_metrics(&api, h);
   else if (!strcmp(h->path, "/v1/chat/completions") && post)
     api_chat(&api, h);
-  else if (!strcmp(h->path, "/v1/chat/completions") || !strcmp(h->path, "/v1/models"))
+  else if (!strcmp(h->path, "/v1/chat/completions") || !strcmp(h->path, "/v1/models") || !strcmp(h->path, "/metrics"))
     http_error(h, 405, "method not allowed");
   else
-    http_error(h, 404, "not found (POST /v1/chat/completions, GET /v1/models, GET /health)");
+    http_error(h, 404, "not found (POST /v1/chat/completions, GET /v1/models, GET /health, GET /metrics)");
 }
 
 static volatile sig_atomic_t stopping; /* SIGTERM / SIGINT: the engine QUIT, then this server's end */
@@ -238,6 +241,7 @@ int main(int argc, char **argv)
     return die(err);
   api.fill_orphans = c.fill_orphans, api.preserve_thinking = c.preserve_thinking;
   api.temperature = c.temperature, api.top_p = c.top_p, api.top_k = c.top_k;
+  pthread_mutex_init(&api.seen_mu, NULL);
   if (opt(argc, argv, "--ctx", NULL)) /* the pack's max_context, overridden: a shorter context (less memory) or 1M */
   {
     const unsigned ctx = ctx_of(opt(argc, argv, "--ctx", NULL));

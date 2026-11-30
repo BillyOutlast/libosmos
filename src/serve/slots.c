@@ -145,6 +145,8 @@ uint64_t slots_dir_bytes(const Slots *s)
   return b;
 }
 
+uint64_t slots_evictions(const Slots *s) { return s ? s->evictions : 0; }
+
 /* the least recently used entry in RAM (dir false) or in the folder (true), other than `keep`; -1 for none */
 int64_t slots_lru(const Slots *s, bool dir, int64_t keep)
 {
@@ -168,6 +170,7 @@ void slots_trim_dir(Slots *s, int64_t keep)
       return;
     slots_unlink_entry(s, s->e[i].name);
     slots_drop(s, (uint32_t)i);
+    s->evictions++;
     if (keep == (int64_t)s->n) /* (drop moved the last entry into i) */
       keep = i;
   }
@@ -183,11 +186,13 @@ bool slots_trim_ram(Slots *s)
     if (!s->dir)
     {
       slots_drop(s, (uint32_t)i);
+      s->evictions++;
       continue;
     }
     if (!slots_to_dir(s, (uint32_t)i))
     {
       slots_drop(s, (uint32_t)i);
+      s->evictions++;
       return false;
     }
     slots_trim_dir(s, i);

@@ -111,9 +111,15 @@ __device__ inline float q8(const uint8_t* rows, uint64_t row_bytes, int32_t t, u
   return __half2float(*(const __half*) b) * (float) (int8_t) b[2 + r % kQ8Block];
 }
 
+__global__ void softcap_kernel(float* x, uint64_t n, float cap) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i < n) x[i] = cap * tanhf(x[i] / cap);
+}
+
 // one block: a thread a candidate, its score's sum over the rank in order; thread 0 the row's pick
 __global__ void select_kernel(const float* val, const int32_t* idx, uint32_t rows, uint32_t k, const float* hp,
-                              uint32_t rank, const uint8_t* pred, const uint8_t* succ, int32_t anchor, int32_t* path) {
+                              uint32_t rank, const uint8_t* pred, const uint8_t* succ, int32_t anchor,
+                              float post_softcap, int32_t* path) {
   __shared__ float score[Q4X_DF_TOPK];
   __shared__ int32_t prev;
   const uint64_t rb = (uint64_t) rank / kQ8Block * kQ8Bytes;
@@ -124,7 +130,9 @@ __global__ void select_kernel(const float* val, const int32_t* idx, uint32_t row
     if (c < k) {
       float s = 0.0f;
       for (uint32_t r = 0; r < rank; r++) s = s + q8(pred, rb, prev, r) * hp[(uint64_t) j * rank + r] * q8(succ, rb, idx[j * k + c], r);
-      score[c] = val[j * k + c] + s;
+      float sc = val[j * k + c] + s;
+      if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
+      score[c] = sc;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -176,13 +184,19 @@ extern "C" bool q4x_df_topk(const float* logits, uint32_t rows, uint32_t vocab, 
   return ok();
 }
 
+extern "C" bool q4x_df_softcap(float* x, uint64_t n, float cap, void* stream) {
+  if (!x || !n || !(cap > 0.0f)) return false;
+  softcap_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, cap);
+  return ok();
+}
+
 extern "C" bool q4x_df_select(const float* val, const int32_t* idx, uint32_t rows, uint32_t k, const float* hp,
-                              uint32_t rank, const void* pred, const void* succ, int32_t anchor, int32_t* path,
-                              void* stream) {
+                              uint32_t rank, const void* pred, const void* succ, int32_t anchor, float post_softcap,
+                              int32_t* path, void* stream) {
   if (!val || !idx || !hp || !pred || !succ || !path || !rows || !k || k > Q4X_DF_TOPK || !rank || rank % kQ8Block ||
-      anchor < 0)
+      anchor < 0 || !(post_softcap >= 0.0f))
     return false;
   select_kernel<<<1, Q4X_DF_TOPK, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
-                                                   (const uint8_t*) succ, anchor, path);
+                                                   (const uint8_t*) succ, anchor, post_softcap, path);
   return ok();
 }

@@ -217,6 +217,7 @@ bool slots_flush(Slots *s, char err[OSMOS_ERR])
     if (!slots_to_dir(s, i))
     {
       slots_drop(s, i);
+      s->evictions++;
       return slots_fail(err, "a conversation could not be written to the folder");
     }
     if (s->e[i].used >= newest)
@@ -234,9 +235,12 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
   {
     const int64_t i = slots_lru(s, false, -1);
     if (!s->dir)
-      slots_drop(s, (uint32_t)i);
+      slots_drop(s, (uint32_t)i), s->evictions++;
     else if (!slots_to_dir(s, (uint32_t)i))
-      return slots_drop(s, (uint32_t)i), slots_fail(err, "a conversation could not be written to the folder");
+    {
+      slots_drop(s, (uint32_t)i), s->evictions++;
+      return slots_fail(err, "a conversation could not be written to the folder");
+    }
     else
       slots_trim_dir(s, i);
   }

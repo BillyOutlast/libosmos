@@ -32,10 +32,28 @@ def answer(rid, prompt_n):
     pace = float(open(os.path.join(D, "pace")).read()) if os.path.exists(os.path.join(D, "pace")) else 0.01
     dp = os.path.join(D, "delay")
     delay = float(open(dp).read()) if os.path.exists(dp) else 0.0
+    rp = os.path.join(D, "reused")
+    reused = int(open(rp).read()) if os.path.exists(rp) else 0
+    if reused > prompt_n:
+        reused = prompt_n
+    vp = os.path.join(D, "via")
+    via = open(vp).read().strip() if os.path.exists(vp) else ("held" if reused > 0 else "none")
+    cp = os.path.join(D, "chunks")
+    chunks = int(open(cp).read()) if os.path.exists(cp) else 1
     t0 = time.time()
     while time.time() - t0 < delay and rid not in stopped:  # (a prompt's read: no token yet)
         time.sleep(0.01)
-    out(f"PP {rid} {prompt_n} {prompt_n} 12.5 1000.0 0")
+    if delay > 0 and rid in stopped:
+        out(f"DONE {rid} 0 {prompt_n} 0.0 0.0 cancel 0 0 0 0 0")
+        return
+    if chunks > 1 and prompt_n > reused + 1:
+        mid = reused + max(1, (prompt_n - reused) // 2)
+        out(f"PP {rid} {mid} {prompt_n} 6.0 1000.0 {reused} {via}")
+        time.sleep(0.02)
+    out(f"PP {rid} {prompt_n} {prompt_n} 12.5 1000.0 {reused} {via}")
+    if finish == "error":
+        out(f"ERR {rid} fake failure")
+        return
     n = 0
     for t in ids:
         if rid in stopped:

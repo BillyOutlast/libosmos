@@ -28,6 +28,7 @@ struct Pack {
   const char* lsa;      // under $HOME, or NULL
   const char* drafter;  // under $HOME, or NULL
   bool smallest;        // the smallest build (every expert streamed): a pack past this machine's memory whole
+  bool need_drafter;    // skip if drafter is absent (avoids duplicating the base pack without it)
 };
 
 static const Pack kPacks[] = {
@@ -36,6 +37,8 @@ static const Pack kPacks[] = {
      "/Models/osmos/osmos1.7b/osmos1.7b-v-r15-lsa-maps.safetensors", "/Models/osmos1.7b/osmos1.7b-dflash2-Q4_0.gguf"},
     {"inkling-2-mini", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf", nullptr,
      "/Models/osmos/inkling-2-mini/ink2-mini-mtp-q8.gguf"},
+    {"inkling-2-mini-dflash2", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf", nullptr,
+     "/Models/inkling2-mini/osmos/ink2-mini-dflash2-q8.gguf", false, true},
     {"osmos-evo-inkling", "/Models/osmos/osmos-evo-inkling/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf", nullptr,
      nullptr, true},
     {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", nullptr,
@@ -68,7 +71,8 @@ static void same(const char* pack, const char* when, const Osmos* e, uint64_t ou
 
 static bool one(const Pack& p) {
   const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter);
-  if (access(model.c_str(), R_OK)) return std::printf("  %s: no pack, skipped\n", p.name), false;
+  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))))
+    return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
   OsmosFiles files = {model.c_str(), nullptr, nullptr, p.lsa && !access(lsa.c_str(), R_OK) ? lsa.c_str() : nullptr};
