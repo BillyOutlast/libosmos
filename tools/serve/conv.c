@@ -210,6 +210,7 @@ void conv_set_aside(Conv *c, const Server *sv)
 {
   if (!sv->slots || !c->held.n)
     return;
+  const uint64_t ev0 = slots_evictions(sv->slots);
   /* if the family's mark IS a full state (DS4/Hy4) and prompt point is valid, save directly from host RAM without
      uploading the prompt state back to GPU and downloading it again */
   if (oseq_mark_is_state(c->s) && c->prompt.n && c->prompt.buf && c->held.n >= c->prompt.n)
@@ -233,6 +234,9 @@ void conv_set_aside(Conv *c, const Server *sv)
     }
     if (!ok)
       out("NOTE slots: a conversation of %u tokens not set aside (%s)\n", c->prompt.n, serr);
+    else if (slots_evictions(sv->slots) > ev0)
+      out("NOTE slots: evicted %llu conversation(s) to make room (ram=%u dir=%u)\n",
+          (unsigned long long)(slots_evictions(sv->slots) - ev0), slots_in_ram(sv->slots), slots_in_dir(sv->slots));
     return;
   }
   if ((c->prompt.n && c->held.n > c->prompt.n && !go_back(c, sv, &c->prompt)) || !c->held.n ||
@@ -252,6 +256,9 @@ void conv_set_aside(Conv *c, const Server *sv)
   }
   if (!ok)
     out("NOTE slots: a conversation of %u tokens not set aside (%s%s)\n", c->held.n, c->err, serr);
+  else if (slots_evictions(sv->slots) > ev0)
+    out("NOTE slots: evicted %llu conversation(s) to make room (ram=%u dir=%u)\n",
+        (unsigned long long)(slots_evictions(sv->slots) - ev0), slots_in_ram(sv->slots), slots_in_dir(sv->slots));
 }
 
 static uint32_t common(const Ids *a, const int32_t *p, uint32_t n)
@@ -300,6 +307,7 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   Point *pt = c->prompt.n && c->prompt.n <= k ? &c->prompt : c->user.n && c->user.n <= k ? &c->user : NULL;
   if (pt)
     return c->via = pt == &c->prompt ? "prompt-point" : "user-point", go_back(c, sv, pt);
+  const uint32_t prev_held = c->held.n, prev_prompt = c->prompt.n, prev_user = c->user.n;
   conv_set_aside(c, sv);
   uint32_t len = 0;
   const int64_t id = sv->slots ? slots_find(sv->slots, p, n - 1, 0, &len) : -1;
@@ -307,7 +315,13 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   if (!conv_restart(c, sv))
     return false;
   if (id < 0)
+  {
+    if (prev_held || (sv->slots && (slots_in_ram(sv->slots) || slots_in_dir(sv->slots))))
+      out("NOTE conv: full prefill (%u tokens, prev_held=%u common=%u prompt_pt=%u user_pt=%u slots=%u/%u)\n", n,
+          prev_held, k, prev_prompt, prev_user, sv->slots ? slots_in_ram(sv->slots) : 0u,
+          sv->slots ? slots_in_dir(sv->slots) : 0u);
     return true;
+  }
   c->via = "slot";
   char serr[OSMOS_ERR] = "";
   c->err[0] = '\0';

@@ -62,6 +62,117 @@ static const Json *result_of(const Json *ms, size_t at, size_t q)
   return NULL;
 }
 
+/* append ASCII whitespace-normalized text (collapsed to single spaces, trimmed) */
+static void norm_put(JsonBuf *b, const char *s, size_t n, bool *pending_sp)
+{
+  for (size_t i = 0; i < n; i++)
+  {
+    const char ch = s[i];
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+    {
+      if (b->n)
+        *pending_sp = true;
+      continue;
+    }
+    if (*pending_sp)
+      json_put(b, " ", 1), *pending_sp = false;
+    json_put(b, &ch, 1);
+  }
+}
+
+/* normalized non-empty text of an assistant message's content (string or text-part array) */
+static void assistant_text(const Json *m, JsonBuf *b)
+{
+  const Json *c = json_get(m, "content");
+  if (!c)
+    return;
+  bool pending_sp = false;
+  if (c->type == JSON_STRING)
+    norm_put(b, c->s, c->len, &pending_sp);
+  else if (c->type == JSON_ARRAY)
+    for (size_t i = 0; i < c->n; i++)
+    {
+      const Json *p = c->item[i];
+      const char *t = json_str(p, "type");
+      const Json *tx = t && !strcmp(t, "text") ? json_get(p, "text") : NULL;
+      if (tx && tx->type == JSON_STRING)
+        norm_put(b, tx->s, tx->len, &pending_sp);
+    }
+}
+
+/* consecutive trailing assistant turns with identical normalized non-empty content (regardless of tool_calls) */
+static unsigned assistant_text_run(const Json *ms)
+{
+  JsonBuf want = {0};
+  unsigned run = 0;
+  for (size_t i = ms->n; i-- > 0;)
+  {
+    if (!is_role(ms->item[i], "assistant"))
+      continue;
+    JsonBuf cur = {0};
+    assistant_text(ms->item[i], &cur);
+    if (!run)
+    {
+      if (!cur.n || cur.oom)
+      {
+        free(cur.p);
+        break;
+      }
+      want = cur, run = 1;
+      continue;
+    }
+    const bool same = !cur.oom && cur.n == want.n && !memcmp(cur.p, want.p, cur.n);
+    free(cur.p);
+    if (same)
+      run++;
+    else
+      break;
+  }
+  free(want.p);
+  return run;
+}
+
+/* whole-turn multi-call batch repeat run: each tool-calling assistant turn's (calls[], results[]) compared as a unit */
+static unsigned unchanged_turn_run(const Json *ms)
+{
+  JsonBuf want = {0};
+  unsigned run = 0;
+  bool want_has_res = false;
+  for (size_t i = ms->n; i-- > 0;)
+  {
+    const Json *c = calls_of(ms->item[i]);
+    if (!c)
+      continue;
+    JsonBuf cur = {0};
+    bool all_res = true;
+    for (size_t q = 0; q < c->n; q++)
+    {
+      identity(c->item[q], &cur);
+      json_put(&cur, "\x1f", 1);
+      const Json *r = result_of(ms, i, q);
+      if (r)
+        json_dump_with(&cur, r, kCanon);
+      else
+        all_res = false;
+      json_put(&cur, "\x1e", 1);
+    }
+    if (!run)
+    {
+      want = cur, want_has_res = all_res, run = 1;
+      continue;
+    }
+    const bool same = want_has_res && all_res && !cur.oom && !want.oom && cur.n == want.n &&
+                      !memcmp(cur.p, want.p, cur.n);
+    free(cur.p);
+    if (same)
+      run++;
+    else
+      break;
+  }
+  free(want.p);
+  return run;
+}
+
 /* the last call's run (Loop's unchanged_repeats): back from the history's last call, each call before it its same
    identity and its result the same as the one after it had */
 static unsigned unchanged_run(const Json *ms)
@@ -109,15 +220,21 @@ void loop_read(const Json *ms, Loop *l)
   memset(l, 0, sizeof *l);
   if (!ms || ms->type != JSON_ARRAY)
     return;
-  /* turns since the last call */
+  /* turns since the last call, and whether any assistant turn exists */
   for (size_t i = ms->n; i-- > 0;)
   {
     if (!is_role(ms->item[i], "assistant"))
       continue;
+    l->has_assistant = true;
     if (calls_of(ms->item[i]))
       break;
     l->turns_without_call++;
   }
+  if (!l->has_assistant)
+    for (size_t i = 0; i < ms->n && !l->has_assistant; i++)
+      if (is_role(ms->item[i], "assistant"))
+        l->has_assistant = true;
+  l->assistant_repeats = assistant_text_run(ms);
   /* the recent calls' identities, their most repeated (the latest among equals) */
   JsonBuf id[LOOP_WINDOW] = {{0}};
   const char *names[LOOP_WINDOW] = {0};
@@ -177,9 +294,10 @@ void loop_read(const Json *ms, Loop *l)
       if (!answered[q])
         keep(l->orphan_calls, &l->n_orphan_calls, json_str(c->item[q], "id"));
   }
-  l->unchanged_repeats = unchanged_run(ms);
-  l->stuck = l->turns_without_call >= LOOP_TURNS || l->unchanged_repeats >= LOOP_UNCHANGED ||
-             l->repeat_count >= LOOP_REPEAT_ANY;
+  const unsigned ur_call = unchanged_run(ms), ur_turn = unchanged_turn_run(ms);
+  l->unchanged_repeats = ur_turn > ur_call ? ur_turn : ur_call;
+  l->stuck = l->turns_without_call >= LOOP_TURNS || l->assistant_repeats >= LOOP_TEXT_REPEATS ||
+             l->unchanged_repeats >= LOOP_UNCHANGED || l->repeat_count >= LOOP_REPEAT_ANY;
 }
 
 bool loop_fill(const Json *body, JsonBuf *out)
@@ -247,17 +365,19 @@ static void ids(JsonBuf *b, char (*list)[LOOP_ID_MAX], unsigned n)
   json_puts(b, "]");
 }
 
-void loop_json(JsonBuf *b, const Loop *l)
+void loop_json_obj(JsonBuf *b, const Loop *l)
 {
-  char t[128];
-  snprintf(t, sizeof t, ", \"osmos\": {\"loop\": {\"turns_without_call\": %u, \"repeated_call\": {\"name\": ",
-           l->turns_without_call);
+  char t[192];
+  snprintf(t, sizeof t,
+           "{\"turns_without_call\": %u, \"assistant_repeats\": %u, \"prompt_repeats\": %u, "
+           "\"repeated_call\": {\"name\": ",
+           l->turns_without_call, l->assistant_repeats, l->prompt_repeats);
   json_puts(b, t), json_dump_string(b, l->repeat_name, strlen(l->repeat_name));
   snprintf(t, sizeof t, ", \"count\": %u}, \"unchanged_repeats\": %u, \"orphan_calls\": ", l->repeat_count,
            l->unchanged_repeats);
   json_puts(b, t), ids(b, (char (*)[LOOP_ID_MAX])l->orphan_calls, l->n_orphan_calls);
   json_puts(b, ", \"orphan_results\": "), ids(b, (char (*)[LOOP_ID_MAX])l->orphan_results, l->n_orphan_results);
-  snprintf(t, sizeof t, ", \"orphans_filled\": %s, \"stuck\": %s}}", l->filled ? "true" : "false",
+  snprintf(t, sizeof t, ", \"orphans_filled\": %s, \"stuck\": %s}", l->filled ? "true" : "false",
            l->stuck ? "true" : "false");
   json_puts(b, t);
 }
@@ -270,7 +390,9 @@ void loop_header(char *out, size_t cap, const Loop *l)
     if (*p > ' ' && *p < 127 && *p != ';' && *p != ',')
       name[k++] = *p;
   name[k] = 0;
-  snprintf(out, cap, "turns-without-call=%u; repeated-call=%u%s%s; unchanged-repeats=%u; orphan-calls=%u; "
-           "orphan-results=%u; orphans-filled=%d; stuck=%d", l->turns_without_call, l->repeat_count, k ? " " : "", name,
+  snprintf(out, cap,
+           "turns-without-call=%u; assistant-repeats=%u; prompt-repeats=%u; repeated-call=%u%s%s; "
+           "unchanged-repeats=%u; orphan-calls=%u; orphan-results=%u; orphans-filled=%d; stuck=%d",
+           l->turns_without_call, l->assistant_repeats, l->prompt_repeats, l->repeat_count, k ? " " : "", name,
            l->unchanged_repeats, l->n_orphan_calls, l->n_orphan_results, l->filled, l->stuck);
 }

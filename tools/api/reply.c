@@ -50,10 +50,24 @@ static bool closed(int fd)
 /* the run's tokens since `seen` as text; false when the run is done (and all of it read) */
 bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
 {
-  bool ping = false;
+  bool ping = false, pp_prog = false;
+  char pp_via[16] = "none";
+  unsigned pp_reused = 0, pp_done = 0, pp_total = 0;
+  double pp_ms = 0.0;
   pthread_mutex_lock(&r->mu);
   while (*seen == r->n && !r->done)
   {
+    if (s->stream && !s->gone && r->pp_seq != s->pp_seen)
+    {
+      s->pp_seen = r->pp_seq;
+      if (r->pp_held < r->prompt_n)
+      {
+        pp_prog = true;
+        snprintf(pp_via, sizeof pp_via, "%s", r->via[0] ? r->via : "none");
+        pp_reused = r->reused, pp_done = r->prompt_done, pp_total = r->prompt_n, pp_ms = r->prompt_ms;
+        break;
+      }
+    }
     if (s->stream && !s->gone && ++s->idle * WAIT_MS > s->keepalive_ms)
     {
       ping = true; /* written below, the lock let go: a slow client never holds the engine's appends */
@@ -78,7 +92,14 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   pthread_mutex_unlock(&r->mu);
   if (to > from)
     s->idle = 0;
-  if (ping)
+  if (pp_prog)
+  {
+    char msg[160];
+    snprintf(msg, sizeof msg, "osmos-prefill via=%s reused=%u done=%u total=%u ms=%.0f", pp_via, pp_reused, pp_done,
+             pp_total, pp_ms);
+    s->idle = 0, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
+  }
+  else if (ping)
     s->idle = 0, s->gone = s->gone || !http_stream_comment(s->fd);
   if (to > from && !tok)
     return s->gone = true, false; /* out of memory: given up as a client gone */
@@ -196,11 +217,25 @@ void reply_fail(const Http *h, bool stream, const char *why, const JsonBuf *comp
 /* the x-osmos-loop header line (loop.h's value, "\r\n" ended) */
 void reply_loop_head(char *out, size_t cap, const Answer *s)
 {
-  char v[400];
+  char v[512];
   loop_header(v, sizeof v, s->loop);
   const int w = snprintf(out, cap, "x-osmos-loop: %s\r\n", v);
   if (s->sampled && w > 0 && (size_t)w < cap)
     snprintf(out + w, cap - (size_t)w, "x-osmos-seed: %llu\r\n", s->seed);
+}
+
+/* ", \"osmos\": {\"loop\": {...}, \"prompt\": {\"via\": ..., \"reused\": ..., \"prompt_tokens\": ..., \"computed\": ...}}" */
+static void osmos_json(JsonBuf *b, const Loop *l, const Run *r, size_t prompt_n)
+{
+  const char *via = r->via[0] ? r->via : "none";
+  char t[160];
+  json_puts(b, ", \"osmos\": {\"loop\": ");
+  loop_json_obj(b, l);
+  json_puts(b, ", \"prompt\": {\"via\": ");
+  json_dump_string(b, via, strlen(via));
+  snprintf(t, sizeof t, ", \"reused\": %u, \"prompt_tokens\": %zu, \"computed\": %u}}", r->reused, prompt_n,
+           r->prompt_done);
+  json_puts(b, t);
 }
 
 /* usage and timings, as fields after a response's choices (", ...") */
@@ -252,7 +287,7 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
   JsonBuf u = {0};
   if (rq->usage)
     usage(&u, r, prompt_n);
-  loop_json(&u, &rq->loop); /* the history's loop signals, every stream's last chunk */
+  osmos_json(&u, &rq->loop, r, prompt_n); /* loop signals and prompt reuse source, every stream's last chunk */
   answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
   free(u.p);
   if (!s->gone)
@@ -278,10 +313,15 @@ void reply_whole(Answer *s, const Run *r, const Json *m, size_t prompt_n)
   json_puts(&b, "}, \"finish_reason\": "), json_dump_string(&b, finish_of(r, m), strlen(finish_of(r, m)));
   json_puts(&b, "}]");
   usage(&b, r, prompt_n);
-  loop_json(&b, s->loop);
+  osmos_json(&b, s->loop, r, prompt_n);
   json_puts(&b, "}");
-  char head[512];
+  char head[768];
   reply_loop_head(head, sizeof head, s);
+  const size_t hl = strlen(head);
+  const char *via = r->via[0] ? r->via : "none";
+  if (hl < sizeof head)
+    snprintf(head + hl, sizeof head - hl, "x-osmos-prompt: via=%s; reused=%u; prompt=%zu; computed=%u\r\n", via,
+             r->reused, prompt_n, r->prompt_done);
   if (b.oom)
     http_error(s->http, 500, "out of memory");
   else

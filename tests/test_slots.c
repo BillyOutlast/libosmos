@@ -169,7 +169,7 @@ int main(void)
   take_back(s, 1, N, STATE);
   take_back(s, 2, N + 300, STATE * 2);
   put(s, 3, N, STATE, true), put(s, 4, N, STATE, true), put(s, 5, N, STATE, true); /* past the cap: 3 dropped */
-  assert(slots_in_ram(s) == 2);
+  assert(slots_in_ram(s) == 2 && slots_evictions(s) == 1);
   uint32_t len;
   int32_t *c3 = conv(3, N);
   assert(slots_find(s, c3, N, 0, &len) < 0);
@@ -271,13 +271,13 @@ int main(void)
   SlotsOptions capped = opts(dir, 1, 2.0 * STATE / (1u << 30), 0, 7);
   assert((s = slots_create(&capped, err)));
   put(s, 1, N, STATE, true), put(s, 2, N, STATE, true), put(s, 3, N, STATE, true), put(s, 4, N, STATE, true);
-  assert(slots_in_dir(s) == 2 && slots_dir_bytes(s) <= 2 * STATE); /* 1 removed; 2, 3 in the folder, 4 in RAM */
+  assert(slots_in_dir(s) == 2 && slots_dir_bytes(s) <= 2 * STATE && slots_evictions(s) == 1); /* 1 removed; 2, 3 in the folder, 4 in RAM */
   int32_t *c1 = conv(1, N), *c2 = conv(2, N);
   assert(slots_find(s, c1, N, 0, &len) < 0 && slots_find(s, c2, N, 0, &len) >= 0);
   free(c1), free(c2);
   put(s, 5, N, STATE * 3, true); /* 4 to the folder; then 5, larger than the cap alone, written last at a flush */
   int32_t *c5 = conv(5, N);
-  assert(slots_flush(s, err) && slots_find(s, c5, N, 0, &len) >= 0 && slots_in_dir(s) == 1);
+  assert(slots_flush(s, err) && slots_find(s, c5, N, 0, &len) >= 0 && slots_in_dir(s) == 1 && slots_evictions(s) == 4);
   free(c5);
   slots_destroy(s);
   printf("  the folder's cap: its least recently used removed, the one just written kept (even past the cap)\n");

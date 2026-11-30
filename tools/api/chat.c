@@ -210,6 +210,40 @@ static unsigned next_mark(Api *a, const Request *rq, const int32_t *ids, size_t 
   return k + 1 < n ? (unsigned)k : 0;
 }
 
+/* 64-bit FNV-1a over a prompt's token ids; bounded ring on Api counts exact multi-turn prompt retries */
+static uint64_t prompt_hash_ids(const int32_t *ids, size_t n)
+{
+  uint64_t h = 14695981039346656037ull;
+  const uint8_t *b = (const uint8_t *)ids;
+  for (size_t i = 0; i < n * sizeof *ids; i++)
+    h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+static unsigned prompt_record(Api *a, uint64_t hash, size_t n)
+{
+  pthread_mutex_lock(&a->seen_mu);
+  int slot = -1, lru = 0;
+  for (int i = 0; i < API_PROMPT_RING; i++)
+  {
+    if (a->seen[i].seq && a->seen[i].hash == hash && a->seen[i].n == n)
+    {
+      slot = i;
+      break;
+    }
+    if (a->seen[i].seq < a->seen[lru].seq)
+      lru = i;
+  }
+  const uint64_t seq = ++a->seen_seq;
+  unsigned repeats;
+  if (slot >= 0)
+    a->seen[slot].seq = seq, repeats = ++a->seen[slot].repeats;
+  else
+    a->seen[lru] = (PromptSeen){hash, n, 1, seq}, repeats = 1;
+  pthread_mutex_unlock(&a->seen_mu);
+  return repeats;
+}
+
 void api_chat(Api *a, Http *h)
 {
   char err[OSMOS_ERR] = "", jerr[OSMOS_ERR] = "";
@@ -230,6 +264,7 @@ void api_chat(Api *a, Http *h)
   }
   size_t n = 0;
   int32_t *ids = prompt_ids(a, &rq, &n, err);
+  const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n) : 0;
   unsigned ctx = 0;
   bool loading = false, over = false; /* the refusal's kind: a 503 to retry, OpenAI's context_length_exceeded */
   if (ids && !engine_ready(&a->engine, &ctx)) /* loading: no context known yet (its 503 below, said as it is) */
@@ -251,12 +286,25 @@ void api_chat(Api *a, Http *h)
     request_free(&rq);
     return;
   }
+  if (rq.loop.has_assistant)
+  {
+    rq.loop.prompt_repeats = prompt_record(a, phash, n);
+    if (rq.loop.prompt_repeats >= LOOP_PROMPT_REPEATS)
+      rq.loop.stuck = true;
+  }
+  if (rq.loop.stuck)
+  {
+    engine_note_stuck(&a->engine);
+    fprintf(stderr, "osmos-api: request %lld: loop stuck (turns=%u text=%u calls=%u unchanged=%u prompt=%u)\n", r->rid,
+            rq.loop.turns_without_call, rq.loop.assistant_repeats, rq.loop.repeat_count, rq.loop.unchanged_repeats,
+            rq.loop.prompt_repeats);
+  }
   Answer s = {.fd = h->fd, .http = h, .keepalive_ms = a->keepalive_ms ? a->keepalive_ms : KEEPALIVE_MS, .stream = rq.stream, .model = a->model, .d = a->d, .created = (long long)time(NULL),
               .phase = rq.mode == CHAT_THINKING ? PHASE_REASONING : PHASE_CONTENT, .loop = &rq.loop,
               .sampled = rq.sampled, .seed = rq.seed,
               .boundary = a->d->header != NULL};
   snprintf(s.id, sizeof s.id, "chatcmpl-osmos-%s%lld", reply_boot_tag(), r->rid);
-  char head[512];
+  char head[768];
   reply_loop_head(head, sizeof head, &s);
   if (rq.stream && !http_stream_open_h(h, head))
     s.gone = true;

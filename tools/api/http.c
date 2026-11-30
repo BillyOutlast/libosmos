@@ -209,7 +209,12 @@ bool http_stream_event(int fd, const char *data, size_t n)
   return send_all(fd, "data: ", 6) && send_all(fd, data, n) && send_all(fd, "\n\n", 2);
 }
 
-bool http_stream_comment(int fd) { return send_all(fd, ": keep-alive\n\n", 14); }
+bool http_stream_comment_text(int fd, const char *text)
+{
+  return send_all(fd, ": ", 2) && send_all(fd, text, strlen(text)) && send_all(fd, "\n\n", 2);
+}
+
+bool http_stream_comment(int fd) { return http_stream_comment_text(fd, "keep-alive"); }
 
 bool http_error(const Http *h, int status, const char *message) { return http_error_code(h, status, message, NULL, NULL); }
 

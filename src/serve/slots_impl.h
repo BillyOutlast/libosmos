@@ -29,6 +29,7 @@ struct Slots
   char *dir;
   Entry *e;
   uint32_t n, cap;
+  uint64_t evictions;
 };
 
 typedef struct Meta /* a .meta's fixed part; then the tokens (int32 x n), then the FNV-1a of everything before it */

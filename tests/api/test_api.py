@@ -1694,5 +1694,307 @@ class SamplingTopK(Sampling):
         pass
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+class Metrics(Served, unittest.TestCase):
+    """0.21.1 (#85): GET /metrics Prometheus text exposition (vLLM-compatible names) from PP/DONE accounting"""
+
+    @staticmethod
+    def parse_prom(text):
+        samples = {}
+        types = {}
+        helps = set()
+        for line in text.splitlines():
+            if not line:
+                continue
+            if line.startswith("# HELP "):
+                helps.add(line.split()[2])
+            elif line.startswith("# TYPE "):
+                parts = line.split()
+                types[parts[2]] = parts[3]
+            elif not line.startswith("#"):
+                k, v = line.rsplit(" ", 1)
+                samples[k] = float(v)
+        return samples, types, helps
+
+    def scrape(self, path="/metrics"):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.status, r.getheader("Content-Type"), r.read().decode("utf-8")
+
+    def test_0_loading_method_and_security(self):
+        status, ctype, body = self.scrape()
+        self.assertEqual(status, 200)
+        self.assertEqual(ctype, "text/plain; version=0.0.4; charset=utf-8")
+        samples, types, helps = self.parse_prom(body)
+        want_types = {
+            "vllm:request_prefill_kv_computed_tokens_sum": "counter",
+            "vllm:request_prefill_time_seconds_sum": "counter",
+            "vllm:request_generation_tokens_sum": "counter",
+            "vllm:request_decode_time_seconds_sum": "counter",
+            "vllm:prompt_tokens_cached_total": "counter",
+            "vllm:request_success_total": "counter",
+            "vllm:num_requests_running": "gauge",
+            "osmos_prompt_reuse_total": "counter",
+            "osmos_loop_stuck_total": "counter",
+        }
+        self.assertEqual(types, want_types)
+        self.assertEqual(helps, set(want_types))
+        for k, v in samples.items():
+            self.assertEqual(v, 0.0, k)
+        # query string stripped cleanly
+        self.assertEqual(self.scrape("/metrics?scrape=1")[0], 200)
+        # POST /metrics refused (405)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/metrics", body="", headers={"Content-Length": "0"})
+        self.assertEqual(c.getresponse().status, 405)
+        # browser Origin refused (403) and foreign Host refused (403)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/metrics", headers={"Origin": "http://evil.example"})
+        self.assertEqual(c.getresponse().status, 403)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/metrics", headers={"Host": "evil.example:8091"})
+        self.assertEqual(c.getresponse().status, 403)
+
+    def test_1_counters_and_running_gauge(self):
+        self.ready()
+        m = 'model_name="osmos-test"'
+        # 1) stop with reused=3
+        with open(os.path.join(self.dir, "reused"), "w") as f:
+            f.write("3")
+        reply1 = "ok</think>Hello." + EOS
+        n1 = len(ids(reply1, self.model).split(","))
+        self.reply(reply1, finish="stop")
+        r = self.post({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status, 200)
+        p1 = json.loads(r.read())["usage"]["prompt_tokens"]
+        os.remove(os.path.join(self.dir, "reused"))
+
+        s, _, _ = self.parse_prom(self.scrape()[2])
+        self.assertEqual(s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"], float(p1 - 3))
+        self.assertEqual(s[f"vllm:prompt_tokens_cached_total{{{m}}}"], 3.0)
+        self.assertAlmostEqual(s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"], 0.0125, places=6)
+        self.assertEqual(s[f"vllm:request_generation_tokens_sum{{{m}}}"], float(n1))
+        self.assertAlmostEqual(s[f"vllm:request_decode_time_seconds_sum{{{m}}}"], n1 * 0.01, places=6)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="stop"}}'], 1.0)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="length"}}'], 0.0)
+        self.assertEqual(s[f"vllm:num_requests_running{{{m}}}"], 0.0)
+
+        # 2) length (no cache reuse)
+        reply2 = "hm</think>Cut short"
+        n2 = len(ids(reply2, self.model).split(","))
+        self.reply(reply2, finish="length")
+        r = self.post({"messages": [{"role": "user", "content": "tell me more"}], "max_tokens": n2})
+        self.assertEqual(r.status, 200)
+        p2 = json.loads(r.read())["usage"]["prompt_tokens"]
+
+        s, _, _ = self.parse_prom(self.scrape()[2])
+        self.assertEqual(s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"], float((p1 - 3) + p2))
+        self.assertEqual(s[f"vllm:prompt_tokens_cached_total{{{m}}}"], 3.0)
+        self.assertAlmostEqual(s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"], 0.025, places=6)
+        self.assertEqual(s[f"vllm:request_generation_tokens_sum{{{m}}}"], float(n1 + n2))
+        self.assertAlmostEqual(s[f"vllm:request_decode_time_seconds_sum{{{m}}}"], (n1 + n2) * 0.01, places=6)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="stop"}}'], 1.0)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="length"}}'], 1.0)
+        self.assertEqual(s[f"vllm:num_requests_running{{{m}}}"], 0.0)
+
+        # 3) in-flight hold -> num_requests_running == 1, then client disconnect -> cancel
+        reply3 = "hi</think>hold"
+        n3 = len(ids(reply3, self.model).split(","))
+        self.reply(reply3, finish="hold", pace=0.002)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"messages": [{"role": "user", "content": "wait"}], "stream": True})
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        resp = c.getresponse()
+        self.assertEqual(resp.status, 200)
+        # read until the held content chunk arrives so all n3 tokens are emitted and request is active on engine
+        seen_hold = False
+        for _ in range(100):
+            line = resp.readline().decode("utf-8")
+            if "hold" in line:
+                seen_hold = True
+                break
+        self.assertTrue(seen_hold)
+        s_live, _, _ = self.parse_prom(self.scrape()[2])
+        self.assertEqual(s_live[f"vllm:num_requests_running{{{m}}}"], 1.0)
+        resp.close()
+        c.close()
+        # wait for cancel to settle
+        for _ in range(200):
+            s, _, _ = self.parse_prom(self.scrape()[2])
+            if s[f"vllm:num_requests_running{{{m}}}"] == 0.0 and s[f'vllm:request_success_total{{{m},finished_reason="cancel"}}'] == 1.0:
+                break
+            time.sleep(0.02)
+        self.assertEqual(s[f"vllm:num_requests_running{{{m}}}"], 0.0)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="cancel"}}'], 1.0)
+        self.assertEqual(s[f"vllm:request_generation_tokens_sum{{{m}}}"], float(n1 + n2 + n3))
+        before_err_prompt = s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"]
+        before_err_psec = s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"]
+
+        # 4) engine ERR after PP -> finished_reason="error"
+        self.reply("ignored", finish="error")
+        r = self.post({"messages": [{"role": "user", "content": "boom"}]})
+        self.assertEqual(r.status, 500)
+        r.read()
+        s, _, _ = self.parse_prom(self.scrape()[2])
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="error"}}'], 1.0)
+        self.assertEqual(s[f"vllm:num_requests_running{{{m}}}"], 0.0)
+        self.assertGreater(s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"], before_err_prompt)
+        self.assertAlmostEqual(s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"], before_err_psec + 0.0125, places=6)
+
+        # 5) cancelled BEFORE PP (queued): must NOT credit uncomputed prompt tokens or prefill seconds
+        snap_prompt = s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"]
+        snap_psec = s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"]
+        snap_cached = s[f"vllm:prompt_tokens_cached_total{{{m}}}"]
+        with open(os.path.join(self.dir, "delay"), "w") as f:
+            f.write("2.0")
+        self.reply("ok" + EOS, finish="stop")
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"messages": [{"role": "user", "content": "cancel before pp"}], "stream": True})
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        resp = c.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(resp.readline())  # opening assistant role chunk
+        resp.close()
+        c.close()
+        for _ in range(200):
+            s, _, _ = self.parse_prom(self.scrape()[2])
+            if s[f'vllm:request_success_total{{{m},finished_reason="cancel"}}'] == 2.0:
+                break
+            time.sleep(0.02)
+        os.remove(os.path.join(self.dir, "delay"))
+        self.assertEqual(s[f"vllm:num_requests_running{{{m}}}"], 0.0)
+        self.assertEqual(s[f'vllm:request_success_total{{{m},finished_reason="cancel"}}'], 2.0)
+        self.assertEqual(s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"], snap_prompt)
+        self.assertAlmostEqual(s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"], snap_psec, places=6)
+        self.assertEqual(s[f"vllm:prompt_tokens_cached_total{{{m}}}"], snap_cached)
+        # reuse counters: req 1 had via=held, req 2/3/4 had via=none, req 5 cancelled before PP (not counted)
+        self.assertEqual(s[f'osmos_prompt_reuse_total{{{m},via="held"}}'], 1.0)
+        self.assertEqual(s[f'osmos_prompt_reuse_total{{{m},via="none"}}'], 3.0)
+        self.assertEqual(s[f"osmos_loop_stuck_total{{{m}}}"], 0.0)
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+class LoopAndPrefill(Served, unittest.TestCase):
+    """0.21.1 (#47 recurrence): generalized assistant text / turn-batch / cross-request loop detection and
+    prompt-reuse / multi-chunk prefill observability"""
+
+    def ask(self, body):
+        self.reply("ok" + EOS)
+        r = self.post(dict(body, reasoning_effort="none"))
+        self.assertEqual(r.status, 200)
+        return r, json.loads(r.read())
+
+    def test_0_repeated_assistant_text_with_tool_errors(self):
+        self.ready()
+        # Exact #47 recurrence shape: identical assistant text across 4 turns with varying tool args + identical error
+        msgs = [{"role": "user", "content": "write p1 to windows"}]
+        for i in range(4):
+            text = "Now write p1 to Windows.\nLet me write p1.b64 content." if i != 2 else \
+                   "  Now write p1 to Windows.   Let me write p1.b64 content. \n"  # whitespace-normalized match
+            msgs += [
+                {"role": "assistant", "content": text, "tool_calls": [
+                    {"id": f"w{i}", "type": "function",
+                     "function": {"name": "write_text_file", "arguments": json.dumps({"path": f"p{i}.b64"})}}]},
+                {"role": "tool", "tool_call_id": f"w{i}", "content": "Error: The operation timed out."},
+            ]
+        r, j = self.ask({"messages": msgs, "tools": TOOLS})
+        loop = j["osmos"]["loop"]
+        self.assertEqual(loop["turns_without_call"], 0)
+        self.assertEqual(loop["assistant_repeats"], 4)
+        self.assertTrue(loop["stuck"])
+        self.assertIn("assistant-repeats=4", r.getheader("x-osmos-loop"))
+        # Metrics counter records the stuck loop
+        _, metrics = self.get("/metrics")
+        self.assertIn('osmos_loop_stuck_total{model_name="osmos-test"} 1', metrics.decode("utf-8"))
+        # Empty assistant content on tool-only turns must NOT count as text repetition
+        empty_msgs = [{"role": "user", "content": "poll"}]
+        for i in range(4):
+            empty_msgs += [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"e{i}", "type": "function",
+                     "function": {"name": "read", "arguments": json.dumps({"path": f"f{i}"})}}]},
+                {"role": "tool", "tool_call_id": f"e{i}", "content": f"ok {i}"},
+            ]
+        _, j2 = self.ask({"messages": empty_msgs, "tools": TOOLS})
+        self.assertEqual((j2["osmos"]["loop"]["assistant_repeats"], j2["osmos"]["loop"]["stuck"]), (0, False))
+
+    def test_1_multicall_turn_batch_unchanged_repeats(self):
+        self.ready()
+        def batch(k):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"a{k}", "type": "function", "function": {"name": "write_text_file", "arguments": '{"path":"p1"}'}},
+                    {"id": f"b{k}", "type": "function", "function": {"name": "write_text_file", "arguments": '{"path":"p2"}'}},
+                ]},
+                {"role": "tool", "tool_call_id": f"a{k}", "content": "Error: The operation timed out."},
+                {"role": "tool", "tool_call_id": f"b{k}", "content": "Error: The operation timed out."},
+            ]
+        msgs = [{"role": "user", "content": "do both"}] + batch(0) + batch(1)
+        r, j = self.ask({"messages": msgs, "tools": TOOLS})
+        self.assertEqual(j["osmos"]["loop"]["unchanged_repeats"], 2)
+        self.assertTrue(j["osmos"]["loop"]["stuck"])
+        self.assertIn("unchanged-repeats=2", r.getheader("x-osmos-loop"))
+
+    def test_2_cross_request_frozen_prompt_repeats(self):
+        self.ready()
+        # Multi-turn prompt resent 3x identically -> stuck at 3
+        msgs = [
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "content": "working on it"},
+            {"role": "user", "content": "continue"},
+        ]
+        for expected in (1, 2, 3):
+            r, j = self.ask({"messages": msgs})
+            loop = j["osmos"]["loop"]
+            self.assertEqual(loop["prompt_repeats"], expected)
+            self.assertEqual(loop["stuck"], expected >= 3)
+            self.assertIn(f"prompt-repeats={expected}", r.getheader("x-osmos-loop"))
+        # Single-turn fresh user prompt resent 4x must NOT trigger prompt_repeats or stuck
+        for _ in range(4):
+            _, j = self.ask({"messages": [{"role": "user", "content": "fresh greeting"}]})
+            self.assertEqual((j["osmos"]["loop"]["prompt_repeats"], j["osmos"]["loop"]["stuck"]), (0, False))
+
+    def test_3_prompt_reuse_and_multichunk_sse_prefill(self):
+        self.ready()
+        # Non-streaming: osmos.prompt + x-osmos-prompt header
+        with open(os.path.join(self.dir, "reused"), "w") as f:
+            f.write("3")
+        with open(os.path.join(self.dir, "via"), "w") as f:
+            f.write("slot")
+        r, j = self.ask({"messages": [{"role": "user", "content": "hello world"}]})
+        os.remove(os.path.join(self.dir, "reused"))
+        os.remove(os.path.join(self.dir, "via"))
+        pr = j["osmos"]["prompt"]
+        self.assertEqual(pr["via"], "slot")
+        self.assertEqual(pr["reused"], 3)
+        self.assertEqual(pr["computed"], pr["prompt_tokens"] - 3)
+        self.assertIn("via=slot; reused=3;", r.getheader("x-osmos-prompt"))
+
+        # Streaming multi-chunk full prefill -> emits : osmos-prefill comment + final osmos.prompt
+        with open(os.path.join(self.dir, "chunks"), "w") as f:
+            f.write("2")
+        self.reply("ok" + EOS)
+        r = self.post({"messages": [{"role": "user", "content": "long full prefill test"}],
+                       "reasoning_effort": "none", "stream": True})
+        self.assertEqual(r.status, 200)
+        raw = r.read().decode("utf-8")
+        os.remove(os.path.join(self.dir, "chunks"))
+        parts = [p for p in raw.split("\n\n") if p]
+        prefills = [p for p in parts if p.startswith(": osmos-prefill ")]
+        self.assertTrue(prefills, raw)
+        self.assertIn("via=none reused=0 ", prefills[0])
+        data = [json.loads(p[len("data: "):]) for p in parts if p.startswith("data: ") and p != "data: [DONE]"]
+        self.assertEqual(data[-1]["osmos"]["prompt"]["via"], "none")
+        self.assertEqual(data[-1]["osmos"]["prompt"]["reused"], 0)
+
+        # Single-chunk streaming -> no : osmos-prefill comment (clean SSE for naive parsers)
+        self.reply("ok" + EOS)
+        r = self.post({"messages": [{"role": "user", "content": "fast turn"}],
+                       "reasoning_effort": "none", "stream": True})
+        raw2 = r.read().decode("utf-8")
+        self.assertNotIn(": osmos-prefill", raw2)
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False, verbosity=2).result.wasSuccessful())

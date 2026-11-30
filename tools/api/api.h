@@ -36,16 +36,52 @@ typedef struct Run
   bool done;
   char finish[16];     /* stop / length / cancel; "error" with err */
   char err[OSMOS_ERR];
-  unsigned prompt_n, reused;
+  unsigned prompt_n, prompt_done, reused;
+  unsigned pp_held, pp_seq;
+  char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
   double prompt_ms, decode_ms;
   struct Run *next;
 } Run;
+
+typedef enum
+{
+  METRIC_STOP = 0,
+  METRIC_LENGTH,
+  METRIC_CANCEL,
+  METRIC_ERROR,
+  METRIC_FINISH_COUNT
+} MetricFinish;
+
+typedef enum
+{
+  METRIC_VIA_HELD = 0,
+  METRIC_VIA_ROLLBACK,
+  METRIC_VIA_PROMPT_POINT,
+  METRIC_VIA_USER_POINT,
+  METRIC_VIA_SLOT,
+  METRIC_VIA_NONE,
+  METRIC_VIA_COUNT
+} MetricVia;
+
+/* lifetime counters and active gauge for GET /metrics (under Engine.mu) */
+typedef struct EngineMetrics
+{
+  uint64_t prompt_tokens_computed;
+  uint64_t prompt_tokens_cached;
+  uint64_t generation_tokens;
+  double prompt_seconds;
+  double decode_seconds;
+  uint64_t requests[METRIC_FINISH_COUNT];
+  uint64_t prompt_reuse[METRIC_VIA_COUNT];
+  uint64_t loop_stuck;
+  uint64_t running;
+} EngineMetrics;
 
 typedef struct Engine
 {
   pid_t pid;
   int in_fd, out_fd;
-  pthread_mutex_t mu;  /* the runs (the reader holds it a line through: a run is not freed under it) */
+  pthread_mutex_t mu;  /* the runs and metrics (the reader holds it a line through: a run is not freed under it) */
   pthread_mutex_t wmu; /* the child's stdin (apart: a write blocked on a full pipe never holds the reader up) */
   pthread_cond_t ready_cv;
   Run *runs;
@@ -53,6 +89,7 @@ typedef struct Engine
   bool ready, dead;
   unsigned max_ctx;
   bool spec;          /* a drafter: GEN spec=1 */
+  EngineMetrics metrics;
   pthread_t reader;
 } Engine;
 
@@ -69,6 +106,8 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
 void engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
+void engine_metrics(Engine *e, EngineMetrics *out);
+void engine_note_stuck(Engine *e);
 bool engine_quit(Engine *e, int wait_s);
 
 /* a connection's request: its method, path, body */
@@ -94,12 +133,23 @@ bool http_stream_open_h(const Http *h, const char *head);
 bool http_stream_event(int fd, const char *data, size_t n);
 /* an SSE comment (": keep-alive"), every client's to pass over: a long prompt's read not silent */
 bool http_stream_comment(int fd);
+bool http_stream_comment_text(int fd, const char *text);
 bool http_error(const Http *h, int status, const char *message);
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code);
 /* the same with header lines of its own ("Name: value\r\n" each, or NULL): a 503's Retry-After */
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
                      const char *head);
 void http_linger(int fd, bool wait);
+
+#define API_PROMPT_RING 16 /* recent multi-turn prompt hashes tracked for cross-request retry loops */
+
+typedef struct PromptSeen
+{
+  uint64_t hash;
+  size_t n;
+  unsigned repeats;
+  uint64_t seq;
+} PromptSeen;
 
 /* the server: what a request needs */
 typedef struct Api
@@ -116,6 +166,10 @@ typedef struct Api
   const char *allow[API_ORIGINS_MAX]; /* --allow-origin's: browsers' origins taken (CORS), any other refused */
   uint32_t keepalive_ms; /* a stream's keep-alive comment past this quiet (--keepalive-ms) */
   int n_allow;
+  pthread_mutex_t seen_mu;
+  PromptSeen seen[API_PROMPT_RING];
+  uint64_t seen_seq;
 } Api;
 
 void api_chat(Api *a, Http *h);
+void api_metrics(Api *a, Http *h);
