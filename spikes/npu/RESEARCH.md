@@ -418,7 +418,7 @@ changed the down's values read, not any launch's work, so the timing holds. deco
 ## 0.21.0: XDNA 2 redesign, strict determinism, 0-ULP bit-exact Q8_0 proof, and dense LFM3 offload (2026-11-29)
 
 ### 1. Memory & driver foundations
-- **2 MiB THP backing (`src/mem/hip_host_slots.c`):** expert caches >= 2 MiB allocate via 2 MiB-aligned `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` before `hipHostRegister`. Verified via `/proc/self/smaps` in `test_npu_live_gpu`: 8 MiB `HostSlots` receives `AnonHugePages=8192 kB` (100% 2 MiB hugepages, 512x fewer IOMMU page walks) with exact `OsmosLedger` accounting.
+- **2 MiB THP backing (`src/mem/hip_host_slots.c`):** with `--npu`, expert caches >= 2 MiB allocate via 2 MiB-aligned `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` before `hipHostRegister`. Verified via `/proc/self/smaps` in `test_npu_live_gpu`: 8 MiB `HostSlots` receives `AnonHugePages=8192 kB` (100% 2 MiB hugepages, 512x fewer IOMMU page walks) with exact `OsmosLedger` accounting.
 - **Zero-churn async XRT driver (`src/npu/npu_xrt.cpp`):** pre-allocates `a_sub[kind][p]` once in `npu_open` (sizing `n->a` only to loaded kinds), splits `npu_run` into async `npu_submit` + `npu_wait` (keeping `Prepared` sub-BOs alive until completion and draining inflight runs on `npu_close`), and tracks `Dma::off` + `Dma::bytes` so ROCm suballocated (`< 2 MiB`, `off != 0`) `hipMalloc` buffers export/import cleanly at any `--max-tokens`.
 
 ### 2. Kernel precision & 8-column Qwen `SPLIT_MATS`

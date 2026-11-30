@@ -16,6 +16,8 @@ typedef struct ExpertsPlan
   uint64_t largest;     /* the largest unit (the slots' slack: 2 of them a side) */
   uint64_t all;         /* every unit's bytes (room == all: every expert resident) */
   size_t n_warm;        /* order's first n_warm the warm set */
+  bool huge_pages;      /* the slots on 2 MiB pages (host_slots_create's: the NPU reads them) - the caller's, past
+                           experts_plan */
 } ExpertsPlan;
 
 /*

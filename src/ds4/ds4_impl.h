@@ -410,7 +410,7 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
 bool fwd_dense(Forward *f, char *err);
 int fwd_engram_fd(const Forward *f, const Weights *w);
 size_t fwd_engram_layers(const Weights *w, int n_layers);
-bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, char *err);
+bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err);
 bool fwd_gates(Forward *f, const Weights *w, char *err);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);
 bool fwd_oa_tables(Forward *f, char *err);

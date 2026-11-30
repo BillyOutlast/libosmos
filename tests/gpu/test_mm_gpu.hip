@@ -590,13 +590,17 @@ int main() {
   CHECK(!mm_run(13, nullptr, 24, 256, nullptr, 1, nullptr, 24, nullptr));   // rows not 16s
   CHECK(!mm_run(13, nullptr, 32, 256, nullptr, MM_MAX_TOKENS + 1, nullptr, 32, nullptr));  // too many tokens
   std::printf("  refusals: F32 and BF16 (the matvec's), rows not a multiple of 16, %d tokens\n", MM_MAX_TOKENS + 1);
-  // mm_group: Q8_0 odd width (192 cols: Hy4 k_b) and slabs < W (512 cols: Hy4 v_b) bit-exact vs mm_tokens
-  {
+  // mm_group: Q8_0 odd width (192 cols: Hy4 k_b) and slabs < W (512 cols: Hy4 v_b) bit-exact vs mm_tokens; MXFP8's
+  // the same (group_gemm's too: GroupPlan's kGemm), its blocks' E8M0 scales near 1
+  for (const uint32_t type : {8u, 43u}) {
+    const uint32_t bsz = type == 8u ? 34u : 33u;
     for (uint32_t cols : {192u, 512u}) {
       const uint32_t rows = cols == 192u ? 512u : 128u, nmat = 4u, ntok = 160u;
-      const uint64_t mat = (uint64_t) rows * (cols / 32u * 34u);
+      const uint64_t mat = (uint64_t) rows * (cols / 32u * bsz);
       std::vector<uint8_t> wh(nmat * mat);
-      for (size_t i = 0; i < wh.size(); i++) wh[i] = (uint8_t) ((i * 73u + 19u) & 0x3bu);
+      for (size_t i = 0; i < wh.size(); i++) wh[i] = (uint8_t) ((i * 73u + 19u) & 0x3bu);  // (no E4M3 NaN: 0x7f)
+      if (type == 43u)
+        for (size_t b = 0; b < wh.size(); b += bsz) wh[b] = (uint8_t) (122u + b / bsz % 9u);  // 2^-5 .. 2^3
       std::vector<float> xh((size_t) nmat * ntok * cols);
       for (float& v : xh) v = uniform();
       uint8_t* wd = nullptr;
@@ -626,9 +630,9 @@ int main() {
         CHECK(hipMemcpy(dcnt, hcnt.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
               hipMemcpy(dxo, hxo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
               hipMemcpy(dyo, hyo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
-        CHECK(mm_group(8, dw, dcnt, nmat, nt, rows, cols, x16g, dxo, cols, yg, dyo, rows, nullptr));
+        CHECK(mm_group(type, dw, dcnt, nmat, nt, rows, cols, x16g, dxo, cols, yg, dyo, rows, nullptr));
         for (uint32_t m = 0; m < nmat; m++) {
-          CHECK(mm_tokens(8, hw[m], rows, yr, rows, nullptr, 0, nullptr, 0, cols, xd + (size_t) m * ntok * cols, cols,
+          CHECK(mm_tokens(type, hw[m], rows, yr, rows, nullptr, 0, nullptr, 0, cols, xd + (size_t) m * ntok * cols, cols,
                           nt, x16r, ovf, false, nullptr));
           const std::vector<float> got = host_of(yg + (size_t) hyo[m], (size_t) nt * rows),
                                    want = host_of(yr, (size_t) nt * rows);
@@ -640,7 +644,8 @@ int main() {
             hipFree(ovf) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dcnt) == hipSuccess &&
             hipFree(dxo) == hipSuccess && hipFree(dyo) == hipSuccess);
     }
-    std::printf("  mm_group Q8_0 odd (192 cols) and slabs < W (512 cols): bit-exact vs mm_tokens at 1..160 tokens\n");
+    std::printf("  mm_group %s odd (192 cols) and slabs < W (512 cols): bit-exact vs mm_tokens at 1..160 tokens\n",
+                type == 8u ? "Q8_0" : "MXFP8");
   }
   attn_x16();
   bf16_case();

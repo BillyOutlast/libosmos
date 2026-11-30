@@ -1,4 +1,5 @@
 #define _GNU_SOURCE /* MADV_HUGEPAGE, MADV_POPULATE_WRITE */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -24,7 +25,7 @@ struct HostSlots
 static void *alloc(uint64_t bytes, void *ctx) { return arena_alloc(((HostSlots *)ctx)->arena, bytes); }
 static void release(void *dev, void *ctx) { (void)arena_free(((HostSlots *)ctx)->arena, dev); }
 
-HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, char err[OSMOS_ERR])
+HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, char err[OSMOS_ERR])
 {
   const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE), grain = page > ARENA_GRAIN ? page : ARENA_GRAIN;
   HostSlots *h = calloc(1, sizeof *h);
@@ -37,11 +38,12 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, char err[OSMOS_ERR]
     free(h);
     return NULL;
   }
-  /* 2 MiB-aligned THP backing for multi-MiB host slot regions: cuts IOMMU page-table walks by 512x when the NPU reads
-     weights via SVA beside the GPU (measured -4% drag on 4 KiB pages) */
+  /* 2 MiB-aligned THP backing for multi-MiB host slot regions, asked for only when the NPU reads them (huge_pages: its
+     SVA walks the IOMMU's tables, 512x fewer on 2 MiB pages; measured -4% drag on 4 KiB): without it the GPU alone
+     reads them, and the plain populated mapping below stays the default */
   const uint64_t huge = 2ull << 20;
   void *m = MAP_FAILED;
-  if (h->bytes >= huge)
+  if (huge_pages && h->bytes >= huge)
   {
     void *raw = mmap(NULL, h->bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw != MAP_FAILED)
@@ -58,10 +60,19 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, char err[OSMOS_ERR]
 #ifdef MADV_HUGEPAGE
       (void)madvise(m, h->bytes, MADV_HUGEPAGE);
 #endif
-      bool populated = false;
+      bool populated = false, refused = false;
 #ifdef MADV_POPULATE_WRITE
       populated = madvise(m, h->bytes, MADV_POPULATE_WRITE) == 0;
+      refused = !populated && errno != EINVAL; /* (EINVAL: a kernel before 5.14, touched below; else out of memory) */
 #endif
+      if (refused)
+      {
+        munmap(m, h->bytes);
+        osmos_fail(err, "host slots: %llu bytes could not be populated", (unsigned long long)h->bytes);
+        ledger_unreserve(l, h->bytes);
+        free(h);
+        return NULL;
+      }
       if (!populated)
       {
         volatile uint8_t *p = (volatile uint8_t *)m;

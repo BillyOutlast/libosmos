@@ -1576,10 +1576,10 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_max_kernel(const float* 
   const uint32_t per = (n + kPickSplit - 1) / kPickSplit;
   const uint32_t lo = b * per, hi = lo + per < n ? lo + per : n;
   float bv = -INFINITY;
-  int bi = kPickNone;
+  int bi = 0;  // (dfly_pick_kernel's: a NaN never taken, a row of -inf (or NaN) picks 0 - the lowest index of the ties)
   for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
     const float v = row[i];
-    if (bi == kPickNone || v > bv) bv = v, bi = (int) i;
+    if (v > bv) bv = v, bi = (int) i;
   }
   const int best = block_argmax<kPickBlock>(&bv, bi, lds, ldi);
   if (!threadIdx.x) pv[(uint64_t) r * kPickSplit + b] = bv, pi[(uint64_t) r * kPickSplit + b] = best;

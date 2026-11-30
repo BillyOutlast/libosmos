@@ -17,8 +17,8 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
 {
   memset(out, 0, sizeof *out);
   char perr[OSMOS_ERR] = "";
-  if (!(out->slots = host_slots_create(l, p->room + 2 * p->largest, perr)) ||
-      !(out->stream = host_slots_create(l, p->stream_room + 2 * p->largest, perr)))
+  if (!(out->slots = host_slots_create(l, p->room + 2 * p->largest, p->huge_pages, perr)) ||
+      !(out->stream = host_slots_create(l, p->stream_room + 2 * p->largest, p->huge_pages, perr)))
   {
     osmos_fail(err, "the experts' memory refused: %s", perr);
     return experts_destroy(out), false;

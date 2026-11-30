@@ -84,7 +84,7 @@ static void test_thp_host_slots() {
   OsmosLedger* l = ledger_create(0, err);
   CHECK(l);
   const uint64_t bytes = 8ull << 20;
-  HostSlots* hs = host_slots_create(l, bytes, err);
+  HostSlots* hs = host_slots_create(l, bytes, true, err);
   CHECK(hs);
   void* base = host_slots_base(hs);
   CHECK(((uintptr_t) base & ((2ull << 20) - 1)) == 0);
@@ -120,7 +120,7 @@ static void test_npu_driver_and_kernels(const char* dir) {
 
   // Allocate weights in 2 MiB THP HostSlots (same path as real expert cache)
   const uint64_t hs_bytes = 8ull << 20;
-  HostSlots* hs = host_slots_create(l, hs_bytes, err);
+  HostSlots* hs = host_slots_create(l, hs_bytes, true, err);
   CHECK(hs && npu_region(n, host_slots_base(hs), host_slots_bytes(hs), err));
   uint8_t* hbase = (uint8_t*) host_slots_base(hs);
   uint8_t* w_g = hbase;

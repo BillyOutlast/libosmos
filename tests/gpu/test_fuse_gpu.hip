@@ -384,6 +384,8 @@ static void hy4_fused() {
   std::vector<float> lg((size_t) R * V);
   for (float& v : lg) v = uniform() * 4.0f;
   lg[100] = lg[50000] = 12.5f;  // exact tie -> must pick 100
+  lg[V] = lg[V + 7] = lg[V + 70000] = NAN;  // row 1: NaNs (one a block's first) never taken, as dfly_pick_kernel
+  for (uint32_t i = 0; i < V; i++) lg[2 * V + i] = -INFINITY;  // row 2: every logit -inf -> 0, as dfly_pick_kernel
   float *dlg = dev(lg), *p_ref, *p_one, *p_many;
   int32_t *id_ref, *id_one, *id_many;
   void* scr;
@@ -398,8 +400,9 @@ static void hy4_fused() {
   const auto ir = host(id_ref, R), io = host(id_one, R), im = host(id_many, R);
   const auto pr = host(p_ref, R), po = host(p_one, R), pm = host(p_many, R);
   CHECK(io == im && std::memcmp(po.data(), pm.data(), R * 4) == 0);  // 1 row == 6 rows bit-exact
-  CHECK(im[0] == 100);
-  for (uint32_t r = 0; r < R; r++) CHECK(im[r] == ir[r] && std::fabs(pm[r] - pr[r]) <= 1e-6f);
+  CHECK(im[0] == 100 && im[1] != 0 && im[1] != 7 && im[1] != 70000 && im[2] == 0);
+  for (uint32_t r = 0; r < R; r++)  // (rows 1 and 2's p NaN, as the reference's: their ids alone compared)
+    CHECK(im[r] == ir[r] && (r == 1 || r == 2 || std::fabs(pm[r] - pr[r]) <= 1e-6f));
   for (void* p : {(void*) dlg, (void*) p_ref, (void*) p_one, (void*) p_many, (void*) id_ref, (void*) id_one,
                   (void*) id_many, scr})
     CHECK(hipFree(p) == hipSuccess);

@@ -162,7 +162,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
                    (mtp ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) + f->bufs.bytes;
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
-  if (!q4x_experts(f, budget, err) ||
+  if (!q4x_experts(f, budget, o->npu != NULL, err) ||
       !q4x_room_left(f, "the forward", err) || (o->npu && !q4x_npu_make(f, o->npu, o->npu_share, err))) /* (whole) */
     return q4x_forward_destroy(f), NULL;
   return f;

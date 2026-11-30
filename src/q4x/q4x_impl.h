@@ -277,7 +277,7 @@ bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tok
 
 /* hip_q4x_resident.c's, for hip_q4x_make.c */
 bool q4x_buffers(Q4xForward *f, char *err);
-bool q4x_experts(Q4xForward *f, uint64_t budget, char *err);
+bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err);
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev);
 bool q4x_mtp_buffers(Q4xForward *f, char *err);
 bool q4x_ple_stream(Q4xForward *f, char *err);
