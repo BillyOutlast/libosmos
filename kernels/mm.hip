@@ -177,11 +177,10 @@ uint32_t col_tiles(uint32_t n) {
   return want < (uint32_t) Tuned<T>::kMaxCt ? want : (uint32_t) Tuned<T>::kMaxCt;
 }
 
-template <quant::Type T, int CT>
+template <quant::Type T, int CT, class S = typename Tuned<T>::S>
 bool group_ct(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
               uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
               uint32_t ys, hipStream_t s) {
-  using S = typename Tuned<T>::S;
   const uint32_t z = (max_cnt + mm::kTile * CT - 1) / (mm::kTile * CT);
   mm::group_kernel<T, S, CT><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t* const*) w, cnt, cols, (const _Float16*) x16, xoff, xts, y, yoff, ys);
@@ -194,28 +193,27 @@ bool group_ct(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t
 // types none (twice a lane's grid lookups). the types not listed: group_ct's
 template <quant::Type T>
 struct GroupPlan {
-  static constexpr bool kRm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_XS || T == quant::kQ2_K || T == quant::kQ3_K;
+  static constexpr bool kRm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_XS || T == quant::kQ2_K;
   static constexpr bool kGemm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_NL || T == quant::kQ4_0 || T == quant::kQ2_0 || T == quant::kNVFP4 ||
-                                T == quant::kIQ3_XXS || T == quant::kQ2_K || T == quant::kQ3_K || T == quant::kIQ2_S || T == quant::kIQ1_S;
+                                T == quant::kIQ3_XXS || T == quant::kQ2_K || T == quant::kQ3_K || T == quant::kIQ2_S || T == quant::kIQ1_S ||
+                                T == quant::kMXFP8 || T == quant::kQ8_0;
 };
 constexpr int kGroupRm = 2, kGroupGemmRm = 2, kGroupGemmRn = 2, kGroupGemmWr = 2, kGroupGemmWc = 4;
 
-template <quant::Type T, int CT>
+template <quant::Type T, int CT, class S = typename Tuned<T>::S>
 bool group_rm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
               uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
               uint32_t ys, hipStream_t s) {
-  using S = typename Tuned<T>::S;
   const uint32_t z = (max_cnt + mm::kTile * CT - 1) / (mm::kTile * CT);
   mm::group_rm_kernel<T, S, CT, kGroupRm><<<dim3(rows / (mm::kTile * kGroupRm), n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t* const*) w, cnt, cols, (const _Float16*) x16, xoff, xts, y, yoff, ys);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T>
+template <quant::Type T, class S = typename Tuned<T>::S>
 bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
                 uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                 uint32_t ys, hipStream_t s) {
-  using S = typename Tuned<T>::S;
   constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
   mm::group_gemm_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
       <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
@@ -267,12 +265,30 @@ bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint
                   uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                   uint32_t ys, hipStream_t s) {
   using S = typename Tuned<T>::S;
-  if (rows % mm::kTile || cols % quant::Block<T>::values || cols % S::kSlab || xts < cols || xts % mm::kTile ||
-      !max_cnt || max_cnt > MM_MAX_TOKENS)
+  if (rows % mm::kTile || cols % quant::Block<T>::values || xts < cols || xts % mm::kTile || !max_cnt ||
+      max_cnt > MM_MAX_TOKENS)
     return false;
+  if (odd<T>(cols)) {
+    using OS = typename Odd<T>::S;
+    if (cols % OS::kSlab) return false;
+    switch (col_tiles<T>(max_cnt)) {
+      case 1: return group_ct<T, 1, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      case 2: return group_ct<T, 2, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      case 4:
+        if constexpr (T == quant::kQ8_0)
+          if (rows % (mm::kTile * kGroupRm) == 0)
+            return group_rm<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+        return group_ct<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      default:
+        return group_ct<T, Tuned<T>::kMaxCt, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    }
+  }
+  if (cols % S::kSlab) return false;
   constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
   const bool rm = GroupPlan<T>::kRm && rows % (mm::kTile * kGroupRm) == 0;
-  const bool gemm = GroupPlan<T>::kGemm && rows % gemm_rows == 0 && cols / S::kSlab >= (uint32_t) S::kWaves;
+  const bool gemm = GroupPlan<T>::kGemm && rows % gemm_rows == 0;
+  if constexpr (GroupPlan<T>::kGemm)
+    if (gemm && max_cnt > 4 * mm::kTile) return group_gemm<T>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
   switch (col_tiles<T>(max_cnt)) {
     case 1:
 #if defined(__HIP__)
@@ -288,8 +304,6 @@ bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint
         if (rm) return group_rm<T, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
       return group_ct<T, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
     default:
-      if constexpr (GroupPlan<T>::kGemm)
-        if (gemm) return group_gemm<T>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
       return group_ct<T, Tuned<T>::kMaxCt>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
   }
 }

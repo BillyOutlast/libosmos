@@ -98,7 +98,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return osmos_fail(err, "rope_stages: not from:factor,... (at most %d, each a 32-bit integer)", LFM3_MAX_STAGES),
            e_destroy(e), NULL;
   const Lfm3Options ho = {steps,  o->max_ctx, LFM3_LOGIT_ROWS, LFM3_HEAD_Q8_0, m->lsa, 0, o->rope_stages ? stages : NULL,
-                          n_stages, 0, 0, e->df, ledger};
+                          n_stages, 0, 0, e->df, ledger, o->npu, o->npu_share};
   if (!(e->f = lfm3_forward_create(m->w, &ho, err)))
     return e_destroy(e), NULL;
   return e;
@@ -167,7 +167,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_lfm3 = {
     "lfm3",
-    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES, /* its options (engine_impl.h) */
+    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,       e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,       s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,

@@ -1,6 +1,7 @@
 #include <string.h>
 
 #include "osmos/gpu/mm.h"
+#include "osmos/run/gpu.h"
 #include "q4x_impl.h"
 #include "osmos/run/draft.h"
 #include "osmos/err.h"
@@ -106,10 +107,10 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
       q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true) &&
       copy(m->hin, b->h, (uint64_t)n * hc * D * F) && /* the residual the head mixer read: the next draft's h */
       q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, n <= MM_MAX_TOKENS) && /* the head mixer's x16 */
-      q4x_top(m->logits, dv, n, dv, m->top_id, m->top_p, NULL) &&
+      q4x_top_fast(m->logits, dv, n, dv, m->top_id, m->top_p, m->top_part, NULL) &&
       hipMemcpyAsync(m->pin_id, m->top_id, n * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
       hipMemcpyAsync(m->pin_p, m->top_p, n * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess && q4x_overflow_read(f) &&
-      hipStreamSynchronize(NULL) == hipSuccess;
+      gpu_stream_wait(f->wait_ev, NULL, true);
   memcpy(id, m->pin_id, n * 4), memcpy(prob, m->pin_p, n * 4);
   return ok && q4x_overflow_ok(f, NULL);
 }

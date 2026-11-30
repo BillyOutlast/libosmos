@@ -16,7 +16,7 @@ bool drafter_mat(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *
   return *held;
 }
 
-static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes, int b)
+static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes, int b, bool held_in)
 {
   const Geometry *g = d->f->g;
   const uint32_t T = DRAFTER_BLOCK, D = g->n_embd, H = g->n_heads, HD = g->head_dim, RD = g->rope_dim;
@@ -24,7 +24,7 @@ static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes
   const uint32_t W = (uint32_t)g->window;
   const uint64_t rb = kv_row_bytes(KV_FP8, HD);
   const float *fr = d->f->freqs_win;
-  bool held_in = false, held_qb = false, held_ob = false;
+  bool held_qb = false, held_ob = false;
   bool ok = drafter_mat(d, DRAFTER_Q8_0, k->wq_a, QL, d->qa, k->wkv, HD, d->kv, D, d->x, n, &held_in) &&
             ops_rms(d->qa, QL, QL, k->q_norm, g->rms_eps, n, d->qa, QL, NULL) &&
             drafter_mat(d, DRAFTER_Q8_0, k->wq_b, H * HD, d->q, NULL, 0, NULL, QL, d->qa, n, &held_qb) &&
@@ -58,13 +58,21 @@ static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes
 
 /* the routed experts (DRAFTER_TOPK a row: grouped via route_tok + q8_experts where q8 takes them, reading each active
    expert once per chunk across all lanes' blocks instead of P independent matvecs; else mv_group) and the shared one */
-static bool moe(Drafter *d, const DBlock *k, uint32_t lanes)
+static bool moe(Drafter *d, const DBlock *k, uint32_t lanes, bool held_sh)
 {
   const Geometry *g = d->f->g;
   const uint32_t T = lanes * DRAFTER_BLOCK, D = g->n_embd, FF = g->expert_ff, P = lanes * DRAFTER_PAIRS,
                  K = DRAFTER_TOPK, LP = DRAFTER_LANE_PAIRS;
   const uint32_t ptr = sizeof(void *) / sizeof(float);
-  bool ok = mv_strided(DRAFTER_BF16, k->gate, DRAFTER_EXPERTS, D, d->xf, D, T, d->logits, DRAFTER_EXPERTS, NULL) &&
+  /* shared expert first (consumes FFN pre-norm's x16 when held_sh, fuses swiglu + x16 for sh2, and its output d->sye
+     is folded into the routed experts' gather-sum via ops_gather_sum_add) */
+  const bool dn_x16 = T <= MM_MAX_TOKENS && mm_known(DRAFTER_Q8_0) && mm_fits(DRAFTER_Q8_0, D, FF);
+  bool held_dn = dn_x16;
+  bool ok = drafter_mat(d, DRAFTER_Q8_0, k->sh1, FF, d->sga, k->sh3, FF, d->sup, D, d->xf, T, &held_sh) &&
+            (dn_x16 ? ops_swiglu_x16(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, NULL, d->x16, d->overflow, NULL)
+                    : ops_swiglu(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, d->shh, NULL)) &&
+            drafter_mat(d, DRAFTER_Q8_0, k->sh2, D, d->sye, NULL, 0, NULL, FF, d->shh, T, &held_dn) &&
+            mv_strided(DRAFTER_BF16, k->gate, DRAFTER_EXPERTS, D, d->xf, D, T, d->logits, DRAFTER_EXPERTS, NULL) &&
             ops_router(d->logits, k->gate_bias, DRAFTER_EXPERTS, K, g->expert_scale, T, d->ridx, d->rw, NULL);
   if (ok && q8_takes(d->ex_type) && q8_enabled() && D % 32 == 0 && FF % 32 == 0)
   {
@@ -75,25 +83,17 @@ static bool moe(Drafter *d, const DBlock *k, uint32_t lanes)
                           .d = D, .ff = FF, .x = d->xf, .x_rows = T, .xq = d->q_x, .xqd = d->q_xd,
                           .scale = d->q_wsel, .lim = DRAFTER_SWIGLU_LIMIT, .h = d->hh, .h_rows = P,
                           .hq = d->q_h, .hqd = d->q_hd, .y = d->ye};
-    ok = route_tok(d->ridx, d->rw, T, K, DRAFTER_EXPERTS, chunk, k->ex_tab, d->q_gidx, d->q_sidx, d->q_wsel,
-                   d->q_cnt, d->q_xrow, d->tab, d->overflow, NULL) &&
-         q8_experts(&q8, NULL) && ops_gather_sum(d->moe, d->ye, d->q_sidx, K, T, D, NULL);
+    return route_tok(d->ridx, d->rw, T, K, DRAFTER_EXPERTS, chunk, k->ex_tab, d->q_gidx, d->q_sidx, d->q_wsel,
+                     d->q_cnt, d->q_xrow, d->tab, d->overflow, NULL) &&
+           q8_experts(&q8, NULL) && ops_gather_sum_add(d->moe, d->ye, d->q_sidx, K, T, D, d->sye, NULL);
   }
-  else
-  {
-    for (int r = 0; ok && r < 3; r++)
-      ok = ops_gather_rows((float *)(d->tab + (uint64_t)r * LP), (const float *)k->ex[r], d->ridx, P, ptr, NULL);
-    ok = ok && mv_group(d->ex_type, d->tab, P, FF, D, d->xf, D, K, d->ga, NULL) &&
+  for (int r = 0; ok && r < 3; r++)
+    ok = ops_gather_rows((float *)(d->tab + (uint64_t)r * LP), (const float *)k->ex[r], d->ridx, P, ptr, NULL);
+  return ok && mv_group(d->ex_type, d->tab, P, FF, D, d->xf, D, K, d->ga, NULL) &&
          mv_group(d->ex_type, d->tab + LP, P, FF, D, d->xf, D, K, d->up, NULL) &&
          ops_swiglu(d->ga, d->up, FF, DRAFTER_SWIGLU_LIMIT, d->rw, P, d->hh, NULL) &&
          mv_group(d->ex_type, d->tab + 2 * LP, P, D, FF, d->hh, FF, 1, d->ye, NULL) &&
-         ops_gather_sum(d->moe, d->ye, d->pair, K, T, D, NULL);
-  }
-  bool held_sh = false, held_dn = false;
-  return ok && drafter_mat(d, DRAFTER_Q8_0, k->sh1, FF, d->sga, k->sh3, FF, d->sup, D, d->xf, T, &held_sh) &&
-         ops_swiglu(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, d->shh, NULL) &&
-         drafter_mat(d, DRAFTER_Q8_0, k->sh2, D, d->sye, NULL, 0, NULL, FF, d->shh, T, &held_dn) &&
-         ops_add(d->moe, d->sye, (uint64_t)T * D, NULL);
+         ops_gather_sum_add(d->moe, d->ye, d->pair, K, T, D, d->sye, NULL);
 }
 
 bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err)
@@ -101,22 +101,27 @@ bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err)
   Forward *f = d->f;
   const Geometry *g = f->g;
   const uint32_t T = lanes * DRAFTER_BLOCK, D = g->n_embd, hc = g->hc; /* (the positions d->pos_q / pos_a's) */
-  bool ok = ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), D, d->ids, T, hc, d->h, NULL);
+  const bool attn_x16 = T <= MM_MAX_TOKENS && mm_known(DRAFTER_Q8_0) && mm_fits(DRAFTER_Q8_0, g->q_lora, D) &&
+                        mm_fits(DRAFTER_Q8_0, g->head_dim, D);
+  const bool sh_x16 = T <= MM_MAX_TOKENS && mm_known(DRAFTER_Q8_0) && mm_fits(DRAFTER_Q8_0, g->expert_ff, D);
+  bool ok = ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), D, d->ids, T, hc, d->h, NULL) &&
+            ops_hc_dot(d->b[0].hca_fn, d->h, hc, D, T, d->hcp, NULL);
   const float *pre = d->pre0; /* the first block's: stream 0 */
   for (int b = 0; ok && b < DRAFTER_BLOCKS; b++)
   {
     const DBlock *k = &d->b[b];
-    ok = ops_hc_dot(k->hca_fn, d->h, hc, D, T, d->hcp, NULL) &&
-         ops_hc_mix(d->hcp, k->hca_scale, k->hca_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T, d->a_pre,
-                    d->a_post, d->a_comb, NULL) &&
-         ops_hc_pre_rms(d->h, pre, hc, D, k->attn_norm, g->rms_eps, T, d->x, NULL) &&
-         attention(d, k, s, lanes, b) &&
-         ops_hc_post(d->y, d->h, d->a_post, d->a_comb, hc, D, T, d->mid, NULL) &&
-         ops_hc_dot(k->hcf_fn, d->mid, hc, D, T, d->hcp, NULL) &&
-         ops_hc_mix(d->hcp, k->hcf_scale, k->hcf_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T, d->f_pre,
-                    d->f_post, d->f_comb, NULL) &&
-         ops_hc_pre_rms(d->mid, d->a_pre, hc, D, k->ffn_norm, g->rms_eps, T, d->xf, NULL) && moe(d, k, lanes) &&
-         ops_hc_post(d->moe, d->mid, d->f_post, d->f_comb, hc, D, T, d->h, NULL);
+    ok = ops_hc_mix_pre_rms(d->hcp, k->hca_scale, k->hca_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T,
+                            d->a_pre, d->a_post, d->a_comb, d->h, pre, k->attn_norm, d->x, attn_x16 ? d->x16 : NULL,
+                            attn_x16 ? d->overflow : NULL, NULL, NULL, NULL) &&
+         attention(d, k, s, lanes, b, attn_x16) &&
+         ops_hc_post_dot(d->y, d->h, d->a_post, d->a_comb, hc, D, T, d->mid, k->hcf_fn, d->hcp, NULL) &&
+         ops_hc_mix_pre_rms(d->hcp, k->hcf_scale, k->hcf_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T,
+                            d->f_pre, d->f_post, d->f_comb, d->mid, d->a_pre, k->ffn_norm, d->xf,
+                            sh_x16 ? d->x16 : NULL, sh_x16 ? d->overflow : NULL, NULL, NULL, NULL) &&
+         moe(d, k, lanes, sh_x16) &&
+         (b + 1 < DRAFTER_BLOCKS
+              ? ops_hc_post_dot(d->moe, d->mid, d->f_post, d->f_comb, hc, D, T, d->h, d->b[b + 1].hca_fn, d->hcp, NULL)
+              : ops_hc_post(d->moe, d->mid, d->f_post, d->f_comb, hc, D, T, d->h, NULL));
     pre = d->f_pre; /* the next block's attention pre: this one's FFN mix (the trunk's lag) */
   }
   ok = ok && ops_hc_pre(d->h, d->f_pre, hc, D, T, d->xc, NULL);

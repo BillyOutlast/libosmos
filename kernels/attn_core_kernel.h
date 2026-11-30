@@ -137,9 +137,10 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   // W waves: the prompt's G RT (a row tile's heads); a split decode's as many as its (token, head) rows fill - a wave
   // without rows still holds its registers, so a decode's token runs one wave, not G (more blocks resident)
   static_assert(SPLIT || W == G * RT, "the prompt's waves its row tiles' heads");
-  // ST 16-key tiles a stage (a prompt's 4: one pair of barriers and one prefetch for 64 keys; a split decode's 1) - each
-  // tile's scores, softmax, P V and fold as before, in the same order: the stage changes no bit
-  constexpr int ST = SPLIT ? 1 : 4, kStage = kFaTile * ST, kVKey = kStage + 8;
+  // ST 16-key tiles a stage (a prompt's 2: frees 16 KB LDS for per-wave rel bias caching and halves prefetch VGPR
+  // arrays while keeping full K/V reuse across W waves; a split decode's 1) - each tile's scores, softmax, P V and
+  // fold in the exact same order: no bit changes
+  constexpr int ST = SPLIT ? 1 : 2, kStage = kFaTile * ST, kVKey = kStage + 8;
   constexpr int kNth = W * 32, kItems = (kStage * kFaHead + kNth - 1) / kNth;
   // a one-wave decode over a full layer's Q8 records: its keys straight from each lane's own record into the scores'
   // B fragments (a lane its key's, as LDS would hand them) - no K tile in LDS, so more blocks resident
@@ -147,9 +148,15 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   // a split decode at few waves holds large prefetch arrays in registers; keeping Q's f16 in LDS frees 64 VGPRs/lane
   // and eliminates scratch spills while staying well under 32 KB LDS
   constexpr bool kQLds = SPLIT && W <= 4;
+  // prompt waves duplicate Q across Wave32 halves (lanes col and 16 + col pass identical A fragments to WMMA);
+  // splitting Q halves across half=0 (g=0..3) and half=1 (g=4..7) via ds_bpermute frees 32 VGPRs/lane at zero LDS cost
+  constexpr bool kQHalf = !SPLIT && !kQLds;
+  // cache each wave's 16x16 relative-position query vectors in LDS when W <= 24 (fits in 64 KB with ST=2)
+  constexpr bool kRelLds = !SPLIT && W <= 24;
   __shared__ __attribute__((aligned(32))) _Float16 ks[kKD ? 8 : kStage * kFaRow], vt[kFaHead * kVKey];
   __shared__ __attribute__((aligned(32))) _Float16 ps[W][kFaTile * kFaKey];
   __shared__ __attribute__((aligned(32))) _Float16 qs[kQLds ? W : 1][kQLds ? kFaTile * kFaRow : 8];
+  __shared__ float rs[kRelLds ? W : 1][kRelLds ? kFaTile : 1][kRelLds ? ATTN_REL : 1];
   // a block RT row tiles of 16 tokens; a wave (row tile, query head) - every K / V tile shared by the block's waves
   const uint32_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, half = lane >> 4, col = lane % kFaTile;
   const uint32_t tb = SPLIT ? 0u : blockIdx.x * kFaTile * RT, t0 = tb + wave / G * kFaTile, kvh = blockIdx.y, H = a.heads;
@@ -160,7 +167,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   auto rtok = [&](uint32_t r) -> uint32_t { return SPLIT ? (wave * kFaTile + r) / G : t0 + r; };
   auto rhead = [&](uint32_t r) -> uint32_t { return SPLIT ? kvh * G + (wave * kFaTile + r) % G : h; };
   const bool active = !SPLIT || wave * kFaTile < n_tok * G;
-  fa_h16 qa[kQLds ? 1 : kFaHead / kFaTile];
+  fa_h16 qa[kQLds ? 1 : (kQHalf ? (kFaHead / kFaTile / 2) : (kFaHead / kFaTile))];
   {
     const uint32_t t = rtok(col);
     const float* qr = q + ((uint64_t) t * H + rhead(col)) * kFaHead;
@@ -172,9 +179,22 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
           *(fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile) = qg;
         }
       }
+    } else if constexpr (kQHalf) {
+      constexpr int kHalfG = kFaHead / kFaTile / 2;
+      const int g0 = (int) half * kHalfG;
+      for (int gi = 0; gi < kHalfG; gi++) {
+        const int g = g0 + gi;
+        for (int e = 0; e < kFaTile; e++) qa[gi][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
+      }
     } else {
       for (int g = 0; g < kFaHead / kFaTile; g++)
         for (int e = 0; e < kFaTile; e++) qa[g][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
+    }
+    if constexpr (kRelLds) {
+      if (active && rel) {
+        const float* rr = rel + ((uint64_t) t * H + rhead(col)) * a.d_rel;
+        for (uint32_t r = half; r < ATTN_REL; r += 2) rs[wave][col][r] = t < n_tok ? rr[r] : 0.0f;
+      }
     }
   }
   // the running softmax: the sink a logit of its own, its value zero (gm, gl, go); the unit's from nothing (m, l, o)
@@ -304,7 +324,18 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       fa_h16 qg;
       if constexpr (kQLds)
         qg = *(const fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile);
-      else
+      else if constexpr (kQHalf) {
+        constexpr int kHalfG = kFaHead / kFaTile / 2;
+        const uint32_t src_lane = (g < kHalfG ? 0u : 16u) + col;
+        union {
+          fa_h16 h;
+          uint32_t u[8];
+        } src, dst;
+        src.h = qa[g % kHalfG];
+#pragma unroll
+        for (int w = 0; w < 8; w++) dst.u[w] = __shfl(src.u[w], (int) src_lane, 32);
+        qg = dst.h;
+      } else
         qg = qa[g];
       sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qg, kb16, sacc);
     }
@@ -321,7 +352,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         const uint32_t dist = qi - key;
         s = sacc[j] * a.scaling;
         if (dist < a.extent) {
-          const float* rr = rel + ((uint64_t) t * H + rhead(2 * j + half)) * a.d_rel;
+          const float* rr = kRelLds ? rs[wave][2 * j + half] : rel + ((uint64_t) t * H + rhead(2 * j + half)) * a.d_rel;
           float b = 0;
 #pragma unroll  // (attn_core_create's ATTN_REL: the 16 terms' loads in flight together, the sum in their order)
           for (uint32_t r = 0; r < ATTN_REL; r++) b += rr[r] * rel_proj[(uint64_t) r * a.extent + dist];

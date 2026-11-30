@@ -105,6 +105,8 @@ typedef struct Lfm3Options
                                      step's, its rings each sequence's; NULL none */
   struct OsmosLedger *ledger;     /* every allocation of the forward and its sequences counted in it; borrowed, outlives
                                      the forward; NULL counts nothing */
+  const char *npu;                /* optional XDNA 2 dense Q8_0 kernels directory (q8-dense-gu/), or NULL */
+  float npu_share;                /* reserved (dense Q8_0 uses the kernel's static column partition) */
 } Lfm3Options;
 /* under LSA_READ_MAX positions a sparse read is every key: the dense attention's */
 #define LFM3_LSA_SPARSE_FROM LSA_READ_MAX
@@ -115,6 +117,7 @@ bool lfm3_stages_parse(const char *c, Lfm3Stage t[LFM3_MAX_STAGES], uint32_t *n)
    step keeps logits of at most (0: max_tokens) */
 Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, char err[OSMOS_ERR]);
 void lfm3_forward_destroy(Lfm3Forward *f);
+void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us);
 
 Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR]);
 void lfm3_seq_destroy(Lfm3Seq *s);

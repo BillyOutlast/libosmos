@@ -194,6 +194,103 @@ int main() {
     CHECK(ops_draw_uniform(42, 7) != ops_draw_uniform(43, 7) && ops_draw_uniform(42, 7) != ops_draw_uniform(42, 8));
     std::printf("  the uniform: a function of (seed, position), in [0, 1), mean %.4f over 10,000 positions\n", mean / 10000);
   }
+  // ops_sample_batch: bit-exact with ops_sample across vocabs, strides, top_k, top_p=1, multi-row; matches double
+  // reference for top_p < 1; NaN/+inf per-row -1; refusals
+  {
+    constexpr uint32_t kMaxRows = 9;
+    void* scr = nullptr;
+    int32_t* dbatch = nullptr;
+    const uint64_t sbytes = ops_sample_scratch(kMaxRows);
+    CHECK(sbytes > 0 && hipMalloc(&scr, sbytes) == hipSuccess && hipMalloc(&dbatch, kMaxRows * 4) == hipSuccess);
+    int exact = 0, topp_judged = 0;
+    for (uint32_t n : {5u, 300u, 4096u, 128000u, 200064u, 248320u}) {
+      const uint32_t stride = n + 32;  // non-trivial row stride
+      const uint32_t rows = n <= 4096 ? 9u : 6u;
+      std::vector<float> x((size_t) rows * stride, 0.0f);
+      for (uint32_t r = 0; r < rows; r++) {
+        const double spread = 1.0 + 2.5 * (r % 4);
+        for (uint32_t i = 0; i < n; i++) x[(size_t) r * stride + i] = (float) (spread * gauss());
+        if (n >= 100 && r == 1) {  // inject -0.0f and exact ties
+          x[(size_t) r * stride + 10] = -0.0f;
+          x[(size_t) r * stride + 11] = 0.0f;
+          x[(size_t) r * stride + 12] = x[(size_t) r * stride + 5];
+        }
+      }
+      float* dx = nullptr;
+      CHECK(hipMalloc(&dx, x.size() * 4) == hipSuccess &&
+            hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      std::vector<float> u(rows);
+      std::vector<int32_t> got(rows), got2(rows);
+      // top_p = 1.0: bit-exact match with single-row ops_sample for every T and top_k
+      for (float T : {0.1f, 0.7f, 1.0f, 1.5f})
+        for (uint32_t top_k : {0u, 1u, 20u, 50u}) {
+          for (uint32_t r = 0; r < rows; r++) u[r] = (float) unit();
+          CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, u.data(), dbatch, scr, nullptr));
+          CHECK(hipMemcpy(got.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, u.data(), dbatch, scr, nullptr));
+          CHECK(hipMemcpy(got2.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          for (uint32_t r = 0; r < rows; r++) {
+            const int32_t one = draw(dx + (size_t) r * stride, n, T, 1.0f, top_k, u[r], dout);
+            if (got[r] != one || got2[r] != got[r])
+              std::fprintf(stderr, "  batch mismatch n=%u r=%u T=%g k=%u u=%.7f: batch=%d repeat=%d one=%d\n", n, r,
+                           T, top_k, u[r], got[r], got2[r], one);
+            CHECK(got[r] == one && got2[r] == got[r]);
+            exact++;
+          }
+        }
+      // top_p < 1.0: deterministic and matches double reference
+      for (float T : {0.6f, 1.0f})
+        for (float top_p : {0.05f, 0.5f, 0.9f, 0.95f})
+          for (uint32_t top_k : {0u, 50u}) {
+            for (uint32_t r = 0; r < rows; r++) u[r] = (float) unit();
+            CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, u.data(), dbatch, scr, nullptr));
+            CHECK(hipMemcpy(got.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, u.data(), dbatch, scr, nullptr));
+            CHECK(hipMemcpy(got2.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+            for (uint32_t r = 0; r < rows; r++) {
+              CHECK(got[r] >= 0 && (uint32_t) got[r] < n && got[r] == got2[r]);
+              std::vector<float> rowv(x.begin() + (size_t) r * stride, x.begin() + (size_t) r * stride + n);
+              const int32_t want = reference(rowv, T, top_p, top_k, u[r], 1e-6);
+              if (want != -2) {
+                if (got[r] != want)
+                  std::fprintf(stderr, "  batch top_p mismatch n=%u r=%u T=%g p=%g k=%u u=%.7f: got=%d want=%d\n", n,
+                               r, T, top_p, top_k, u[r], got[r], want);
+                CHECK(got[r] == want);
+                topp_judged++;
+              }
+            }
+          }
+      CHECK(hipFree(dx) == hipSuccess);
+    }
+    // per-row NaN/+inf in a multi-row batch: bad row gets -1, good rows still draw their exact tokens
+    {
+      constexpr uint32_t n = 128000, rows = 3;
+      std::vector<float> x((size_t) rows * n, 0.25f);
+      x[0 * n + 42] = 5.0f;
+      x[1 * n + 9999] = NAN;
+      x[2 * n + 100] = 4.0f;
+      float* dx = nullptr;
+      CHECK(hipMalloc(&dx, x.size() * 4) == hipSuccess &&
+            hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      const float u[rows] = {0.3f, 0.5f, 0.7f};
+      int32_t got[rows] = {};
+      CHECK(ops_sample_batch(dx, n, rows, n, 0.1f, 1.0f, 50, u, dbatch, scr, nullptr));
+      CHECK(hipMemcpy(got, dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(got[0] == draw(dx, n, 0.1f, 1.0f, 50, u[0], dout));
+      CHECK(got[1] == -1);
+      CHECK(got[2] == draw(dx + 2 * n, n, 0.1f, 1.0f, 50, u[2], dout));
+      // refusals
+      const float ubad[rows] = {0.3f, 1.0f, 0.7f};
+      CHECK(!ops_sample_batch(dx, n, 0, n, 1.0f, 1.0f, 0, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n - 1, 1.0f, 1.0f, 0, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, ubad, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, u, dbatch, nullptr, nullptr));
+      CHECK(hipFree(dx) == hipSuccess);
+    }
+    CHECK(hipFree(scr) == hipSuccess && hipFree(dbatch) == hipSuccess);
+    std::printf("  ops_sample_batch: %d bit-exact draws vs ops_sample, %d top_p draws vs double ref, NaN/refusals ok\n",
+                exact, topp_judged);
+  }
   CHECK(hipFree(dout) == hipSuccess);
   std::printf("[test_sample_gpu] ok\n");
   return 0;

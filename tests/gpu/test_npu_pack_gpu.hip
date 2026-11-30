@@ -17,6 +17,7 @@
 
 extern "C" {
 #include "osmos/gpu/npu_pack.h"
+#include "osmos/npu/npu.h"
 }
 
 #define CHECK(x)                                                                 \
@@ -184,18 +185,202 @@ static void select_case(uint32_t want) {
   (void) hipFree(dxg), (void) hipFree(dyg), (void) hipFree(dxd), (void) hipFree(dyd), (void) hipFree(dn);
 }
 
+static void owns_case() {
+  const uint32_t Es[] = {128, 512};
+  const float shares[] = {0.0f, 0.05f, 0.10f, 0.15f, 0.25f, 0.50f, 0.75f, 1.0f};
+  for (uint32_t E : Es) {
+    for (float sh : shares) {
+      const uint32_t k = npu_expert_count(E, sh);
+      uint32_t got = 0;
+      int32_t prev = -1;
+      uint32_t max_gap = 0;
+      for (uint32_t e = 0; e < E; e++) {
+        if (npu_owns_expert(e, E, sh)) {
+          got++;
+          if (prev >= 0 && e - (uint32_t) prev > max_gap) max_gap = e - (uint32_t) prev;
+          prev = (int32_t) e;
+        }
+      }
+      CHECK(got == k);
+      CHECK(!npu_owns_expert(E, E, sh) && !npu_owns_expert(E + 10, E, sh));
+      if (k >= 2) CHECK(max_gap <= (E + k - 1) / k);
+    }
+  }
+  std::printf("owns: static Bresenham expert assignment exact across E=128,512\n");
+}
+
+static void copy_tail_case(uint32_t cols, bool dual) {
+  const uint32_t rows_list[] = {1, 7, 63, 127};
+  const uint32_t n_cp = 4, dst_rows = 400;
+  const uint32_t dst_off[4] = {3, 40, 120, 260};
+  const float sentinel = -777.5f;
+  std::vector<float> s0((size_t) n_cp * NPU_TOKENS * cols), s1(s0.size());
+  for (size_t i = 0; i < s0.size(); i++) s0[i] = uniform() * 5.0f, s1[i] = uniform() * 5.0f;
+  std::vector<float> d0((size_t) dst_rows * cols, sentinel), d1((size_t) dst_rows * cols, sentinel);
+  float *ds0 = dev_of(s0), *ds1 = dev_of(s1), *dd0 = dev_of(d0), *dd1 = dev_of(d1);
+  std::vector<NpuTailCopy> cp(n_cp);
+  for (uint32_t i = 0; i < n_cp; i++) {
+    cp[i] = NpuTailCopy{ds0 + (size_t) i * NPU_TOKENS * cols,
+                        dual ? ds1 + (size_t) i * NPU_TOKENS * cols : nullptr,
+                        dd0 + (size_t) dst_off[i] * cols,
+                        dual ? dd1 + (size_t) dst_off[i] * cols : nullptr,
+                        rows_list[i]};
+  }
+  NpuTailCopy* dcp = dev_of(cp);
+  CHECK(npu_copy_tail(dcp, n_cp, cols, nullptr) && hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> g0 = host_of(dd0, d0.size()), g1 = host_of(dd1, d1.size());
+  std::vector<float> want0 = d0, want1 = d1;
+  for (uint32_t i = 0; i < n_cp; i++) {
+    std::memcpy(&want0[(size_t) dst_off[i] * cols], &s0[(size_t) i * NPU_TOKENS * cols], (size_t) rows_list[i] * cols * 4);
+    if (dual)
+      std::memcpy(&want1[(size_t) dst_off[i] * cols], &s1[(size_t) i * NPU_TOKENS * cols], (size_t) rows_list[i] * cols * 4);
+  }
+  for (size_t i = 0; i < g0.size(); i++) CHECK(bits(g0[i]) == bits(want0[i]) && bits(g1[i]) == bits(want1[i]));
+  std::printf("copy_tail cols=%u dual=%d: exact rows copied, sentinels untouched\n", cols, (int) dual);
+  (void) hipFree(ds0), (void) hipFree(ds1), (void) hipFree(dd0), (void) hipFree(dd1), (void) hipFree(dcp);
+}
+
+static void select_static_case() {
+  // Simulate Q4x expert tables across all 4 runs (counts 1..128), with empty experts and multi-part experts
+  const uint32_t n_exp = 64, D = 64, ff = 32, pad_parts = 32;
+  const float share = 0.25f;
+  const uint32_t k = npu_expert_count(n_exp, share);
+  std::vector<uint32_t> e_cnt(n_exp, 0);
+  for (uint32_t e = 0; e < n_exp; e++) {
+    if (e % 7 == 0) e_cnt[e] = 0;         // empty expert (off[e] == off[e+1])
+    else if (e % 5 == 0) e_cnt[e] = 275;  // 2 full 128 + 1 partial 19
+    else if (e % 3 == 0) e_cnt[e] = 128;  // 1 exact full 128
+    else e_cnt[e] = 1 + (e * 17) % 127;   // 1 partial < 128
+  }
+  std::vector<int32_t> off(3 * n_exp, 0);
+  uint32_t total_rows = 0, total_slots = 0;
+  for (uint32_t e = 0; e < n_exp; e++) {
+    off[e] = (int32_t) total_rows;
+    off[n_exp + e] = (int32_t) total_slots;
+    off[2 * n_exp + e] = (int32_t) e_cnt[e];
+    total_rows += e_cnt[e];
+    total_slots += (e_cnt[e] + 15) / 16 * 16;
+  }
+  struct EntryInfo { uint32_t exp, c, row0, slot0; };
+  std::vector<EntryInfo> all;
+  for (uint32_t e = 0; e < n_exp; e++) {
+    for (uint32_t o = 0; o < e_cnt[e]; o += NPU_TOKENS) {
+      const uint32_t c = std::min(NPU_TOKENS, e_cnt[e] - o);
+      all.push_back({e, c, (uint32_t) off[e] + o, (uint32_t) off[n_exp + e] + o});
+    }
+  }
+  // Add a few empty entries (cnt == 0), as q4x_expert_tiles leaves unused run slots zeroed
+  const uint32_t entries = (uint32_t) all.size() + 10;
+  std::vector<int32_t> cnt(entries, 0);
+  std::vector<uintptr_t> ptr(3 * entries, 0);
+  std::vector<uint32_t> xg(entries, 0), yg(entries, 0), xd(entries, 0), yd(entries, 0);
+  for (size_t en = 0; en < all.size(); en++) {
+    cnt[en] = (int32_t) all[en].c;
+    xg[en] = all[en].slot0 * D;
+    yg[en] = all[en].row0 * ff;
+    xd[en] = all[en].slot0 * ff;
+    yd[en] = all[en].row0 * D;
+    for (uint32_t t = 0; t < 3; t++) ptr[t * entries + en] = 0x10000 * (t + 1) + all[en].exp;
+  }
+  std::vector<int32_t> gidx(total_slots, -1);
+  for (uint32_t s = 0; s < total_slots; s++) gidx[s] = (int32_t) ((s * 13 + 5) % 4096);
+  int32_t *dc = dev_of(cnt), *doff = dev_of(off), *dg = dev_of(gidx), *dt, *ds;
+  uintptr_t* dp = dev_of(ptr);
+  uint32_t *dxg = dev_of(xg), *dyg = dev_of(yg), *dxd = dev_of(xd), *dyd = dev_of(yd), *dn;
+  NpuPart* dsel;
+  CHECK(hipMalloc(&dt, NPU_SELECT_MAX * 128 * 4) == hipSuccess && hipMalloc(&ds, NPU_SELECT_MAX * 128 * 4) == hipSuccess &&
+        hipMalloc(&dsel, NPU_SELECT_MAX * sizeof(NpuPart)) == hipSuccess && hipMalloc(&dn, 4) == hipSuccess);
+  CHECK(npu_select_q4x_static(dc, entries, doff, n_exp, k, pad_parts, NPU_SELECT_MAX, (const void* const*) dp, dxg, dyg,
+                              dxd, dyd, dg, D, ff, dsel, dn, dt, ds, nullptr) &&
+        hipDeviceSynchronize() == hipSuccess);
+  const std::vector<uint32_t> n = host_of(dn, 1);
+  const uint32_t fill_to = std::max(n[0], pad_parts);
+  const std::vector<int32_t> c2 = host_of(dc, entries), t2 = host_of(dt, fill_to * 128), s2 = host_of(ds, fill_to * 128);
+  const std::vector<NpuPart> sel = host_of(dsel, n[0]);
+  std::vector<uint32_t> want_en;
+  for (size_t en = 0; en < all.size(); en++)
+    if (npu_owns_expert(all[en].exp, n_exp, share)) want_en.push_back((uint32_t) en);
+  CHECK(n[0] == want_en.size() && n[0] > 0);
+  uint32_t partial_cnt = 0;
+  for (uint32_t p = 0; p < n[0]; p++) {
+    const uint32_t en = want_en[p];
+    const auto& info = all[en];
+    if (info.c < NPU_TOKENS) partial_cnt++;
+    CHECK(c2[en] == 0);
+    CHECK((uintptr_t) sel[p].gate == 0x10000 + info.exp && (uintptr_t) sel[p].up == 0x20000 + info.exp &&
+          (uintptr_t) sel[p].down == 0x30000 + info.exp);
+    CHECK(sel[p].yg == yg[en] && sel[p].yd == yd[en] && sel[p].valid == info.c);
+    for (uint32_t t = 0; t < NPU_TOKENS; t++) {
+      if (t < info.c)
+        CHECK(t2[p * NPU_TOKENS + t] == gidx[info.slot0 + t] && s2[p * NPU_TOKENS + t] == (int32_t) (info.slot0 + t));
+      else
+        CHECK(t2[p * NPU_TOKENS + t] == -1 && s2[p * NPU_TOKENS + t] == -1);
+    }
+  }
+  CHECK(partial_cnt > 0);
+  for (uint32_t i = n[0] * NPU_TOKENS; i < fill_to * NPU_TOKENS; i++) CHECK(t2[i] == -1 && s2[i] == -1);
+  for (size_t en = 0; en < all.size(); en++)
+    if (!npu_owns_expert(all[en].exp, n_exp, share)) CHECK(c2[en] == cnt[en]);
+  std::printf("select_static: %u parts (%u partial) selected across %u experts, non-NPU untouched, padding exact\n", n[0],
+              partial_cnt, n_exp);
+  (void) hipFree(dc), (void) hipFree(doff), (void) hipFree(dg), (void) hipFree(dt), (void) hipFree(ds);
+  (void) hipFree(dp), (void) hipFree(dxg), (void) hipFree(dyg), (void) hipFree(dxd), (void) hipFree(dyd);
+  (void) hipFree(dsel), (void) hipFree(dn);
+}
+
+static void pack_dense_case(uint32_t n, uint32_t K, uint32_t m_tile) {
+  std::vector<float> x((size_t) n * K);
+  for (auto& v : x) v = uniform() * std::ldexp(1.0f, (int) (next() % 20) - 10);
+  const uint32_t m_pad = ((n + 255u) / 256u) * 256u;
+  const uint64_t out_bytes = (uint64_t) m_pad * K * 9u / 8u;
+  float* dx = dev_of(x);
+  uint8_t* da = nullptr;
+  CHECK(hipMalloc(&da, out_bytes) == hipSuccess);
+  CHECK(npu_pack_a_dense(dx, n, K, m_tile, da, nullptr) && hipDeviceSynchronize() == hipSuccess);
+  const std::vector<uint8_t> got = host_of(da, out_bytes);
+  std::vector<uint8_t> want(out_bytes, 0);
+  const uint32_t nb = K / 8u, halves = 256u / m_tile;
+  const uint64_t slice_bytes = (uint64_t) 256u * K * 9u / 8u;
+  const uint64_t piece_bytes = (uint64_t) m_tile * 128u * 9u / 8u;
+  for (uint32_t m = 0; m < m_pad; m++)
+    for (uint32_t kb = 0; kb < nb; kb++) {
+      float v[8];
+      for (int j = 0; j < 8; j++) v[j] = m < n ? x[(size_t) m * K + kb * 8u + j] : 0.0f;
+      const uint32_t slice = m / 256u, mr = m % 256u;
+      const uint32_t ch = mr / m_tile, mc = mr % m_tile;
+      const uint32_t z = mc / 8u, r = mc % 8u;
+      const uint32_t step = kb / 16u, i = kb % 16u;
+      const uint64_t piece = (uint64_t) step * halves + ch;
+      block_ref(v, &want[slice * slice_bytes + piece * piece_bytes + ((z * 16u + i) * 8u + r) * 9u]);
+    }
+  size_t diff = 0;
+  for (size_t i = 0; i < got.size(); i++) diff += got[i] != want[i];
+  std::printf("pack_dense n=%u K=%u m_tile=%u: %zu of %zu bytes differ\n", n, K, m_tile, diff, got.size());
+  CHECK(diff == 0);
+  (void) hipFree(dx), (void) hipFree(da);
+}
+
 int main() {
   int n = 0;
   if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return std::printf("no GPU: skipped\n"), 77;
+  owns_case();
   pack_case(5120, 300, 3);  // gate + up's input
   pack_case(2304, 300, 2);  // the down's
   pack16_case(640, 304, 2);  // whole 16-row tiles, as the slots are  // Qwen's down's, in K halves
+  pack_dense_case(300, 2048, 16);  // LFM3 dense Q8_0 (1 full 256 + 44 partial padded!)
+  pack_dense_case(256, 2048, 32);  // exact 1 slice
+  copy_tail_case(640, true);
+  copy_tail_case(2560, false);
+  copy_tail_case(13, true);
   select_case(3);
   select_case(10);  // more wanted than whole: 8 taken, 2 parts of zero rows
+  select_static_case();
   CHECK(!npu_pack_a(nullptr, 5000, nullptr, 1, nullptr, nullptr));     // a K not whole K-steps
   CHECK(!npu_pack_a_x16(nullptr, 600, nullptr, 1, true, nullptr, nullptr));
   CHECK(!npu_select_q4x(nullptr, 0, 0, NPU_SELECT_MAX + 1, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1,
                         nullptr, nullptr, nullptr, nullptr, nullptr));  // more parts than the most
+  CHECK(!npu_select_q4x_static(nullptr, 1, nullptr, 1, 1, 1, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1,
+                               1, nullptr, nullptr, nullptr, nullptr, nullptr));
   std::printf("ok\n");
   return 0;
 }

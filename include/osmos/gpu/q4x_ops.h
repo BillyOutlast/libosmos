@@ -72,6 +72,9 @@ bool q4x_gated_norm_silu(const float *x, const float *w, const float *z, uint32_
                          float eps, float *y, const Q4xX16 *side, void *stream); /* Qwen3.5's gate: z sigmoid(z) */
 
 bool q4x_top(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, int32_t *id, float *p, void *stream);
+uint64_t q4x_top_scratch(uint32_t rows);
+bool q4x_top_fast(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, int32_t *id, float *p, void *scratch,
+                  void *stream);
 bool q4x_join(const float *e, const float *h, uint32_t n_tok, uint32_t hc, uint32_t dim, float *out, void *stream);
 
 /* a rotation (q4x_rope): its dims (a head's first), its angles' step, and YaRN's - none: ext_factor 0, freq_scale and
@@ -237,6 +240,7 @@ bool q4x_tap(const float *h, uint32_t n_tok, uint32_t hc, uint32_t dim, float *t
 #define Q4X_DF_HEAD 128 /* its heads' dim (Q4X_DFLASH_HEAD_DIM) */
 #define Q4X_DF_TOPK 16  /* its selector's candidates at most (Q4X_DFLASH_TOPK_MAX) */
 bool q4x_df_rope(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride, const int32_t *pos, float base, void *stream);
+bool q4x_df_rope_from(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride, int32_t pos0, float base, void *stream);
 bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, const float *base, const float *dyn,
                  uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);

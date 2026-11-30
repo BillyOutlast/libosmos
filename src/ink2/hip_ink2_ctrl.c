@@ -55,14 +55,21 @@ static bool batchable(const Ink2Forward *f, const GgufTensor *const *t, int coun
   return true;
 }
 
-/* a decode's (n <= MM_BATCH_TOKENS) norms in one launch (q's into xn and f->x16; apart: k's into kn and bx16 0,
-   v's into vn and bx16 1 - each rms_for's bits) and its projections on them in one mm_batch: q, gate and rel on q's
-   norm, k and v on theirs (else q's), a full layer's conv projections on k's and v's - each matrix's bits mat2's
-   (mm_run's tiles; the norms' f16 mm_x16's bytes). false: not taken (a matrix not the batch's type on mm), nothing
-   launched; *ok the launches' */
+bool ink2_proj_can_batch(const Ink2Forward *f, const Ink2Layer *L, uint32_t n)
+{
+  const uint32_t C = (uint32_t)f->w->geo.n_embd;
+  const GgufTensor *t[5] = {L->q, L->gate, L->rel, L->k, L->v};
+  return n <= MM_BATCH_TOKENS && batchable(f, t, 5, C);
+}
+
+/* a decode's (n <= MM_BATCH_TOKENS) norms in one launch (q's into xn and f->x16; apart: k's into bx16 0, v's into
+   bx16 1 - each rms_for's bits; with ctrls: loop_ctrl fused in, zero f->ctl DRAM round-trip) and its projections on
+   them in one mm_batch: q, gate and rel on q's norm, k and v on theirs (else q's), a full layer's conv projections on
+   k's and v's - each matrix's bits mat2's (mm_run's tiles; the norms' f16 mm_x16's bytes). false: not taken (a matrix
+   not the batch's type on mm), nothing launched; *ok the launches' */
 bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool full, bool apart, const float *aq,
                        const float *ak, const float *av, const float *q_norm, const float *k_norm,
-                       const float *v_norm, uint32_t n, float *dyn_k, float *dyn_v, bool *ok)
+                       const float *v_norm, uint32_t n, float *dyn_k, float *dyn_v, const void *ctrls, bool *ok)
 {
   const uint32_t C = (uint32_t)f->w->geo.n_embd;
   const GgufTensor *t[7] = {L->q, L->gate, L->rel, L->k, L->v, full ? L->k_conv_proj : NULL,
@@ -71,10 +78,12 @@ bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool 
     return false;
   const bool dyn_batched = !full || batchable(f, t, 7, C);
   void *x16k = apart ? bx16_at(f, 0) : f->x16, *x16v = apart ? bx16_at(f, 1) : f->x16;
+  const bool need_kv_f32 = full && !dyn_batched;
   const OpsRmsPart norms[3] = {{aq, q_norm, f->xn, f->x16, C, C, C, 0},
-                               {ak, k_norm, f->kn, x16k, C, C, C, 0},
-                               {av, v_norm, f->vn, x16v, C, C, C, 0}};
-  *ok = ops_rms_x16_many(norms, apart ? 3 : 1, C, f->w->geo.rms_eps, n, f->overflow, f->st);
+                               {ak, k_norm, need_kv_f32 ? f->kn : NULL, x16k, C, C, C, 0},
+                               {av, v_norm, need_kv_f32 ? f->vn : NULL, x16v, C, C, C, 0}};
+  *ok = ctrls ? ops_rms_x16_ctrl_many((const OpsCtrl *)ctrls, norms, 3, C, f->w->geo.rms_eps, n, f->overflow, f->st)
+              : ops_rms_x16_many(norms, apart ? 3 : 1, C, f->w->geo.rms_eps, n, f->overflow, f->st);
   const void *w[7] = {d->q, d->gate, d->rel, d->k, d->v, d->k_conv_proj, d->v_conv_proj};
   const void *x[7] = {f->x16, f->x16, f->x16, x16k, x16v, x16k, x16v};
   float *y[7] = {f->q, f->gate, f->rel, f->k, f->v, dyn_k, dyn_v};
@@ -105,9 +114,10 @@ bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, c
 {
   const uint32_t C = (uint32_t)f->w->geo.n_embd;
   const float eps = f->w->geo.rms_eps;
-  /* the two norms' f16 side by side in x16 where down is mm's: its input's, not converted again (ops_rms's bits) */
-  const bool r16 = n <= MM_MAX_TOKENS && ink2_mm_takes(f, ink2_type(L->ctrl_down[c]), (uint32_t)L->ctrl_down[c]->dims[1],
-                                                  (uint32_t)L->ctrl_down[c]->dims[0]);
+  /* the two norms' f16 side by side in x16 where down is mm's (any prompt/decode step <= x16_rows):
+     its input's, not converted again, and y=NULL skips writing unused f->ccat (ops_rms's bits) */
+  const bool r16 = n <= f->x16_rows && ink2_mm_takes(f, ink2_type(L->ctrl_down[c]), (uint32_t)L->ctrl_down[c]->dims[1],
+                                                     (uint32_t)L->ctrl_down[c]->dims[0]);
   /* the down's gate and its f16 in one launch (mm_run_x16: mm_run then mm_x16's bytes), the gain and forget on that
      f16 (bx16 5's: the controls' gates', free by the FFN's) - its norms the f16 alone (no reader of their F32: x16's
      the down's input, x and m loop_ctrl's); else the norms' F32 (ccat), the down, then the pair converting its gate */
@@ -124,10 +134,10 @@ bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, c
       return mm_tokens(ink2_type(gf[0]), d->ctrl_gain[c], C, f->cgain, C, d->ctrl_forget[c], C, f->cforget, C, G,
                        f->cgate, G, n, g16, f->overflow, true, f->st) &&
              (!out || ink2_loop_ctrl(x, m, f->cgain, f->cforget, (uint64_t)n * C, out, f->st));
-    /* mm_run_x16 refused the shape: the path below, its norms again with their F32 (the same values, deterministic) */
+    /* mm_run_x16 refused the shape: the path below, its norms again (the same values, deterministic) */
   }
-  const OpsRmsPart norms[2] = {{x, NULL, f->ccat, f->x16, C, 2 * C, 2 * C, 0},
-                               {m, NULL, f->ccat + C, f->x16, C, 2 * C, 2 * C, C}};
+  const OpsRmsPart norms[2] = {{x, NULL, NULL, f->x16, C, 2 * C, 2 * C, 0},
+                               {m, NULL, NULL, f->x16, C, 2 * C, 2 * C, C}};
   const bool normed = r16 ? ops_rms_x16_many(norms, 2, C, eps, n, f->overflow, f->st)
                           : ops_rms(x, C, C, NULL, eps, n, f->ccat, 2 * C, f->st) &&
                                 ops_rms(m, C, C, NULL, eps, n, f->ccat + C, 2 * C, f->st);
@@ -139,9 +149,10 @@ bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, c
          (!out || ink2_loop_ctrl(x, m, f->cgain, f->cforget, (uint64_t)n * C, out, f->st));
 }
 
-/* a decode's three controls (q, k, v: control's for each) in batches: their norms each control's (x16s bx16 2 .. 4),
-   the three downs one mm_batch, their gates' f16 (bx16 5 .. 7), the gains and forgets one mm_batch, the three
-   ink2_loop_ctrl - each value control's bits. false: not taken (n past MM_BATCH_TOKENS, a matrix not on mm) */
+/* a decode's three controls (q, k, v: control's for each) in batches: their norms each control's (x16s bx16 2 .. 4,
+   y=NULL skips unused ccat3), the three downs one mm_batch, their gates' f16 (bx16 5), the gains and forgets one
+   mm_batch, then ink2_loop_ctrl_many (or skipped when out == NULL so ink2_proj_batch fuses loop_ctrl + norm).
+   false: not taken (n past MM_BATCH_TOKENS, a matrix not on mm) */
 bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const float *const *x, const float *m,
                       uint32_t n, float *out, bool *ok)
 {
@@ -161,10 +172,10 @@ bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const 
     const int k = INK2_CTRL_Q + c;
     /* the gates side by side in a row (gate c at c G, rows 3 G apart): one mm_x16_heads their three f16s, gate c's at
        c n16 G halves of bx16 5's (each mm_x16's bits) */
-    float *cat = f->ccat3 + (uint64_t)c * MM_BATCH_TOKENS * 2 * C, *gate = f->cgate3 + (uint64_t)c * G;
+    float *gate = f->cgate3 + (uint64_t)c * G;
     void *x16c = bx16_at(f, 2 + c), *x16g = (uint8_t *)bx16_at(f, 5) + (uint64_t)c * n16 * G * 2;
-    norms[2 * c] = (OpsRmsPart){x[c], NULL, cat, x16c, C, 2 * C, 2 * C, 0};
-    norms[2 * c + 1] = (OpsRmsPart){m + c * nC, NULL, cat + C, x16c, C, 2 * C, 2 * C, C};
+    norms[2 * c] = (OpsRmsPart){x[c], NULL, NULL, x16c, C, 2 * C, 2 * C, 0};
+    norms[2 * c + 1] = (OpsRmsPart){m + c * nC, NULL, NULL, x16c, C, 2 * C, 2 * C, C};
     pd[c] = (MmPart){d->ctrl_down[k], G, x16c, gate, 3 * G};
     float *gain = f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C, *forget = f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C;
     pg[2 * c] = (MmPart){d->ctrl_gain[k], C, x16g, gain, C};
@@ -173,10 +184,13 @@ bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const 
   *ok = ops_rms_x16_many(norms, 6, C, eps, n, f->overflow, f->st) && mm_batch(ink2_type(down[0]), 2 * C, pd, 3, n, f->st);
   *ok = *ok && mm_x16_heads(f->cgate3, 3 * G, n, 3, G, G, bx16_at(f, 5), f->overflow, f->st);
   *ok = *ok && mm_batch(ink2_type(gf[0]), G, pg, 6, n, f->st);
-  Ink2LoopCtrlPart lc[3];
-  for (int c = 0; c < 3; c++)
-    lc[c] = (Ink2LoopCtrlPart){x[c], m + c * nC, f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C,
-                               f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C, out + c * nC};
-  *ok = *ok && ink2_loop_ctrl_many(lc, 3, nC, f->st);
+  if (out)
+  {
+    Ink2LoopCtrlPart lc[3];
+    for (int c = 0; c < 3; c++)
+      lc[c] = (Ink2LoopCtrlPart){x[c], m + c * nC, f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C,
+                                 f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C, out + c * nC};
+    *ok = *ok && ink2_loop_ctrl_many(lc, 3, nC, f->st);
+  }
   return true;
 }

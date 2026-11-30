@@ -1,8 +1,10 @@
 /* osmos/gpu/lsa_close.h: a closer's thread buckets queued blocks while the GPU goes on (a slot a job) */
 #include <hip/hip_runtime.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
+#include "osmos/cpu/par.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/lsa_close.h"
 #include "osmos/lsa.h"
@@ -37,15 +39,43 @@ struct LsaCloser
   bool *free_slot;
 };
 
-/* a job: its copy waited for, each block bucketed in order, the buckets to the device; false: it failed */
+typedef struct
+{
+  const float *ik;
+  float *cent;
+  int32_t *mem;
+  uint32_t b0;
+  atomic_bool failed;
+} ClosePar;
+
+static void close_range(void *arg, uint64_t r0, uint64_t r1)
+{
+  ClosePar *p = arg;
+  for (uint64_t i = r0; i < r1; i++)
+    if (!lsa_block(p->ik + i * LSA_WINDOW * LSA_DIM, p->b0 + (uint32_t)i, p->cent + i * LSA_BUCKETS * LSA_DIM,
+                   p->mem + i * LSA_BUCKETS * LSA_CAP))
+      atomic_store_explicit(&p->failed, true, memory_order_relaxed);
+}
+
+/* a job: its copy waited for, each block bucketed independently (bit-exact in parallel), the buckets to the device */
 static bool run(LsaCloser *c, Slot *s)
 {
   if (hipEventSynchronize(s->copied) != hipSuccess)
     return false;
-  for (uint32_t i = 0; i < s->k; i++)
-    if (!lsa_block(s->ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, s->b0 + i, s->cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
-                   s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
+  if (s->k > 1)
+  {
+    ClosePar p = {s->ik, s->cent, s->mem, s->b0, false};
+    cpu_par_rows(s->k, 1, close_range, &p);
+    if (atomic_load_explicit(&p.failed, memory_order_relaxed))
       return false;
+  }
+  else
+  {
+    for (uint32_t i = 0; i < s->k; i++)
+      if (!lsa_block(s->ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, s->b0 + i, s->cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
+                     s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
+        return false;
+  }
   return hipMemcpyAsync(s->dev_cent, s->cent, (uint64_t)s->k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) ==
              hipSuccess &&
          hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) ==

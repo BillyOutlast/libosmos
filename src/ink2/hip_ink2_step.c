@@ -21,6 +21,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/run/gpu.h"
 #include "osmos/mem/arena.h"
 #include "osmos/err.h"
 
@@ -107,17 +108,33 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
                         f->res_sc, f->st));
       aq = f->a3, ak = full ? f->a3 + (uint64_t)n * C : f->a3, av = full ? f->a3 + (uint64_t)2 * n * C : f->a3;
     }
+    OpsCtrl qkv_ctrl[3];
+    const OpsCtrl *proj_ctrl = NULL;
     if (looped) /* each input by its message: a sliding layer's q, k and v then apart */
     {
       const float *const xs[3] = {aq, ak, av};
+      const bool fuse_proj = ink2_proj_can_batch(f, L, n);
       bool cok = false;
-      if (ink2_controls3(f, L, d, xs, f->msg, n, f->ctl, &cok))
+      if (ink2_controls3(f, L, d, xs, f->msg, n, fuse_proj ? NULL : f->ctl, &cok))
+      {
         GPU(cok);
+        if (fuse_proj)
+        {
+          for (int c = 0; c < 3; c++)
+            qkv_ctrl[c] = (OpsCtrl){xs[c], f->msg + (uint64_t)c * nC, f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C,
+                                    f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C, NULL};
+          proj_ctrl = qkv_ctrl;
+        }
+        else
+          aq = f->ctl, ak = f->ctl + nC, av = f->ctl + 2 * nC;
+      }
       else
+      {
         GPU(ink2_control(f, L, d, INK2_CTRL_Q, aq, f->msg, n, f->ctl) &&
             ink2_control(f, L, d, INK2_CTRL_K, ak, f->msg + nC, n, f->ctl + nC) &&
             ink2_control(f, L, d, INK2_CTRL_V, av, f->msg + 2 * nC, n, f->ctl + 2 * nC));
-      aq = f->ctl, ak = f->ctl + nC, av = f->ctl + 2 * nC;
+        aq = f->ctl, ak = f->ctl + nC, av = f->ctl + 2 * nC;
+      }
     }
     const bool apart = full || looped; /* q, k and v each their own norm's */
     const float *k_norm = full ? d->k_norm : d->attn_norm, *v_norm = full ? d->v_norm : d->attn_norm;
@@ -125,7 +142,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     const float *q_norm = full ? d->q_norm : d->attn_norm;
     const float *xk = apart ? f->kn : f->xn, *xv = apart ? f->vn : f->xn;
     float *dyn_k = full ? f->dyn : NULL, *dyn_v = full ? f->dyn + (uint64_t)n * KV * taps : NULL;
-    if (ink2_proj_batch(f, L, d, full, apart, aq, ak, av, q_norm, k_norm, v_norm, n, dyn_k, dyn_v, &pok))
+    if (ink2_proj_batch(f, L, d, full, apart, aq, ak, av, q_norm, k_norm, v_norm, n, dyn_k, dyn_v, proj_ctrl, &pok))
       GPU(pok && ink2_mat(f, L->sink, d->sink, f->xn, n, f->sink));
     else
     {
@@ -252,14 +269,14 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     GPU(ink2_attn_res(d->ffn_res_q, 1, f->blocks, nb, maxb, f->r, n, C, g->rms_eps, res_scale, f->tmp, f->res_sc,
                       f->st));
     /* a looped layer's FFN control, its last step (x - tanh(forget) x + tanh(gain) m) in the router's norm's launch
-       where the router is mm's (ops_rms_x16_ctrl: ink2_loop_ctrl then rms_for's bits) */
-    const bool ctl16 = looped && n <= MM_MAX_TOKENS &&
+       where the router is mm's (ops_rms_x16_ctrl: any step <= x16_rows, out=NULL skips writing unused f->tmp) */
+    const bool ctl16 = looped && n <= f->x16_rows &&
                        ink2_mm_takes(f, ink2_type(L->router), (uint32_t)L->router->dims[1], (uint32_t)L->router->dims[0]);
     if (looped)
       GPU(ink2_control(f, L, d, INK2_CTRL_FFN, f->tmp, f->msg + 3 * nC, n, ctl16 ? NULL : f->tmp));
     if (ctl16)
     {
-      const OpsCtrl ctl = {f->tmp, f->msg + 3 * nC, f->cgain, f->cforget, f->tmp};
+      const OpsCtrl ctl = {f->tmp, f->msg + 3 * nC, f->cgain, f->cforget, NULL};
       GPU(ops_rms_x16_ctrl(&ctl, C, d->ffn_norm, g->rms_eps, n, f->xn, C, f->x16, f->overflow, f->st));
       f->router16 = true;
     }
@@ -404,7 +421,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->steps++;
   bool ok = true;
   ok = run(f, seqs, lens, runs, tokens, (uint32_t)total, err);
-  ok = ok && ((overflow_read(&f->ovf, f->st) && hipStreamSynchronize(f->st) == hipSuccess) ||
+  ok = ok && ((overflow_read(&f->ovf, f->st) && gpu_stream_wait(f->wait_ev, f->st, total <= MV_MAX_TOKENS)) ||
               osmos_fail(err, "a GPU call failed"));
   if (!ok)
     (void)hipDeviceSynchronize();

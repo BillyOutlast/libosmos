@@ -32,6 +32,21 @@ bool npu_device(Npu *n, void *dev, uint64_t bytes, char err[OSMOS_ERR])
 
 bool npu_has(const Npu *n, NpuKind kind, uint32_t qtype) { return (void)n, (void)kind, (void)qtype, false; }
 
+bool npu_submit(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
+                uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR])
+{
+  (void)n, (void)kind, (void)qtype, (void)parts, (void)w0, (void)w1, (void)w_bytes, (void)c0, (void)c1;
+  osmos_fail(err, "npu: not built");
+  return false;
+}
+
+bool npu_wait(Npu *n, char err[OSMOS_ERR])
+{
+  (void)n;
+  osmos_fail(err, "npu: not built");
+  return false;
+}
+
 bool npu_run(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
              uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR])
 {

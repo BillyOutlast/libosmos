@@ -61,6 +61,7 @@ typedef struct Q4xMtpBuf
   float *logits;    /* [min(max_tokens, Q4X_MAX_RUNS)][the shortlist]: a draft step's, a sequence a row */
   int32_t *top_id;
   float *top_p;
+  void *top_part;   /* q4x_top_fast's scratch */
   int32_t *pin_id; /* pinned: a draft step's tokens and their probabilities, a sequence each */
   float *pin_p;
 } Q4xMtpBuf;
@@ -109,6 +110,7 @@ struct Q4xForward
   bool inj_side;           /* an inject on s2 not yet waited for (q4x_inj_wait) */
   bool moe_side;           /* a shared expert on s2 not yet waited for (q4x_moe) */
   hipEvent_t pin_free; /* the pinned buffers' last copy to the GPU done (q4x_pin_wait, q4x_pin_sent) */
+  void *wait_ev;       /* spin-wait on decode/draft steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
   /* stream_ngram: the n-gram table's file and readers, a step's rows read into ple_stage (pinned) at its embed, copied
      to b.ple_sbuf at the n-gram layer; ple_copied that copy's end (the next step's reads wait for it) */
   int32_t tap_layer[Q4X_MAX_TAPS]; /* Q4xOptions' tap_layers, ascending; n_taps of them */
@@ -148,19 +150,24 @@ struct Q4xForward
   } rows[Q4X_ROW_BUFS];
   uint32_t n_rows;
   Q4xSeq *sub_seq; /* Q4X_MAX_RUNS of them */
-  /* the NPU beside the GPU (Q4xOptions' npu, hip_q4x_npu.c): a prompt step's first whole 128-token entries of an
-     eligible layer's - their gate, up and down the NPU's, the GPU's mm_group skipping them (their counts zeroed) */
+  /* the NPU beside the GPU (Q4xOptions' npu, hip_q4x_npu.c): a prompt step's statically assigned experts
+     (npu_owns_expert(e, E, share)) — all full and partial parts go to the NPU, GPU mm_group skips them (cnt zeroed);
+     partial (< 128) parts stage safely through npu_tail_c0/c1 + npu_copy_tail for 100% split & batch invariance */
   Npu *npu;
-  float npu_share;                 /* the share of a layer's picks the NPU takes (a format's cost scaling it) */
+  float npu_share;                 /* the share of a layer's experts statically assigned to the NPU */
   bool npu_layer[Q4X_MAX_LAYERS];  /* a kernel for each of its experts' formats */
-  float npu_cost[Q4X_MAX_LAYERS];  /* its share's scale: a part's NPU time, IQ3_XXS's 1 (q4x_npu_want) */
-  NpuPart *npu_sel;                /* mapped: the parts taken (npu_select_q4x) */
-  uint32_t *npu_nsel, npu_want;    /* mapped: their count; the layer's wanted (packed) */
-  int32_t *npu_tok, *npu_slot;     /* device: the parts' rows of b.mixed and of b.xe16 */
+  uint32_t npu_exp_k[Q4X_MAX_LAYERS]; /* static NPU expert count per layer (scaled by format speed) */
+  uint32_t npu_batch;              /* per-chunk A buffer capacity (parts) */
+  uint32_t npu_tail_cap;           /* tail staging slot capacity (partial parts per chunk) */
+  NpuPart *npu_sel;                /* mapped [NPU_SELECT_MAX]: the parts taken (npu_select_q4x_static) */
+  uint32_t *npu_nsel, npu_pack0;   /* mapped: their count; chunk 0 pre-packed count */
+  int32_t *npu_tok, *npu_slot;     /* device [NPU_SELECT_MAX * NPU_TOKENS]: rows of b.mixed and slots of b.xe16 */
+  float *npu_tail_c0, *npu_tail_c1; /* device: tail staging buffers registered with npu_device */
+  NpuTailCopy *npu_tails;           /* mapped [npu_tail_cap]: partial-part copy descriptors */
   hipEvent_t npu_packed;           /* the parts packed: the NPU may read them */
-  const void **npu_w0, **npu_w1;
-  void **npu_c0, **npu_c1;
-  uint64_t npu_wanted, npu_taken;  /* summed: the parts wanted, and those whole entries gave */
+  const void **npu_w0, **npu_w1;   /* host [npu_batch] */
+  void **npu_c0, **npu_c1;         /* host [npu_batch] */
+  uint64_t npu_wanted, npu_taken;  /* summed: parts pre-packed, and parts statically selected */
 };
 
 #define Q4X_SLOTS (Q4X_MAX_BACK + 1) /* a ring's states: the latest and those behind it */
@@ -270,7 +277,7 @@ bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tok
 
 /* hip_q4x_resident.c's, for hip_q4x_make.c */
 bool q4x_buffers(Q4xForward *f, char *err);
-bool q4x_experts(Q4xForward *f, uint64_t budget, char *err);
+bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err);
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev);
 bool q4x_mtp_buffers(Q4xForward *f, char *err);
 bool q4x_ple_stream(Q4xForward *f, char *err);

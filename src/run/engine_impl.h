@@ -121,7 +121,10 @@ struct Osmos
   uint32_t vocab; /* a logits row's floats (osmos_greedy_except) */
   float *row;     /* [vocab], a row copied out */
   float *drow;    /* [vocab] device: a row's copy, its excepted tokens -inf (osmos_sample_except) */
-  int32_t *dpick; /* device: a drawn token */
+  int32_t *dpick; /* device: [OSMOS_SAMPLE_MAX] drawn tokens */
+  int32_t *hpick; /* pinned host: [OSMOS_SAMPLE_MAX] drawn tokens */
+  void *samp_scr; /* device: ops_sample_scratch(OSMOS_SAMPLE_MAX) */
+  void *samp_ev;  /* hipEvent_t (hipEventDisableTiming) for short sample waits */
   OsmosLedger *ledger; /* the engine's memory, one count (osmos/mem/ledger.h): its own, every family's build borrowing it */
   uint64_t ram_kept; /* the system's RAM a build leaves free: OsmosOptions' fill, else FIT_RAM_FREE */
   bool apart;        /* reads apart: its family's, or its build's (OsmosFamily's apart) */

@@ -20,6 +20,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/run/draft.h"
+#include "osmos/run/gpu.h"
 #include "osmos/err.h"
 
 #define T_F32 0u
@@ -180,7 +181,15 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
     if (!(d->attn[l] = attn_core_create(&ld, d->scr, (uint64_t)N * attn_core_scratch(&ad), err)))
       return false;
   }
-  d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
+  if (!gpu_bufs_host(&f->bufs, f->ledger, &d->pin_pos, (uint64_t)NB * 4) ||
+      !gpu_bufs_host(&f->bufs, f->ledger, &d->pin_y, (uint64_t)N * 4) ||
+      !gpu_bufs_host(&f->bufs, f->ledger, &d->pin_ids, (uint64_t)NB * 4) ||
+      !gpu_bufs_host(&f->bufs, f->ledger, &d->pin_probs, (uint64_t)NB * 4) ||
+      !gpu_bufs_host(&f->bufs, f->ledger, &d->pin_overflow, 4) ||
+      !(d->ev = gpu_event_create()))
+    return osmos_fail(err, "the drafter: pinned staging or wait event refused");
+  *d->pin_overflow = 0;
+  d->ovf = (OverflowFlag){d->overflow, 4, false, d->pin_overflow};
   return overflow_reset(&d->ovf, err);
 }
 
@@ -221,22 +230,14 @@ bool ink2_mtp_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t
                           (uint64_t)C * 4, (uint64_t)C * 4, n, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
 }
 
-static bool positions(Ink2Forward *f, int32_t p0, uint32_t n)
-{
-  int32_t pos[INK2_MTP_BLOCK];
-  for (uint32_t i = 0; i < n; i++)
-    pos[i] = p0 + (int32_t)i;
-  return hipMemcpy(f->md.pos, pos, n * 4, hipMemcpyHostToDevice) == hipSuccess;
-}
-
-/* a pass's lanes' blocks: lane i's B rows from its sequence's position */
+/* a pass's lanes' blocks: lane i's B rows from its sequence's position (async pinned H2D) */
 static bool lane_positions(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, uint32_t B)
 {
-  int32_t pos[INK2_DRAFT_LANES * INK2_MTP_BLOCK];
+  Ink2MtpDev *d = &f->md;
   for (uint32_t i = 0; i < lanes; i++)
     for (uint32_t r = 0; r < B; r++)
-      pos[i * B + r] = s[i]->pos + (int32_t)r;
-  return hipMemcpy(f->md.pos, pos, (size_t)lanes * B * 4, hipMemcpyHostToDevice) == hipSuccess;
+      d->pin_pos[i * B + r] = s[i]->pos + (int32_t)r;
+  return hipMemcpyAsync(d->pos, d->pin_pos, (size_t)lanes * B * 4, hipMemcpyHostToDevice, NULL) == hipSuccess;
 }
 
 bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -261,33 +262,32 @@ bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char er
   /* the context: the positions seeded since the last gap (committed only after GPU work succeeds) */
   const int32_t new_mfrom = (from > s->mend || from < s->mfrom) ? from : s->mfrom;
   bool ok = true;
-  const uint32_t B = (uint32_t)m->block; /* the buffers' rows: the drafter's block (INK2_MTP_BLOCK runs past a block of
-                                            2 or 3's buffers) */
-  for (int32_t at = 0; ok && at < (int32_t)n; at += (int32_t)B) /* the rope's positions a block at a time */
+  /* seed all n tokens per drafter layer in one full batch (d->mix/kctx/vctx hold max_tokens; f->x16 holds
+     MM_MAX_TOKENS chunks for mm_tokens; q4x_df_rope_from computes pos0 + t on-device with zero H2D copies) */
+  for (int l = 0; ok && l < m->n_layers; l++)
   {
-    const uint32_t k = n - (uint32_t)at < B ? n - (uint32_t)at : B;
-    ok = positions(f, from + at, k);
-    for (int l = 0; ok && l < m->n_layers; l++)
-    {
-      const Ink2MtpLayer *L = &m->layer[l];
-      bool held = false;
-      ok = ink2_mtp_mix(taps + (uint64_t)at * K * C, K, d->alpha + (size_t)l * K, k, C, d->mix, NULL) &&
-           ops_rms(d->mix, C, C, d->dflare[l], m->eps, k, d->mix, C, NULL) &&
-           dmat(f, L->k_ctx, d->wkc[l], d->kctx, L->v_ctx, d->wvc[l], d->vctx, d->mix, k, &held) &&
-           ops_rms(d->kctx, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm_ctx[l], m->eps, k * (uint32_t)m->n_kv_heads,
-                   d->kctx, INK2_MTP_HEAD, NULL) &&
-           q4x_df_rope(d->kctx, k, (uint32_t)m->n_kv_heads, KV, d->pos, m->rope_base, NULL) &&
-           ink2_mtp_kv_put(s->mk[l], s->mrows[l], d->kctx, k, KV, from + at, NULL) &&
-           ink2_mtp_kv_put(s->mv[l], s->mrows[l], d->vctx, k, KV, from + at, NULL);
-    }
+    const Ink2MtpLayer *L = &m->layer[l];
+    const uint32_t type = ink2_type(L->k_ctx), cols = (uint32_t)L->k_ctx->dims[0],
+                   r0 = (uint32_t)L->k_ctx->dims[1], r1 = (uint32_t)L->v_ctx->dims[1];
+    const bool mm = ink2_mm_takes(f, type, r0, cols) && ink2_type(L->v_ctx) == type &&
+                    (uint32_t)L->v_ctx->dims[0] == cols && ink2_mm_takes(f, type, r1, cols);
+    ok = ink2_mtp_mix(taps, K, d->alpha + (size_t)l * K, n, C, d->mix, NULL) &&
+         ops_rms(d->mix, C, C, d->dflare[l], m->eps, n, d->mix, C, NULL) &&
+         (mm ? mm_tokens(type, d->wkc[l], r0, d->kctx, r0, d->wvc[l], r1, d->vctx, r1, cols, d->mix, cols, n, f->x16,
+                         d->overflow, false, NULL)
+             : ink2_mv(L->k_ctx, d->wkc[l], d->mix, n, d->kctx) && ink2_mv(L->v_ctx, d->wvc[l], d->mix, n, d->vctx)) &&
+         ops_rms(d->kctx, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm_ctx[l], m->eps, n * (uint32_t)m->n_kv_heads,
+                 d->kctx, INK2_MTP_HEAD, NULL) &&
+         q4x_df_rope_from(d->kctx, n, (uint32_t)m->n_kv_heads, KV, from, m->rope_base, NULL) &&
+         ink2_mtp_kv_put(s->mk[l], s->mrows[l], d->kctx, n, KV, from, NULL) &&
+         ink2_mtp_kv_put(s->mv[l], s->mrows[l], d->vctx, n, KV, from, NULL);
   }
-  int32_t overflow = 0;
   ok = ok && hipMemcpyAsync(s->mlast, taps + (uint64_t)(n - 1) * K * C, (uint64_t)K * C * 4, hipMemcpyDeviceToDevice,
                             NULL) == hipSuccess &&
-       hipMemcpy(&overflow, d->overflow, 4, hipMemcpyDeviceToHost) == hipSuccess;
+       overflow_read(&d->ovf, NULL) && gpu_stream_wait(d->ev, NULL, n <= MV_MAX_TOKENS);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
-  if (overflow)
+  if (*d->pin_overflow)
     return overflow_reset(&d->ovf, NULL), osmos_fail(err, "the drafter's context past f16's range");
   s->mfrom = new_mfrom;
   s->mend = to, s->mlast_ok = true;
@@ -371,8 +371,9 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
     return true;
   bool held = false;
   /* each lane's block: its anchor's normed embedding (the target's; row i * B), then mask rows */
+  memcpy(d->pin_y, y, (size_t)lanes * 4);
   bool ok = lane_positions(f, s, lanes, B) &&
-            hipMemcpy(d->prev, y, (size_t)lanes * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpyAsync(d->prev, d->pin_y, (size_t)lanes * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
             ops_embed(f->w->embed->type, f->embed, C, d->prev, lanes, 1, d->nrm, NULL) &&
             ops_rms(d->nrm, C, C, f->embed_norm, f->w->geo.rms_eps, lanes, d->x, B * C, NULL) &&
             ink2_mtp_fill_mask(d->x, d->mask, lanes, B, C, NULL);
@@ -403,14 +404,12 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
          ink2_mtp_markov_pick_many(d->base + (uint64_t)st * VR, steps * VR, d->corr, VR, d->fold_b,
                                    f->w->geo.logit_softcap, V, lanes, d->lg, d->ids + st, B, d->probs + st, B, NULL);
   }
-  int32_t ids[INK2_DRAFT_LANES * INK2_MTP_BLOCK], overflow = 0;
-  float p[INK2_DRAFT_LANES * INK2_MTP_BLOCK];
-  ok = ok && hipMemcpy(ids, d->ids, (size_t)n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-       hipMemcpy(p, d->probs, (size_t)n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
-       hipMemcpy(&overflow, d->overflow, 4, hipMemcpyDeviceToHost) == hipSuccess;
+  ok = ok && hipMemcpyAsync(d->pin_ids, d->ids, (size_t)n * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+       hipMemcpyAsync(d->pin_probs, d->probs, (size_t)n * 4, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+       overflow_read(&d->ovf, NULL) && gpu_stream_wait(d->ev, NULL, true);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (a draft)");
-  if (overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
+  if (*d->pin_overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
   {
     for (uint32_t i = 0; i < lanes; i++)
       counts[i] = 0;
@@ -420,8 +419,8 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
   {
     float cum = 1.0f;
     int k = 0;
-    for (; k < (int)steps && draft_accept(p[i * B + k], conf_min, cum_min, &cum); k++)
-      drafts[(uint64_t)i * stride + k] = ids[i * B + k], conf[(uint64_t)i * stride + k] = p[i * B + k];
+    for (; k < (int)steps && draft_accept(d->pin_probs[i * B + k], conf_min, cum_min, &cum); k++)
+      drafts[(uint64_t)i * stride + k] = d->pin_ids[i * B + k], conf[(uint64_t)i * stride + k] = d->pin_probs[i * B + k];
     counts[i] = k;
   }
   return true;

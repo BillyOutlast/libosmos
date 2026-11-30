@@ -512,7 +512,8 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, xts);  // (a dead tile the block's first: as gemm's)
   }
   f8 run[RM][RN], acc[RM][RN];
-  const uint32_t slabs = cols / SL;  // >= W (the launch's): every partition a slab at least
+  const uint32_t slabs = cols / SL;
+  const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
   auto in_part = [&](int p) { return (int) ((slabs - (uint32_t) p + W - 1) / W); };  // partition p's slabs
   // a stage: partition p's slabs q .. q + ns - 1 (slab p + i W)
   // Q4_K: a thread NR chunks of one row's slab (quant::decode_hn, the group's scales once) - the stage's same chunks
@@ -582,7 +583,7 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
     // the stage after this one: the partition's next slabs, else the next partition's first
     const bool more_p = q + ns < in_part(p);
     const int np = more_p ? p : p + 1, nq = more_p ? q + ns : 0;
-    const bool next = np < W;
+    const bool next = np < nparts;
     const int left = next ? in_part(np) - nq : 0, nns = left < SP ? left : SP;
     h8 v[NR > 1 ? RUNS : SP][NR > 1 ? NR : CH];
     if (next) {
@@ -626,7 +627,7 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
       if (r >= rows) continue;
       for (int e = 0; e < 8; e++) {
         const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
-        if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = run[i][j][e];
+        if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
       }
     }
 }

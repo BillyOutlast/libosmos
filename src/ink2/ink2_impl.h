@@ -61,6 +61,9 @@ typedef struct Ink2MtpDev
   float *mix, *kctx, *vctx, *x, *res, *nrm, *q, *kb, *vb, *att, *ob, *g, *u, *hf, *inv, *vec, *p, *state, *latent,
       *corr, *base, *lg, *probs, *scr, *f_rnn; /* lg: a Markov step's pick's scratch */
   int32_t *pos, *prev, *ids;
+  int32_t *pin_pos, *pin_y, *pin_ids, *pin_overflow; /* pinned host staging for async drafter H2D/D2H */
+  float *pin_probs;
+  void *ev;          /* spin-wait event for drafter seed & draft passes */
   void *x16;         /* the block's activations as mm reads them: a tile of its widest input */
   int32_t *overflow; /* an x16 value past f16's range (the draft's refusal, not the step's) */
   OverflowFlag ovf;  /* its reset (osmos/gpu/overflow.h) */
@@ -190,6 +193,7 @@ struct Ink2Forward
   uint32_t x16_rows; /* x16's rows: a step's (max_tokens), so a norm's f16 holds all of it (mm_tokens_x16) */
   void *st;   /* the step's stream: NULL, the default stream - a stream of its own, its drafter's and tails' launches
                  on the default one, measured 6.5% slower (DESIGN.md "0.16.1: a stream of Mini's own") */
+  void *wait_ev; /* spin-wait event for streamed decode MoE and step completion */
 };
 
 /* hip_ink2_make.c's: device memory counted in the forward's bytes; a tensor's bytes from g's file, its F32 values on the
@@ -246,7 +250,8 @@ bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, 
 bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const float *w, uint32_t n, float *y, bool *ready);
 bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err);
 bool ink2_conv_put(Ink2Tail *t, const float *x, uint32_t n, uint32_t ch, uint32_t taps, const float *w, uint32_t heads, const float *dyn, float res, float scale, const float *add, float *y, void *st);
-bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool full, bool apart, const float *aq, const float *ak, const float *av, const float *q_norm, const float *k_norm, const float *v_norm, uint32_t n, float *dyn_k, float *dyn_v, bool *ok);
+bool ink2_proj_can_batch(const Ink2Forward *f, const Ink2Layer *L, uint32_t n);
+bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool full, bool apart, const float *aq, const float *ak, const float *av, const float *q_norm, const float *k_norm, const float *v_norm, uint32_t n, float *dyn_k, float *dyn_v, const void *ctrls, bool *ok);
 bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, const float *x, const float *m, uint32_t n, float *out);
 bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const float *const *x, const float *m, uint32_t n, float *out, bool *ok);
 

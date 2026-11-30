@@ -280,12 +280,11 @@ bool fwd_moe(Forward *f, int l, char *err)
   int32_t cnt_j[OPS_MAX_EXPERTS];
   for (uint32_t j = 0; j < nd; j++)
     cnt_j[j] = (int32_t)rt.count[j];
-  /* the NPU's parts (forward_npu): an expert's first nq[j] x NPU_TOKENS rows - their gate and up the NPU's where it
-     has the layer's kernel (npu_gu), their down where it has that one (npu_dn); the rest's the GPU's in entries of
-     their own */
+  /* the NPU's parts (forward_npu): statically assigned experts (npu_owns_expert) — all their full and partial parts
+     go to the NPU where it has the layer's kernel (npu_gu / npu_dn); non-NPU experts go to the GPU via rest_entries */
   const uint32_t takes = fwd_npu_layer(f, l, P);
   const bool npu_gu = takes & 1, npu_dn = takes & 2;
-  uint32_t nq[OPS_MAX_EXPERTS], parts = takes ? fwd_npu_pick(f, P, cnt_j, nd, nq) : 0;
+  uint32_t nq[OPS_MAX_EXPERTS], parts = takes ? fwd_npu_pick(f, rt.expert, cnt_j, nd, nq) : 0;
   /* (moe_entries: in ascending count, then expert, then part - group()'s runs of one column-tile count) */
   uint64_t key[OPS_MAX_EXPERTS + FWD_MAX_STEP * OPS_MAX_TOPK / MM_MAX_TOKENS];
   MoeEntry ent[OPS_MAX_EXPERTS + FWD_MAX_STEP * OPS_MAX_TOPK / MM_MAX_TOKENS];
@@ -321,13 +320,15 @@ bool fwd_moe(Forward *f, int l, char *err)
   const bool gu_on = parts && npu_gu, dn_on = parts && npu_dn;
   ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL) &&
        mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, b->overflow, NULL) &&
-       (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, nd, base, slot0, gidx, ex_g, ex_u)) &&
+       (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, cnt_j, nd, base, slot0, gidx, ex_g, ex_u)) &&
        group(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF) &&
        group(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy, FF) &&
        (!gu_on || fwd_npu_run(f, NPU_GATE_UP, l, parts, err)) &&
-       ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
-       (!dn_on || fwd_npu_pack(f, NPU_DOWN, parts, nq, nd, base, slot0, gidx, ex_d, NULL)) &&
-       mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, b->overflow, NULL) &&
+       (dn_on ? ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
+                    fwd_npu_pack(f, NPU_DOWN, parts, nq, cnt_j, nd, base, slot0, gidx, ex_d, NULL) &&
+                    mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, b->overflow, NULL)
+              : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, b->overflow,
+                                    NULL)) &&
        group(L->exp_down->type, dn.dtab, dn.cnt, dn.dcnt, dn.n, D, FF, b->xe16, dn.dx, b->ye, dn.dy, D) &&
        (!dn_on || fwd_npu_run(f, NPU_DOWN, l, parts, err)) &&
        ops_gather_sum_add(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);

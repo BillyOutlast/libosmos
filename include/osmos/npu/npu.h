@@ -13,13 +13,37 @@
 
 typedef enum NpuKind
 {
-  NPU_GATE_UP = 0, /* D -> FF, gate and up: 24 rows a core a pass (2304 = 3 passes x 32 cores x 24) */
-  NPU_DOWN = 1,    /* FF -> D: 16 rows a core a pass, its tile those rows whole (5120 = 10 x 32 x 16) */
+  NPU_GATE_UP = 0,  /* D -> FF, gate and up: 24 rows a core a pass (2304 = 3 passes x 32 cores x 24) */
+  NPU_DOWN = 1,     /* FF -> D: 16 rows a core a pass, its tile those rows whole (5120 = 10 x 32 x 16) */
+  NPU_DENSE_GU = 2, /* D -> FF dense Q8_0 gate and up: NPU_DENSE_TOKENS tokens/slice, strided drain */
   NPU_KINDS
 } NpuKind;
 
 #define NPU_GATE_UP_ROWS 24u
 #define NPU_DOWN_ROWS 16u
+#define NPU_DENSE_TOKENS 256u
+#define NPU_DENSE_LFM3_COLS 1024u
+#define NPU_DENSE_LFM3_MTILE 32u
+
+/* Deterministic static expert-ID assignment: cardinality round(share * E), uniformly distributed across [0, E).
+   Pure function of (e, E, share) alone — independent of token count, chunk size, batch size, and prefix reuse. */
+static inline uint32_t npu_expert_count(uint32_t E, float share)
+{
+  if (!E || !(share > 0.0f))
+    return 0;
+  uint32_t k = (uint32_t)(share * (double)E + 0.5);
+  return k > E ? E : k;
+}
+
+static inline bool npu_owns_expert(uint32_t e, uint32_t E, float share)
+{
+  const uint32_t k = npu_expert_count(E, share);
+  if (!k || e >= E)
+    return false;
+  if (k >= E)
+    return true;
+  return ((uint64_t)(e + 1) * k) / E > ((uint64_t)e * k) / E;
+}
 
 typedef struct Npu Npu;
 
@@ -53,7 +77,10 @@ void *npu_a(const Npu *n); /* the parts' A streams (device memory; npu_pack_a's 
 /* parts launches of the kind's qtype kernel - part p's weights w0[p] (gate, or the down) and w1[p] (up; unread by the
    down), w_bytes each, in a region; its A the p-th of the kind's size; its rows (NPU_TOKENS of them, row-major, FF wide
    for gate and up, D for the down) written at c0[p] (gate's, or the down's) and c1[p] (up's; the down: unread), each
-   in an output. returns when all are done */
+   in an output. npu_submit starts them without waiting; npu_wait blocks until all complete; npu_run is submit + wait */
+bool npu_submit(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
+                uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR]);
+bool npu_wait(Npu *n, char err[OSMOS_ERR]);
 bool npu_run(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
              uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR]);
 

@@ -35,16 +35,19 @@ constexpr float kGateFloor = 1e-6f;            // the gate's clamp_min(1e-6) bef
 constexpr uint32_t kHcParts = 32;
 
 // a block a slice and kHcTok tokens: the slice's fn rows in LDS once (fn read a block, not a token), each token's
-// dots and sum of squares the same thread's terms in the same order, the same block sums - a token's bits its own
-constexpr uint32_t kHcTok = 8;
+// dots and sum of squares the same thread's terms in the same order, the same block sums - a token's bits its own.
+// All (rows + 1) reductions share a single LDS pass (exact binary tree order of block_sum<kThreads>: waves 0..7
+// reduced in exact (0+4, 1+5, 2+6, 3+7) -> (+2) -> (+1) order, then shfl_down 16..1 -> 2 barriers/token instead of 90).
+constexpr uint32_t kHcTok = 32;
 template <uint32_t rows>
-__global__ __launch_bounds__(kThreads) void hc_dot_kernel(const float* h, const float* fn, uint32_t len, uint32_t n_tok,
-                                                          float* partial) {
+__global__ __launch_bounds__(kThreads) void hc_dot_kernel(const float* __restrict__ h, const float* __restrict__ fn,
+                                                          uint32_t len, uint32_t n_tok, float* __restrict__ partial) {
   extern __shared__ float fs[];  // [rows][seg]
-  __shared__ float lds[kThreads];
+  __shared__ float rlds[rows + 1][kThreads];
   const uint32_t p = blockIdx.x, t0 = blockIdx.y * kHcTok, seg = len / kHcParts, i0 = p * seg;
   for (uint32_t k = threadIdx.x; k < rows * seg; k += kThreads) fs[k] = fn[(uint64_t) (k / seg) * len + i0 + k % seg];
   __syncthreads();
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   for (uint32_t t = t0; t < t0 + kHcTok && t < n_tok; t++) {
     const float* ht = h + (uint64_t) t * len;
     float dot[rows] = {}, sq = 0;
@@ -54,22 +57,36 @@ __global__ __launch_bounds__(kThreads) void hc_dot_kernel(const float* h, const 
 #pragma unroll
       for (uint32_t r = 0; r < rows; r++) dot[r] = fmaf(fs[r * seg + i], v, dot[r]);
     }
-    float* out = partial + (uint64_t) t * (rows + 1) * kHcParts;
 #pragma unroll
-    for (uint32_t r = 0; r < rows; r++) {
-      const float d = block_sum<kThreads>(dot[r], lds);
-      if (threadIdx.x == 0) out[r * kHcParts + p] = d;
+    for (uint32_t r = 0; r < rows; r++) rlds[r][threadIdx.x] = dot[r];
+    rlds[rows][threadIdx.x] = sq;
+    __syncthreads();
+    float* out = partial + (uint64_t) t * (rows + 1) * kHcParts;
+    for (uint32_t r = wave; r <= rows; r += kThreads / 32) {
+      const float* row = rlds[r];
+      const float a0 = row[lane] + row[lane + 128];
+      const float a1 = row[lane + 32] + row[lane + 160];
+      const float a2 = row[lane + 64] + row[lane + 192];
+      const float a3 = row[lane + 96] + row[lane + 224];
+      float v = (a0 + a2) + (a1 + a3);
+      v += __shfl_down(v, 16, 32);
+      v += __shfl_down(v, 8, 32);
+      v += __shfl_down(v, 4, 32);
+      v += __shfl_down(v, 2, 32);
+      v += __shfl_down(v, 1, 32);
+      if (lane == 0) out[r * kHcParts + p] = v;
     }
-    sq = block_sum<kThreads>(sq, lds);
-    if (threadIdx.x == 0) out[rows * kHcParts + p] = sq;
+    __syncthreads();
   }
 }
 
 template <uint32_t hc, uint32_t rows>
-__global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* h, const float* partial, const float* scale,
-                                                         const float* base, uint32_t dim, float eps, float hc_eps,
-                                                         float magnitude, const float* norm_w, float* x,
-                                                         float* post) {
+__global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* __restrict__ h, const float* __restrict__ partial,
+                                                          const float* __restrict__ scale,
+                                                          const float* __restrict__ base, uint32_t dim, float eps,
+                                                          float hc_eps, float magnitude,
+                                                          const float* __restrict__ norm_w, float* __restrict__ x,
+                                                          float* __restrict__ post) {
   __shared__ float lds[kThreads];
   __shared__ float pre[hc], r_norm;
   const uint32_t t = blockIdx.x, len = hc * dim;
@@ -91,16 +108,38 @@ __global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* h, const 
   __syncthreads();
   float* xt = x + (uint64_t) t * dim;
   float xs = 0;
-  for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
-    float v = pre[0] * ht[d];
-    for (uint32_t k = 1; k < hc; k++) v += pre[k] * ht[(uint64_t) k * dim + d];
-    xt[d] = v;
-    xs = fmaf(v, v, xs);
+  constexpr uint32_t kPreRegs = 16;
+  if (dim <= kPreRegs * kThreads) {
+    float reg[kPreRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kPreRegs; j++) {
+      const uint32_t d = threadIdx.x + j * kThreads;
+      if (d < dim) {
+        float v = pre[0] * ht[d];
+        for (uint32_t k = 1; k < hc; k++) v += pre[k] * ht[(uint64_t) k * dim + d];
+        reg[j] = v;
+        xs = fmaf(v, v, xs);
+      }
+    }
+    xs = block_sum<kThreads>(xs, lds);
+    const float rn = 1.0f / sqrtf(xs / (float) dim + eps);
+#pragma unroll
+    for (uint32_t j = 0; j < kPreRegs; j++) {
+      const uint32_t d = threadIdx.x + j * kThreads;
+      if (d < dim) xt[d] = norm_w[d] * (reg[j] * rn);
+    }
+  } else {
+    for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
+      float v = pre[0] * ht[d];
+      for (uint32_t k = 1; k < hc; k++) v += pre[k] * ht[(uint64_t) k * dim + d];
+      xt[d] = v;
+      xs = fmaf(v, v, xs);
+    }
+    xs = block_sum<kThreads>(xs, lds);
+    if (threadIdx.x == 0) r_norm = 1.0f / sqrtf(xs / (float) dim + eps);
+    __syncthreads();
+    for (uint32_t d = threadIdx.x; d < dim; d += kThreads) xt[d] = norm_w[d] * (xt[d] * r_norm);
   }
-  xs = block_sum<kThreads>(xs, lds);
-  if (threadIdx.x == 0) r_norm = 1.0f / sqrtf(xs / (float) dim + eps);
-  __syncthreads();
-  for (uint32_t d = threadIdx.x; d < dim; d += kThreads) xt[d] = norm_w[d] * (xt[d] * r_norm);
 }
 
 __global__ void hc_post_kernel(float* h, const float* y, const float* post, uint32_t hc, uint32_t dim, uint64_t n) {
@@ -109,6 +148,73 @@ __global__ void hc_post_kernel(float* h, const float* y, const float* post, uint
   const uint32_t d = i % dim;
   const uint64_t tk = i / dim, t = tk / hc;
   h[i] = post[tk] * y[t * dim + d] + h[i];
+}
+
+// Fused (optional ops_add) + ops_rms + hy4_hc_post: exact bits of the 2-3 launches, reading x (and add) once into
+// registers for dim <= 4096 (Hy4 D = 3072) and eliminating y DRAM write+read.
+constexpr uint32_t kRmsHcRegs = 16;
+__global__ __launch_bounds__(kThreads) void rms_hc_post_kernel(float* __restrict__ h, const float* __restrict__ x,
+                                                               const float* __restrict__ add,
+                                                               const float* __restrict__ norm_w, float eps,
+                                                               const float* __restrict__ post, uint32_t hc,
+                                                               uint32_t dim) {
+  __shared__ float lds[kThreads];
+  const uint32_t t = blockIdx.x;
+  const float* xr = x + (uint64_t) t * dim;
+  const float* ar = add ? add + (uint64_t) t * dim : nullptr;
+  float ss = 0;
+  if (dim <= kRmsHcRegs * kThreads) {
+    float reg[kRmsHcRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kRmsHcRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < dim) {
+        const float v = ar ? xr[i] + ar[i] : xr[i];
+        reg[j] = v;
+        ss += v * v;
+      }
+    }
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+    float pk[HY4_HC_MAX];
+    for (uint32_t k = 0; k < hc; k++) pk[k] = post[(uint64_t) t * hc + k];
+#pragma unroll
+    for (uint32_t j = 0; j < kRmsHcRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < dim) {
+        const float o = (reg[j] * r) * norm_w[i];
+        for (uint32_t k = 0; k < hc; k++) {
+          float* hk = h + ((uint64_t) t * hc + k) * dim + i;
+          *hk = pk[k] * o + *hk;
+        }
+      }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < dim; i += kThreads) {
+      const float v = ar ? xr[i] + ar[i] : xr[i];
+      ss += v * v;
+    }
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+    float pk[HY4_HC_MAX];
+    for (uint32_t k = 0; k < hc; k++) pk[k] = post[(uint64_t) t * hc + k];
+    for (uint32_t i = threadIdx.x; i < dim; i += kThreads) {
+      const float v = ar ? xr[i] + ar[i] : xr[i];
+      const float o = (v * r) * norm_w[i];
+      for (uint32_t k = 0; k < hc; k++) {
+        float* hk = h + ((uint64_t) t * hc + k) * dim + i;
+        *hk = pk[k] * o + *hk;
+      }
+    }
+  }
+}
+
+__global__ void head_meta_kernel(int32_t* cnt, uint32_t* xo, uint32_t heads, int32_t n, uint32_t stride) {
+  const uint32_t h = threadIdx.x;
+  if (h < heads) cnt[h] = n, xo[h] = h * stride;
+}
+
+__global__ void scatter_f32_kernel(float* dst, const float* src, const int32_t* where, uint32_t n) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i < n) dst[where[i]] = src[i];
 }
 
 // a row a block: the fp8 round trip (its amax a fixed tree), then its head's RMSNorm
@@ -1029,6 +1135,25 @@ extern "C" bool hy4_hc_post(float* h, const float* y, const float* post, uint32_
   return ok();
 }
 
+extern "C" bool hy4_rms_hc_post(float* h, const float* x, const float* add, const float* norm_w, float eps,
+                                const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok, void* stream) {
+  if (!h || !x || !norm_w || !post || !hc || hc > HY4_HC_MAX || !dim || !n_tok) return false;
+  rms_hc_post_kernel<<<n_tok, kThreads, 0, st(stream)>>>(h, x, add, norm_w, eps, post, hc, dim);
+  return ok();
+}
+
+extern "C" bool hy4_head_meta(int32_t* cnt, uint32_t* xo, uint32_t heads, int32_t n, uint32_t stride, void* stream) {
+  if (!cnt || !xo || !heads || heads > 256 || n <= 0) return false;
+  head_meta_kernel<<<1, heads <= 64 ? 64 : 256, 0, st(stream)>>>(cnt, xo, heads, n, stride);
+  return ok();
+}
+
+extern "C" bool hy4_scatter_f32(float* dst, const float* src, const int32_t* where, uint32_t n, void* stream) {
+  if (!dst || !src || !where || !n) return false;
+  scatter_f32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, st(stream)>>>(dst, src, where, n);
+  return ok();
+}
+
 extern "C" bool hy4_engram_rows(const float* rows, const float* norm_w, uint32_t cols, uint32_t row_dim,
                                 uint32_t n_tok, float* emb, void* stream) {
   if (!rows || !norm_w || !emb || !cols || !row_dim || row_dim > (uint32_t) kRowThreads || !n_tok) return false;
@@ -1247,9 +1372,10 @@ extern "C" bool hy4_ix_select(const float* q, const float* w, const float* group
     return ok();
   }
   // a read's scores the matrix cores' at any step size (its bits a prompt's however it is split); a decode's or a
-  // verify's F32. the selection over many blocks for a step's few tokens, a block a token for many (the
-  // same picks either way: integer counts)
-  const bool spread = n_tok <= kIxSpreadTokens;
+  // verify's F32. the selection over many blocks for a step's few tokens when max_groups > 4096 (measured crossover on
+  // gfx1151: <= 4096 groups is 13-59% faster in 1 launch vs 11 launches; same picks either way: integer counts)
+  constexpr uint32_t kIxSpreadMinGroups = 4096;
+  const bool spread = n_tok <= kIxSpreadTokens && max_groups > kIxSpreadMinGroups;
   if (read && dim == kIxDim && heads == 16)
     ix_score_mm2_kernel<<<dim3((max_groups + kM2Groups - 1) / kM2Groups, (n_tok + kM2Tok - 1) / kM2Tok), 128, 0,
                           st(stream)>>>(q, w, groups, pool, top, pos, n_tok, max_groups, scores);
@@ -1434,5 +1560,80 @@ extern "C" bool hy4_dfly_pick_many(const float* logits, uint32_t n, uint32_t row
                                    void* stream) {
   if (!logits || !n || !rows || !id || !p) return false;
   dfly_pick_kernel<<<rows, kPickThreads, 0, st(stream)>>>(logits, n, id, p);
+  return ok();
+}
+
+// Multi-block schedule-invariant DFly2 argmax + softmax probability (64 blocks x 256 threads per row).
+constexpr uint32_t kPickSplit = 64;
+constexpr uint32_t kPickBlock = 256;
+
+__global__ __launch_bounds__(kPickBlock) void dfly_pick_max_kernel(const float* __restrict__ x, uint32_t n,
+                                                                   float* __restrict__ pv, int32_t* __restrict__ pi) {
+  __shared__ float lds[kPickBlock];
+  __shared__ int ldi[kPickBlock];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  const float* row = x + (uint64_t) r * n;
+  const uint32_t per = (n + kPickSplit - 1) / kPickSplit;
+  const uint32_t lo = b * per, hi = lo + per < n ? lo + per : n;
+  float bv = -INFINITY;
+  int bi = 0;  // (dfly_pick_kernel's: a NaN never taken, a row of -inf (or NaN) picks 0 - the lowest index of the ties)
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
+    const float v = row[i];
+    if (v > bv) bv = v, bi = (int) i;
+  }
+  const int best = block_argmax<kPickBlock>(&bv, bi, lds, ldi);
+  if (!threadIdx.x) pv[(uint64_t) r * kPickSplit + b] = bv, pi[(uint64_t) r * kPickSplit + b] = best;
+}
+
+__global__ __launch_bounds__(kPickBlock) void dfly_pick_sum_kernel(const float* __restrict__ x, uint32_t n,
+                                                                   const float* __restrict__ pv,
+                                                                   float* __restrict__ ps) {
+  __shared__ float lds[kPickBlock];
+  __shared__ float lm[kPickSplit];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  if (threadIdx.x < kPickSplit) lm[threadIdx.x] = pv[(uint64_t) r * kPickSplit + threadIdx.x];
+  __syncthreads();
+  for (uint32_t h = kPickSplit / 2; h > 0; h >>= 1) {
+    if (threadIdx.x < h) lm[threadIdx.x] = fmaxf(lm[threadIdx.x], lm[threadIdx.x + h]);
+    __syncthreads();
+  }
+  const float m = lm[0];
+  const float* row = x + (uint64_t) r * n;
+  const uint32_t per = (n + kPickSplit - 1) / kPickSplit;
+  const uint32_t lo = b * per, hi = lo + per < n ? lo + per : n;
+  float s = 0.0f;
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) s += expf(row[i] - m);
+  s = block_sum<kPickBlock>(s, lds);
+  if (!threadIdx.x) ps[(uint64_t) r * kPickSplit + b] = s;
+}
+
+__global__ __launch_bounds__(kPickSplit) void dfly_pick_merge_kernel(const float* __restrict__ pv,
+                                                                     const int32_t* __restrict__ pi,
+                                                                     const float* __restrict__ ps,
+                                                                     int32_t* __restrict__ id,
+                                                                     float* __restrict__ p) {
+  __shared__ float lds[kPickSplit];
+  __shared__ int ldi[kPickSplit];
+  const uint32_t r = blockIdx.x, t = threadIdx.x;
+  float v = pv[(uint64_t) r * kPickSplit + t];
+  const int best = block_argmax<kPickSplit>(&v, pi[(uint64_t) r * kPickSplit + t], lds, ldi);
+  const float s = block_sum<kPickSplit>(ps[(uint64_t) r * kPickSplit + t], lds);
+  if (!t) id[r] = best, p[r] = 1.0f / s;
+}
+
+extern "C" uint64_t hy4_dfly_pick_scratch(uint32_t rows) {
+  return (uint64_t) rows * kPickSplit * (sizeof(float) + sizeof(int32_t) + sizeof(float));
+}
+
+extern "C" bool hy4_dfly_pick_fast(const float* logits, uint32_t n, uint32_t rows, int32_t* id, float* p,
+                                   void* scratch, void* stream) {
+  if (!logits || !n || !rows || !id || !p || !scratch) return false;
+  const hipStream_t ss = st(stream);
+  float* pv = (float*) scratch;
+  int32_t* pi = (int32_t*) (pv + (uint64_t) rows * kPickSplit);
+  float* ps = (float*) (pi + (uint64_t) rows * kPickSplit);
+  dfly_pick_max_kernel<<<dim3(kPickSplit, rows), kPickBlock, 0, ss>>>(logits, n, pv, pi);
+  dfly_pick_sum_kernel<<<dim3(kPickSplit, rows), kPickBlock, 0, ss>>>(logits, n, pv, ps);
+  dfly_pick_merge_kernel<<<rows, kPickSplit, 0, ss>>>(pv, pi, ps, id, p);
   return ok();
 }

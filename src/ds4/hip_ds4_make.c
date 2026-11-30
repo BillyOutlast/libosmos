@@ -251,7 +251,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (ok && dix)
     ok = (f->drafter = fwd_drafter_make(f, dix, err)) != NULL, dix = NULL; /* (the drafter's: freed with it) */
   dspark_index_destroy(dix);
-  ok = ok && fwd_experts(f, budget, picks, err) && (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
+  ok = ok && fwd_experts(f, budget, picks, o->npu != NULL, err) && (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
   if (!ok)
   {
     forward_destroy(f);

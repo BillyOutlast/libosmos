@@ -182,6 +182,14 @@ void round_all(Multi *m)
   }
   bool failed[MAX_LANES] = {false};
   for (int j = 0; j < nin; j++) /* a lane's row i: its held, then its toks[off .. off + i]; stop on draft mismatch */
+  {
+    if (osmos_sampled(&in[j].ln->g.samp) &&
+        !osmos_sample_batch(sv->e, (uint32_t)in[j].off, (uint32_t)in[j].k + 1, &in[j].ln->g.samp,
+                            (uint64_t)in[j].ln->c.held.n + 1, picks + in[j].off, in[j].ln->c.err))
+    {
+      failed[j] = true, lane_fail(m, in[j].ln);
+      continue;
+    }
     for (int i = 0; i <= in[j].k && !failed[j]; i++)
     {
       if (!server_answer(sv, &in[j].ln->g.samp, &in[j].ln->c.held, toks + in[j].off, (uint32_t)i + 1,
@@ -190,6 +198,7 @@ void round_all(Multi *m)
       else if (i < in[j].k && picks[in[j].off + i] != toks[in[j].off + i + 1])
         break;
     }
+  }
   for (int j = 0; j < nin; j++)
   {
     Lane *ln = in[j].ln;

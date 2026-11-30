@@ -141,7 +141,7 @@ static int round_drafted(Server *sv, Conv *c, int32_t *t, Answer *a, Lines *l, C
   for (int i = 0; i <= k; i++)
     ss[i] = c->s;
   if (!osmos_batch(sv->e, ss, toks, (uint32_t)k + 1, c->err) ||
-      !server_greedy(sv, a->samp, 0, (uint32_t)k + 1, picks, c->err))
+      !server_picks(sv, a->samp, 0, (uint32_t)k + 1, (uint64_t)c->held.n + 1, picks, c->err))
     return -1;
   for (int i = 0; i <= k; i++) /* row i: the held, then toks[0 .. i]; stop at first draft mismatch */
   {
@@ -205,7 +205,8 @@ static int step_greedy(Server *sv, Conv *c, int32_t *t, Answer *a, Lines *l, Ctl
     return -1;
   if (!ids_push(&c->held, *t))
     return osmos_fail(c->err, "out of memory"), -1;
-  if (!server_greedy(sv, a->samp, 0, 1, t, c->err) || !server_answer(sv, a->samp, &c->held, NULL, 0, 0, t, c->err))
+  if (!server_picks(sv, a->samp, 0, 1, (uint64_t)c->held.n, t, c->err) ||
+      !server_answer(sv, a->samp, &c->held, NULL, 0, 0, t, c->err))
     return -1;
   return 1;
 }
@@ -268,7 +269,8 @@ static void generate(Server *sv, Conv *c, const Gen *g, Lines *l, Ctl *ctl)
     }
   }
   int32_t t;
-  if (!server_greedy(sv, &g->samp, row, 1, &t, c->err) || !server_answer(sv, &g->samp, &c->held, NULL, 0, row, &t, c->err))
+  if (!server_picks(sv, &g->samp, row, 1, (uint64_t)c->held.n, &t, c->err) ||
+      !server_answer(sv, &g->samp, &c->held, NULL, 0, row, &t, c->err))
   {
     fail(sv, c);
     return;

@@ -30,8 +30,8 @@ The installer builds the engine, downloads pinned model files (SHA-256 verified)
 clients only unless `--allow-origin` is set). Useful flags:
 
 - `--abliterated` overlays huihui-ai's abliteration without modifying stock shards (DeepSeek and Qwen).
-- `--npu` enables XRT NPU prompt acceleration beside the GPU (DeepSeek and `qwen38-ud-iq3_xxs`; opt-in, deterministic
-  bits of its own).
+- `--npu` enables XRT NPU prompt acceleration beside the GPU (DeepSeek, `qwen38-ud-iq3_xxs`, and `osmos1.7b`; opt-in,
+  strictly deterministic across splits and batches, bits of its own).
 - `--have <dir>` reuses local files; `--doctor` checks GPU memory limit, ROCm, power profile, `O_DIRECT`, and disk.
 - `--rig` registers the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>`
   (`--rig-dev` uses this checkout). Manage versions with `--upgrade [ver] [--rows ...]`, `--rollback`, `--versions`,
@@ -57,67 +57,101 @@ fills orphaned tool calls). Override context with `--ctx` (`512k`, `1m`, ...).
 | `inkling-2-mini-liberated-s` | 12.15 GB (14.1 GiB resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`) `Q2_0-hybrid` (NVFP4 core + Q2_0 outer + Q8_0 dense): faster & leaner |
 | `osmos1.7b` | 1.85 GB + 0.8 MB LSA maps | 256K | small fast agent model (LFM3-1.7B, sparse long context) |
 
-## Speed
+## Benchmarks (osmos 0.21.0)
 
-Measured on one Strix Halo (`performance` profile, nothing else running). All 6 packs produce bit-for-bit identical
-answers across 1, 2, 4, and 8 streams and between plain and drafted (0 hash diffs against 0.19.0 / 0.18.x baselines).
+All benchmarks below were measured on one AMD Strix Halo (`performance` profile, nothing else running) on `osmos 0.21.0`.
+Every multi-stream and single-stream benchmark hashes every stream's and every turn's output tokens: across 1, 2, 4,
+and 8 concurrent streams, plain and drafted, and against prior release baselines (`0.20.x` / `0.18.0`), all packs
+produce **0 hash diffs**.
 
-### Multi-stream throughput (osmos 0.20.0)
+### Pure decode scaling (`tools/serve/decode_bench.py`)
 
-**Seeded multi-conversation workload** (`tools/serve/throughput_bench.py`, `osmos-serve --parallel N`, 4 turns of
-2K-4K new tokens per stream across two conversations with fresh, in-place, and SSD-slot turns; clean decode tok/s when
-no stream is reading a prompt):
+- **What it does:** Sends distinct 2,048-token prompts to `N` concurrent streams (`1, 2, 4, 8`; `1, 2, 4` for
+  SSD-streamed `osmos-evo-inkling`), decodes 128 greedy tokens per stream in both plain and drafted modes, measures
+  aggregate decode throughput strictly after all streams finish prefill, and checks every stream's answer hash across
+  all stream counts, modes, and the prior release baseline.
+- **Why we run it:** Isolates pure post-prefill decode bandwidth, batched drafter efficiency, and multi-lane scaling
+  from prompt prefill and slot I/O noise, while proving bit-exact stream-count and drafted == plain invariance.
 
-| Pack | Drafted: 1 / 2 / 4 / 8 streams | Plain: 1 / 2 / 4 / 8 streams | Peak multi-lane gain vs 0.19.0 |
-| --- | ---: | ---: | ---: |
-| `osmos1.7b` (no drafter) | | 90.1 / 160.6 / 257.6 / **343.5** tok/s | **+43.9%** at S=8 (wall -22.9%) |
-| `qwen38-ud-iq3_xxs` | 75.9 / 67.6 / 63.5 / **70.6** | 30.4 / 32.9 / 41.4 / **56.9** | **+9.2%** drafted / **+9.7%** plain at S=8 |
-| `inkling-2-mini` | 36.8 / 40.0 / 52.4 / **57.0** | 28.4 / 32.7 / 44.0 / **50.9** | **+28.0%** drafted / **+13.1%** plain at S=8 |
-| `osmos-evo-1017` | 33.2 / **37.9** / 36.0 / 34.6 | 18.3 / 24.3 / 29.6 / **36.4** | **+12.7%** at S=2 / **+8.0%** at S=8 drafted |
-| `hy4-flash` | 28.7 / 30.3 / 31.5 / **35.1** | 18.0 / 20.7 / 20.8 / **29.6** | **+21.3%** at S=4 / **+19.5%** at S=8 drafted |
-| `osmos-evo-inkling` (1/2/4) | 19.5 / **20.6** / 18.7 | 16.0 / 15.7 / **16.6** | **+5.5%** at S=2 drafted / **+10.2%** at S=4 plain |
-
-**Pure 2K-prompt decode scaling** (`tools/serve/decode_bench.py`, 2,048-token distinct prompts, 128-token greedy
-answers, strictly post-prefill decode tok/s; Small measured at 1 and 4 streams):
-
-| Pack | Plain: S=1 -> S=8 (scaling) | Drafted: S=1 -> S=8 (scaling) |
+| Pack | Plain: 1 / 2 / 4 / 8 streams (scaling) | Drafted: 1 / 2 / 4 / 8 streams (scaling) |
 | --- | ---: | ---: |
-| `osmos1.7b` (no drafter) | 95.2 -> **543.8 tok/s (5.71x)** | |
-| `qwen38-ud-iq3_xxs` | 30.0 -> **96.5 tok/s (3.22x)** | 39.7 -> **106.7 tok/s (2.69x)** |
-| `inkling-2-mini` | 28.6 -> **81.2 tok/s (2.84x)** | 34.7 -> **96.0 tok/s (2.77x)** |
-| `osmos-evo-1017` | 17.3 -> **62.0 tok/s (3.58x)** | 27.4 -> **64.7 tok/s (2.37x)** |
-| `hy4-flash` | 14.1 -> **47.4 tok/s** | 18.5 -> **52.5 tok/s** |
-| `osmos-evo-inkling` (S=1 -> S=4) | 12.5 -> **26.4 tok/s (2.11x)** | 15.4 -> **30.6 tok/s (1.99x)** |
+| `osmos1.7b` (no drafter) | 101.0 / 196.1 / 360.8 / **544.6 tok/s (5.39×)** | |
+| `qwen38-ud-iq3_xxs` | 29.6 / 51.3 / 61.0 / **97.4 tok/s (3.30×)** | 40.1 / 61.9 / 78.1 / **109.6 tok/s (2.73×)** |
+| `inkling-2-mini` | 29.2 / 42.4 / 58.8 / **82.9 tok/s (2.84×)** | 35.7 / 51.6 / 71.9 / **98.6 tok/s (2.76×)** |
+| `inkling-2-mini-liberated` | 29.2 / 42.3 / 65.2 / **86.2 tok/s (2.95×)** | 34.4 / 50.0 / 79.6 / **103.3 tok/s (3.00×)** |
+| `inkling-2-mini-liberated-s` | 35.5 / 41.4 / 64.2 / **84.7 tok/s (2.38×)** | 42.1 / 48.9 / 74.9 / **99.2 tok/s (2.36×)** |
+| `osmos-evo-1017` | 17.1 / 28.9 / 38.7 / **60.6 tok/s (3.54×)** | 26.5 / 39.9 / 50.6 / **63.5 tok/s (2.40×)** |
+| `hy4-flash` | 13.8 / 18.3 / 36.5 / **48.0 tok/s (3.47×)** | 17.0 / 28.3 / 43.7 / **54.0 tok/s (3.19×)** |
+| `osmos-evo-inkling` (1 / 2 / 4) | 12.6 / 20.9 / **23.3 tok/s (1.84×)** | 16.1 / 24.9 / **32.4 tok/s (2.01×)** |
 
-### Agents (osmos 0.20.0)
+### Multi-conversation throughput (`tools/serve/throughput_bench.py`)
 
-`tools/serve/agent_bench.py` (Maya's harness ported): 4 concurrent agents × 8 turns each (4K-12K initial prompt,
-150-2K tool results with 10% 5K-20K file reads, 0.5-5 s tool sleep; 98,757 new prompt tokens, up to 8,003 answer
-tokens, 131K context, drafted where available). Every turn answered and every later turn continued in place:
+- **What it does:** Drives `osmos-serve --parallel N` across `1, 2, 4, 8` streams (`1, 2, 4` for `osmos-evo-inkling`),
+  each stream running 4 seeded turns of 2K–4K new prompt tokens (up to 384 answer tokens) across two alternating
+  conversations — exercising fresh starts, in-place continuation, and SSD slot save/restore (`--slot-ram-gb 0`) — in
+  both drafted and plain modes with full cross-stream/mode/baseline hash verification.
+- **Why we run it:** Measures realistic mixed prefill, decode, and KV-slot swap throughput under concurrency rather
+  than single-turn decode alone, and proves bit-exactness across slot save/restore and interleaved scheduling.
 
-| | `osmos1.7b` | `inkling-2-mini` | `qwen38-ud-iq3_xxs` | `hy4-flash` | `osmos-evo-1017` |
+| Pack | Drafted clean decode: 1 / 2 / 4 / 8 streams | Plain clean decode: 1 / 2 / 4 / 8 streams | S=8 drafted wall (S=4 Small) |
+| --- | ---: | ---: | ---: |
+| `osmos1.7b` (no drafter) | | 96.2 / 171.7 / 272.5 / **361.3 tok/s** | **47.5 s** (plain) |
+| `qwen38-ud-iq3_xxs` | **76.1** / 64.8 / 72.3 / **75.7 tok/s** | 30.7 / 34.4 / 39.6 / **56.7 tok/s** | **178.8 s** |
+| `inkling-2-mini` | 37.6 / 39.4 / 52.5 / **57.4 tok/s** | 28.9 / 32.4 / 43.8 / **52.4 tok/s** | **166.4 s** |
+| `osmos-evo-1017` | 32.6 / **37.4** / 34.2 / 33.4 tok/s | 17.8 / 24.2 / 30.1 / **34.6 tok/s** | 519.8 s |
+| `hy4-flash` | 29.4 / 31.4 / 32.8 / **35.4 tok/s** | 17.9 / 20.2 / 21.9 / **29.7 tok/s** | **329.1 s** |
+| `osmos-evo-inkling` (1 / 2 / 4) | **22.5** / 22.3 / 18.6 tok/s | **17.6** / 17.2 / 17.0 tok/s | 318.3 s |
+
+### Concurrent coding agents (`tools/serve/agent_bench.py`)
+
+- **What it does:** Simulates 4 concurrent coding agents × 8 turns each (4K–12K initial prompt, 150–2K tool results with
+  10% 5K–20K file reads, 0.5–5 s tool sleeps; 98,757 new prompt tokens, up to 8,003 answer tokens, 131K context,
+  drafted where available).
+- **Why we run it:** Captures real end-to-end agent responsiveness — p50/p95 time-to-first-token, turn-completion
+  latency, and total wall time — where `libevt` prompt-vs-decode scheduling, prefix caching, and batched drafting
+  dominate user-visible latency. Every pack answered 32/32 turns with 28/28 later turns continuing in place.
+
+| Metric | `osmos1.7b` | `inkling-2-mini` | `qwen38-ud-iq3_xxs` | `hy4-flash` | `osmos-evo-1017` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Wall time, all 32 turns (0.19.0) | **78.2 s** (88.6) | **162.2 s** (201.4) | **178.0 s** (187.7) | **383.1 s** (418.7) | 433.7 s (426.0*) |
-| First token, p50 / p95 | **0.85 / 5.4 s** | **1.58 / 19.0 s** | 2.28 / 25.4 s | **4.23 / 45.2 s** | 8.25 / 52.2 s |
-| Turn done, p50 / p95 | **6.5 / 11.3 s** | **10.2 / 32.6 s** | **9.7 / 42.5 s** | **37.3 / 89.8 s** | 46.4 / **83.9 s** |
+| Wall time (all 32 turns) | **75.5 s** | **151.4 s** | **181.2 s** | **359.0 s** | **453.7 s**\* |
+| First token, p50 / p95 | **0.82 / 5.63 s** | **1.53 / 17.85 s** | **2.33 / 24.08 s** | **3.91 / 54.08 s** | **7.85 / 53.33 s** |
+| Turn done, p50 / p95 | **6.03 / 10.66 s** | **9.89 / 30.43 s** | **11.95 / 42.68 s** | **35.55 / 83.83 s** | **50.10 / 84.03 s** |
 
-\*`osmos-evo-1017` sized to 109.2 GiB RAM budget here vs 110.4 GiB in 0.19.0.
+\*`osmos-evo-1017` auto-sized to a 106.3 GiB memory budget (`--fill 8`).
 
-### Single-stream speed, startup TTFT, and recorded agent session
+### Recorded agent session replay (`tools/serve/session_bench.py`)
 
-Single-stream `osmos-api` speed (~3K prompt, 256-token code / prose answers at temperature 0), cold/warm startup TTFT
-(launch to first token; warm reuses `.osmos-fit-<hash>`), and 122-step recorded rig session replay
-(`tools/serve/session_bench.py`, context 6K -> 88K-108K, **bold** = shipped sampling; 0.19.0 full 1,098/1,098 steps,
-re-verified on 0.20.0 via `session_bench.py --fast` across all 9 replays, 72/72 steps drafted == plain == 0.18.0):
+- **What it does:** Replays a real recorded `rig` coding session step by step through the full `osmos-api` HTTP server
+  in both shipped pack sampling mode and greedy mode (drafted and plain), verifying that every reply parses cleanly in
+  the model's native chat/tool dialect, never loops, matches drafted == plain bit-for-bit, holds flat GPU memory, and
+  matches prior release baselines with 0 answer diffs.
+- **Why we run it:** Exercises the entire production stack — HTTP streaming, chat templates, special-token defusing,
+  tool-call parsing, position-keyed sampling, prefix reuse, and speculative verification — on real multi-turn agent
+  traffic. All 9 `session_bench.py --fast` replays (6 greedy + 3 sampled, 72/72 steps) plus all 6 packs in shipped mode
+  passed with **0 diffs** against `0.20.1` / `0.18.0` baselines and **0 loops**.
 
-| Pack | Prompt (~3K) | Decode drafted (code/prose) | Decode plain (code/prose) | TTFT first / later | 122-step session (drafted / plain) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `inkling-2-mini` | 1,254 tok/s | **46.0** / **42.6** tok/s | 29.0 / 29.1 | 5.6 / **3.9 s** | **49.7** / 22.5 tok/s (T=1; 54.5 greedy) |
-| `qwen38-ud-iq3_xxs` | 963 | **51.5** / **44.2** | 30.9 / 31.0 | 20.2 / **14.7 s** | **60.4** / 29.0 (greedy) |
-| `osmos-evo-1017` | 398 | **28.5** / **23.8** | 18.6 / 19.1 | 27.8 / **21.0 s** | **35.3** / 19.0 (T=1; 41.9 greedy) |
-| `hy4-flash` | 480 | **27.2** / **25.0** | 19.0 / 19.0 | 20.6 / **15.5 s** | **33.5** / 17.7 (greedy) |
-| `osmos-evo-inkling` | 370 | **21.3** / **20.2** | 16.3 / 17.2 | 37.7 / **19.3 s** | 23.8 / 13.3 (greedy) |
-| `osmos1.7b` | **5,706** | | **96.5** / **96.1** | 1.0 / **0.8 s** | **71.0** (T=0.1; 82.8 greedy) |
+| Pack | Shipped mode | Step-0 prompt (`0.20.1 → 0.21.0`) | Median decode, drafted / plain (`--fast`) | Wall (`--fast`, drafted / plain) |
+| --- | --- | ---: | ---: | ---: |
+| `osmos1.7b` | T=0.1, top\_k=50 | 5,368 → **5,649 tok/s (+5.2%)** | **92.3** tok/s (92.1 greedy) | **10.3 s** |
+| `inkling-2-mini` | T=1.0, kv\_q8 | 1,291 → **1,393 tok/s (+7.9%)** | **81.6** / 28.5 tok/s (**87.4** / 28.7 greedy) | **29.2** / 40.4 s (23.5 greedy) |
+| `qwen38-ud-iq3_xxs` | greedy | 868 → **914 tok/s (+5.2%)** | **68.9** / 30.8 tok/s | **28.3** / 41.1 s |
+| `hy4-flash` | greedy | 498 → **554 tok/s (+11.2%)** | **35.6** / 18.1 tok/s | **42.2** / 53.2 s |
+| `osmos-evo-1017` | T=1.0, top\_p=1.0 | 205 → **241 tok/s (+17.4%)** | **41.3** / 18.6 tok/s (**42.2** / 18.4 greedy) | **73.2** / 89.3 s (72.9 greedy) |
+| `osmos-evo-inkling` | T=1.0 | 344 → **378 tok/s (+9.7%)** | **35.9** tok/s (28.5 / 18.1 greedy) | **84.9 s** (80.3 / 92.4 greedy) |
+
+### XDNA 2 NPU prompt acceleration (`--npu`, opt-in)
+
+- **What it does:** Runs 8,192-token prompt prefill (`step=4096`) with AMD XDNA 2 statically partitioned alongside the
+  Radeon 8060S GPU (`dbench`, `q4x_bench`, `lfm3_run`), paired with live end-to-end hardware determinism tests
+  (`tests/gpu/test_npu_live_gpu.hip`).
+- **Why we run it:** Offloads prompt-phase FFN compute onto the idle 32-core XDNA 2 NPU without hurting bandwidth-bound
+  decode, while strictly preserving split, batch (`S=1 == S=2`), and repeat bit-exactness (0 differing bits).
+
+| Pack | Partition | GPU-only 8K prompt | GPU + XDNA 2 NPU | Quality & Determinism |
+| --- | --- | ---: | ---: | --- |
+| `osmos-evo-1017` | static Bresenham `share=0.08` | 630 tok/s | **646 tok/s (+2.5%)** | identical greedy tokens; static `"NPU2"` ownership |
+| `qwen38-ud-iq3_xxs` | static Bresenham `share=0.06` | 938 tok/s | **947 tok/s (+1.0%)** | identical greedy tokens; 0 differing bits across splits & `S=2` |
+| `osmos1.7b` | static dense `Q8_0` cols `[0, 1024)` | 7,038 tok/s | **7,118 tok/s** (peak **7,164**, +1.1–2.7%) | `KL 0.000122`, `dPPL +0.026%`, 64/64 greedy match, 0 differing bits across splits, `S=2`, `max=128` |
 
 ### The machine
 
@@ -172,16 +206,6 @@ Q5_K, and layers 10-19 expert gate/up to IQ2_XXS (`tools/evo`), shipped as a ref
   keys/token past 4,612); prompts 5,419 / 3,718-3,955 / 3,489-3,653 / 3,332-3,443 tok/s at 3K / 32K / 128K / 256K;
   decode 87-100 tok/s at 32K-128K, 84-90 at 256K; 9/9 needle recall across 32K/128K/256K; KL 0.00038 vs BF16 (99.0%
   top-1).
-
-## Against other engines
-
-Measured on the same machine (`performance` profile, greedy, osmos 0.9.0 baseline).
-
-| Comparison | Prompt | Decode, plain | Decode, drafted | Notes |
-| --- | --- | --- | --- | --- |
-| **DeepSeek UD-IQ2_XXS vs [Maya](https://github.com/mw00/project-maya) v1.1.65** (64K) | 2K: **330** vs 220; 8K: **580** vs 440 | **14.7 / 14.4 / 13.7** vs 12.6 / 10.8 / 9.8 | **29.0 / 22.1 / 27.4** vs 17.6 / 10.9 / 11.0 | 1.3-1.5× prompts, 1.3× plain, 2.0× drafted |
-| **Qwen3.8 UD-IQ3_XXS vs [llama.cpp](https://github.com/ggml-org/llama.cpp) 7d7f028** | 2K: **1,012** vs 574; 64K: **865** vs 374 | **29.1** vs 26.5 (16K: **28.5** vs 24.0) | **50.7** (MTP) vs n/a | 1.7-2.3× prompts, 1.19× plain at 16K |
-| **Qwen3.8 UD-IQ3_XXS vs [Strata](https://github.com/Niko1221/Strata) 0.2.13.1** (128K) | 2K/4K/16K: **898/884/891** vs 517/666/742 | 29.1-29.2 vs **29.4-30.7** (**2.14** vs 2.45 Wh) | DFlash2: **83.5/63.2/75.4** vs 71.4/54.3/59.9 (**1.44** vs 1.85 Wh) | 1.2-1.7× prompts; 1.16-1.26× DFlash2 on 22% less energy |
 
 ## How it works
 

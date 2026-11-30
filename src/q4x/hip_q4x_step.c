@@ -3,6 +3,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/q4x/ple.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/run/gpu.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -287,7 +288,8 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
                         NULL) == hipSuccess;
   if (ok)
     q4x_seen(f, "result_norm", -1, b->mixed, (uint64_t)n * g->n_embd), stage = "the logits";
-  const bool done = ok && head(f, r, runs, n, row0) && q4x_overflow_read(f) && hipStreamSynchronize(NULL) == hipSuccess;
+  const bool done = ok && head(f, r, runs, n, row0) && q4x_overflow_read(f) &&
+                    gpu_stream_wait(f->wait_ev, NULL, n <= Q4X_SIDE_STEP);
   if (!done)
   {
     (void)hipDeviceSynchronize(); /* drain any side-stream work before releasing membrane holds */

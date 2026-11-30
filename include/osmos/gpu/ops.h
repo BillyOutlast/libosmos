@@ -26,6 +26,10 @@ bool ops_rms_ptrs(const float *const *xs, uint32_t rows, uint32_t n, const float
    untouched). y, h and xn dim floats a row (6,144 at most), rows apart; y overwritten with its normed rows */
 bool ops_rms_add_rms(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim, uint32_t rows,
                      float *xn, void *stream);
+/* ops_rms_add_rms, writing beside (or instead of, when xn is NULL) xn the tiled f16 mm_x16_whole would make of it
+   (rows past `rows` to a whole tile zeroed; *overflow set past f16) when w_next and x16 are non-NULL */
+bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                         uint32_t rows, float *xn, void *x16, int32_t *overflow, void *stream);
 bool ops_rms_x16(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
                  uint32_t y_stride, void *x16, int32_t *overflow, void *stream);
 /* Inkling's loop control then a norm in one launch: row t's values out = x - tanh(forget) x + tanh(gain) m
@@ -54,6 +58,10 @@ typedef struct OpsRmsPart
 } OpsRmsPart;
 bool ops_rms_x16_many(const OpsRmsPart *parts, uint32_t count, uint32_t n, float eps, uint32_t rows,
                       int32_t *overflow, void *stream);
+/* ops_rms_x16_many with per-part loop control (OpsCtrl; out may be NULL to skip writing F32 intermediate):
+   each part computes ink2_loop_ctrl then ops_rms_x16_at in one launch - exact bits of both. */
+bool ops_rms_x16_ctrl_many(const OpsCtrl *ctrls, const OpsRmsPart *parts, uint32_t count, uint32_t n, float eps,
+                           uint32_t rows, int32_t *overflow, void *stream);
 #define OPS_HC_PARTS 64
 bool ops_hc_dot(const float *fn, const float *h, uint32_t hc, uint32_t dim, uint32_t n_tok, float *partial,
                 void *stream);
@@ -175,6 +183,8 @@ bool ops_swiglu(const float *g, const float *u, uint32_t n, float lim, const flo
                 void *stream);
 bool ops_swiglu_x16(const float *g, const float *u, uint32_t n, float lim, const float *scale, uint32_t n_tok,
                     float *h, void *x16, int32_t *overflow, void *stream);
+bool ops_swiglu_x16_rows(const float *g, const float *u, uint32_t n, float lim, const float *scale,
+                         const int32_t *idx, uint32_t slots, void *x16, int32_t *overflow, void *stream);
 bool ops_swiglu_lane(const float *g, const float *u, uint32_t n, float lim, const float *scale, uint32_t n_tok,
                      float *h, void *stream);
 bool ops_gather_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
@@ -190,8 +200,11 @@ bool ops_copy(void *dst, const void *src, uint64_t bytes, void *stream);
 uint64_t ops_argmax_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);
+uint64_t ops_sample_scratch(uint32_t rows);
 bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t *out,
                 void *stream);
+bool ops_sample_batch(const float *x, uint32_t n, uint32_t rows, uint32_t stride, float temperature, float top_p,
+                      uint32_t top_k, const float *u, int32_t *out, void *scratch, void *stream);
 bool ops_wait(const uint32_t *flag, uint32_t value, void *stream);
 bool ops_copy_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
 

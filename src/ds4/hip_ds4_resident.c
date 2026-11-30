@@ -223,7 +223,7 @@ static uint64_t built(const Forward *f) { return f->bufs.bytes + resident_bytes(
 /* the experts through the membrane (osmos/mem/experts.h): the shared plan, the whole build's budget - the experts'
    room what the rest leaves (the build so far, the stream, the slack; budget 0 the least: a layer's) - their warm
    start read at the first step (membrane_warm), not here: fit.h's builds */
-bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, char *err)
+bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
   uint32_t *order = expert_order(f, picks);
@@ -236,7 +236,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, char *err)
   if (ok)
   {
     Experts ex;
-    f->pool_room = plan.room;
+    f->pool_room = plan.room, plan.huge_pages = huge_pages;
     ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, order, &plan, ARENA_GRAIN, FWD_FETCH_THREADS,
                         copy_on_stream, NULL, f->ahead_limit, false, &ex, err);
     f->mem = ex.mem, f->hs = ex.slots, f->hs_stream = ex.stream;

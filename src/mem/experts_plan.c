@@ -71,6 +71,6 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
       break;
   }
   free(warm);
-  *p = (ExpertsPlan){room, stream_room, largest, all, n_warm};
+  *p = (ExpertsPlan){room, stream_room, largest, all, n_warm, false}; /* (huge_pages: the caller's) */
   return true;
 }

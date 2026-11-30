@@ -20,6 +20,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/run/gpu.h"
 #include "osmos/mem/arena.h"
 #include "osmos/err.h"
 
@@ -192,6 +193,8 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
            ink2_forward_destroy(f), NULL;
   if (!buffers(f))
     return osmos_fail(err, "GPU memory refused (the step's buffers)"), ink2_forward_destroy(f), NULL;
+  if (!(f->wait_ev = gpu_event_create()))
+    return osmos_fail(err, "the wait event not made"), ink2_forward_destroy(f), NULL;
   f->mtp = o->mtp;
   if (f->mtp && !ink2_mtp_up(f, err))
     return ink2_forward_destroy(f), NULL;
@@ -232,6 +235,8 @@ void ink2_forward_destroy(Ink2Forward *f)
             ms.wait_ns[1] * 1e-9);
   }
   hipDeviceSynchronize();
+  gpu_event_destroy(f->wait_ev);
+  gpu_event_destroy(f->md.ev);
   attn_core_destroy(f->attn[0]), attn_core_destroy(f->attn[1]);
   for (int l = 0; l < INK2_MTP_MAX_LAYERS; l++)
     attn_core_destroy(f->md.attn[l]);

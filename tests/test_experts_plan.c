@@ -89,7 +89,7 @@ static ExpertsPlan ref_plan(const PoolUnit *u, uint32_t L, uint32_t E, const uin
     if (settled || !budget)
       break;
   }
-  return (ExpertsPlan){room, stream_room, largest, all, n_warm};
+  return (ExpertsPlan){room, stream_room, largest, all, n_warm, false};
 }
 
 int main(void)
