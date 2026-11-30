@@ -87,7 +87,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!(e->dg = gguf_create(o->drafter, err)))
       return e_destroy(e), NULL;
     const Lfm3Geometry *geo = &m->w->geo;
-    const Q4xDflashTarget t = {geo->n_embd, geo->n_vocab, geo->n_layers};
+    const Q4xDflashTarget t = {geo->n_embd, geo->n_vocab, geo->n_layers, 0, false};
     if (!(e->df = q4x_dflash_create_for(e->dg, &t, err)))
       return e_destroy(e), NULL;
   }

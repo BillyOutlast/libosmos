@@ -242,6 +242,8 @@ static bool lane_positions(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, ui
 
 bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
+  if (f && f->df)
+    return ink2_df_seed(f, s, from, to, err);
   if (!f || !s || s->f != f || !f->mtp)
     return osmos_fail(err, "no forward with a drafter, or a sequence of another forward");
   if (s->failed)
@@ -342,6 +344,24 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
                         float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                         char err[OSMOS_ERR])
 {
+  if (f && f->df)
+  {
+    if (!s || !y || !counts || !lanes || lanes > INK2_DRAFT_LANES || (max && (!drafts || !conf || stride < max)))
+      return osmos_fail(err, "no forward with a drafter, no sequences or room, or not 1 .. INK2_DRAFT_LANES of them");
+    for (uint32_t i = 0; i < lanes; i++)
+      for (uint32_t j = 0; j < i; j++)
+        if (s[j] == s[i])
+          return osmos_fail(err, "a sequence twice");
+    for (uint32_t i = 0; i < lanes; i++)
+    {
+      const int k = ink2_df_draft(f, s[i], y[i], max, conf_min, cum_min, drafts + (uint64_t)i * stride,
+                                  conf + (uint64_t)i * stride, err);
+      if (k < 0)
+        return false;
+      counts[i] = k;
+    }
+    return true;
+  }
   if (!f || !f->mtp || !s || !y || !counts || !lanes || lanes > INK2_DRAFT_LANES ||
       (max && (!drafts || !conf || stride < max)))
     return osmos_fail(err, "no forward with a drafter, no sequences or room, or not 1 .. INK2_DRAFT_LANES of them");
@@ -429,6 +449,8 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
 int ink2_seq_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                    float *conf, char err[OSMOS_ERR])
 {
+  if (f && f->df)
+    return ink2_df_draft(f, s, y, max, conf_min, cum_min, drafts, conf, err);
   int n = 0;
   return ink2_seq_draft_all(f, &s, &y, 1, max, conf_min, cum_min, drafts, conf, max, &n, err) ? n : -1;
 }

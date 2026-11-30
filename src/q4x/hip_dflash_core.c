@@ -33,7 +33,8 @@ static bool mat2(const DfHost *h, const GgufTensor *t0, uint32_t rows0, float *y
 bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t max_tokens, uint32_t max_ctx,
                 uint32_t ring)
 {
-  const uint64_t n = max_tokens, B = (uint64_t)g->block, D = (uint64_t)g->n_embd, V = (uint64_t)g->n_vocab;
+  const uint64_t n = max_tokens, B = (uint64_t)g->block, D = (uint64_t)g->n_embd,
+                 V = (uint64_t)(g->valid_vocab ? g->valid_vocab : g->n_vocab);
   const uint64_t kv = (uint64_t)g->n_kv_heads * g->head_dim, q = (uint64_t)g->n_heads * g->head_dim;
   const uint64_t rows = n > B ? n : B, dyn = 2ull * Q4X_DFLASH_CONV * (D / (uint64_t)g->conv_group);
   const uint64_t ff = (uint64_t)g->ff, k = (uint64_t)g->sel_top_k, iota = (uint64_t)max_ctx + B;
@@ -144,7 +145,8 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err)
 {
   const Q4xDflashGeometry *g = &df->geo;
-  const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab, R = (uint32_t)g->sel_rank;
+  const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd,
+                 V = (uint32_t)(g->valid_vocab ? g->valid_vocab : g->n_vocab), R = (uint32_t)g->sel_rank;
   const uint32_t K = (uint32_t)g->sel_top_k;
   hipStream_t s = (hipStream_t)h->stream;
   d->pin_tok[0] = y; /* (the pinned row free: the draft before synchronized at its end) */
@@ -158,12 +160,16 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
   ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, B, d->hn, D, s);
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)B * D);
-  ok = ok && h->head(h->ctx, d->hn + D, D, n, d->logits) &&
-       q4x_df_topk(d->logits, n, V, K, d->val, d->idx, s) &&
+  ok = ok && h->head(h->ctx, d->hn + D, D, n, d->logits);
+  if (ok && g->softcap > 0.0f && !g->softcap_after)
+    ok = q4x_df_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
+  ok = ok && q4x_df_topk(d->logits, n, V, K, d->val, d->idx, s) &&
        h->mat(h->ctx, df->sel_proj, R, D, d->hn + D, D, n, d->hp, R) &&
        q4x_df_select(d->val, d->idx, n, K, d->hp, R, h->dev(h->ctx, df->sel_pred), h->dev(h->ctx, df->sel_succ), y,
-                     d->path, s) &&
-       q4x_top_fast(d->logits, V, n, V, d->top_id, d->top_p, d->top_part, s) &&
+                     g->softcap_after ? g->softcap : 0.0f, d->path, s);
+  if (ok && g->softcap > 0.0f && g->softcap_after)
+    ok = q4x_df_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
+  ok = ok && q4x_top_fast(d->logits, V, n, V, d->top_id, d->top_p, d->top_part, s) &&
        hipMemcpyAsync(d->pin_path, d->path, n * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_idx, d->idx, n * K * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_val, d->val, n * K * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
@@ -186,7 +192,9 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
       c++;
     if (c == K)
       return osmos_fail(err, "the selector's pick not one of its candidates"), -1;
-    const float p = d->pin_p[kept] * expf(val[c] - val[0]);
+    const float vc = g->softcap_after && g->softcap > 0.0f ? g->softcap * tanhf(val[c] / g->softcap) : val[c];
+    const float v0 = g->softcap_after && g->softcap > 0.0f ? g->softcap * tanhf(val[0] / g->softcap) : val[0];
+    const float p = d->pin_p[kept] * expf(vc - v0);
     if (!draft_accept(p, conf_min, cum_min, &cum))
       break;
     drafts[kept] = d->pin_path[kept], conf[kept] = p;

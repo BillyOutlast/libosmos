@@ -59,7 +59,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
   uint32_t nb = 0;
   f->passes++;
   ink2_pf(f, PF_HEAD);
-  for (uint32_t r = 0; f->mtp && r < runs; r++) /* the drafter's taps: each run's rows of the step's */
+  for (uint32_t r = 0; (f->mtp || f->df) && r < runs; r++) /* the drafter's taps: each run's rows of the step's */
     seqs[r]->tap_row0 = at[r], seqs[r]->tap_pos0 = seqs[r]->pos, seqs[r]->tap_step = f->steps;
   /* the slots in their order: the prelude, the core `passes` times (each from the prelude's output and blocks; a pass
      after the first its own slots and its layers' messages from the pass before's bank), the tail */
@@ -101,6 +101,9 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
                                                               running partial */
       if (f->mtp->targets[k] == step) /* (a step of the slots' order: unlooped, the layer) */
         GPU(ink2_mtp_tap(f, k, f->h, n, 0));
+    for (int k = 0; f->df && k + 1 < f->df->geo.n_taps; k++)
+      if (f->df->geo.taps[k] == step)
+        GPU(ink2_df_tap(f, k, f->h, n, 0));
     const float *aq = f->h, *ak = f->h, *av = f->h;
     if (d->attn_res_q)
     {
@@ -330,13 +333,15 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
   if (slot0 + kept > f->logit_rows)
     return osmos_fail(err, "a step's kept rows past the logits' (Ink2Options' logit_rows)");
   f->n_slots += kept;
-  if (kept || f->mtp)
+  if (kept || f->mtp || f->df)
   {
     GPU(ink2_attn_res(f->out_res_q, 1, f->blocks, nb, maxb, f->h, n, C, g->rms_eps, res_scale, f->tmp, f->res_sc,
                       f->st));
     GPU(ops_rms(f->tmp, C, C, f->out_norm, g->rms_eps, n, f->xn, C, f->st));
     if (f->mtp) /* the final normed hidden: the last tap */
       GPU(ink2_mtp_tap(f, f->mtp->n_taps - 1, f->xn, n, 0));
+    else if (f->df)
+      GPU(ink2_df_tap(f, f->df->geo.n_taps - 1, f->xn, n, 0));
   }
   const float *xk = f->xn + (uint64_t)first[0] * C; /* the kept rows together: one run's or all kept in place, else gathered */
   if (runs > 1 && kept && kept < n)

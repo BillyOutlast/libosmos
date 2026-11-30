@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""tools/convert/dflash2_gguf.py - incoai/Qwen3.8-Flash-Next-DFlash2 (model.safetensors, config.json: BF16, 1.2 GB) as one
-GGUF osmos's Qwen forward drafts with (osmos/q4x/dflash.h): its linear weights Q8_0 (the MTP head's type), its norms and
-the dynamic convolutions' base kernels F32, the selector's two codebooks Q8_0 rows (a token's 256 gathered by its id).
-every shape the config's, checked; every size osmos needs in the metadata - nothing implied by a name.
+"""tools/convert/dflash2_gguf.py - a DFlash2 checkpoint (model.safetensors, config.json: BF16, e.g. Qwen3.8 or
+Inkling-2-Mini) as one GGUF osmos's drafter reads (osmos/q4x/dflash.h): its linear weights Q8_0 (the MTP head's type),
+its norms and the dynamic convolutions' base kernels F32, the selector's two codebooks Q8_0 rows (a token's 256
+gathered by its id). every shape the config's, checked; every size osmos needs in the metadata - nothing implied by a
+name.
 
-    python3 tools/convert/dflash2_gguf.py <the drafter's directory> <out.gguf> [--type Q8_0|BF16]
+    python3 tools/convert/dflash2_gguf.py <the drafter's directory> <out.gguf> [--type Q8_0|BF16] [--name <name>]
 
 the names (llama.cpp's where it has one, the MTP head's GGUF the same):
-    fc.weight [12800 -> 2560]  hidden_norm.weight  output_norm.weight (config's norm)
+    fc.weight [T * D -> D]  hidden_norm.weight  output_norm.weight (config's norm)
     blk.N.attn_norm (input_layernorm)  .attn_q .attn_k .attn_v .attn_output  .attn_q_norm .attn_k_norm
     blk.N.ffn_norm (post_attention_layernorm)  .ffn_gate .ffn_up .ffn_down
-    blk.N.attn_conv (attention_conv.base_kernel, [2][2][2560])  .attn_conv_proj (its kernel_projection [2560 -> 640])
+    blk.N.attn_conv (attention_conv.base_kernel, [2][2][D])  .attn_conv_proj (its kernel_projection [D -> 4 * D/G])
     blk.N.ffn_conv  .ffn_conv_proj (mlp_conv's)
-    sel_proj.weight (candidate_selector.hidden_projection [2560 -> 256])  sel_pred.weight, sel_succ.weight (the
-    predecessor / successor codebooks, [vocab][256])
+    sel_proj.weight (candidate_selector.hidden_projection [D -> R])  sel_pred.weight, sel_succ.weight (the
+    predecessor / successor codebooks, [vocab][R])
 """
 import json
 import os
@@ -52,6 +53,7 @@ def main():
         raise SystemExit(__doc__)
     src, dst = sys.argv[1], sys.argv[2]
     qtype = sys.argv[sys.argv.index("--type") + 1] if "--type" in sys.argv else "Q8_0"
+    name = sys.argv[sys.argv.index("--name") + 1] if "--name" in sys.argv else os.path.basename(os.path.abspath(src))
     linear = {"Q8_0": gguf.GGMLQuantizationType.Q8_0, "BF16": gguf.GGMLQuantizationType.BF16}[qtype]
     cfg = json.load(open(os.path.join(src, "config.json")))
     dc = cfg["dflash_config"]
@@ -67,7 +69,7 @@ def main():
         raise SystemExit("biases, tied embeddings or a rope osmos's drafter does not run")
 
     w = gguf.GGUFWriter(dst, ARCH)
-    w.add_name("Qwen3.8-Flash-Next-DFlash2")
+    w.add_name(name)
     w.add_block_count(L)
     w.add_embedding_length(D)
     w.add_feed_forward_length(FF)
@@ -87,6 +89,18 @@ def main():
     w.add_uint32(f"{ARCH}.conv.group", G)
     w.add_uint32(f"{ARCH}.selector.rank", R)
     w.add_uint32(f"{ARCH}.selector.top_k", dc["selector_top_k"])
+    cap = dc.get("final_logit_softcapping")
+    mode = dc.get("selector_softcap_mode")
+    if cap is not None:
+        if not isinstance(cap, (int, float)) or not np.isfinite(cap) or cap <= 0:
+            raise SystemExit(f"invalid final_logit_softcapping: {cap!r}")
+        w.add_float32(f"{ARCH}.final_logit_softcapping", float(cap))
+    if mode is not None:
+        if mode not in ("after_correction", "before_correction"):
+            raise SystemExit(f"unknown selector_softcap_mode: {mode!r}")
+        if cap is None:
+            raise SystemExit("selector_softcap_mode without final_logit_softcapping")
+        w.add_string(f"{ARCH}.selector_softcap_mode", mode)
 
     def put(name, a, shape, kind):
         a = np.ascontiguousarray(W.pop(a) if isinstance(a, str) else a, dtype=np.float32)

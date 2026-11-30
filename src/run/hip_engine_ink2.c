@@ -14,6 +14,7 @@
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/weights.h"
 #include "osmos/model/gguf.h"
+#include "osmos/q4x/dflash.h"
 #include "osmos/run/fit.h"
 
 typedef struct Model
@@ -113,7 +114,8 @@ typedef struct Eng
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
   Ink2Forward *f;
   Gguf *mg;        /* the drafter's file, or NULL */
-  Ink2Mtp *mtp;    /* the drafter, or NULL */
+  Ink2Mtp *mtp;    /* the drafter (DSpark MTP), or NULL */
+  Q4xDflash *df;   /* the drafter (DFlash2), or NULL */
   uint64_t *picks; /* the picks file's counts, or NULL */
 } Eng;
 
@@ -125,6 +127,7 @@ static void e_destroy(void *p)
   rp_print(&e->rp);
   ink2_forward_destroy(e->f);
   ink2_mtp_destroy(e->mtp);
+  q4x_dflash_destroy(e->df);
   gguf_destroy(e->mg);
   free(e->picks);
   free(e);
@@ -149,7 +152,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!ok)
       return osmos_fail(err, "the picks file could not be read, or is not this model's"), e_destroy(e), NULL;
   }
-  /* the drafter: its GGUF (tools/convert/ink2_mtp_gguf.py's) - a directory holding one, or the file */
+  /* the drafter: DSpark MTP (ink2_mtp_gguf.py) or DFlash2 (dflash2_gguf.py) - a directory holding ink2-mtp.gguf, or the file */
   if (o->drafter)
   {
     char path[4096], ierr[OSMOS_ERR] = "";
@@ -161,12 +164,20 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       snprintf(path, sizeof path, "%s", o->drafter);
     if (!(e->mg = gguf_create(path, err)))
       return e_destroy(e), NULL;
-    if (!(e->mtp = ink2_mtp_create(e->mg, m->w, ierr)))
+    const bool dflash = gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2");
+    if (dflash)
+    {
+      const Ink2Geometry *geo = &m->w->geo;
+      const Q4xDflashTarget dt = {geo->n_embd, (int)m->w->output->dims[1], geo->n_slots, geo->n_vocab, true};
+      if (!(e->df = q4x_dflash_create_for(e->mg, &dt, ierr)))
+        return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
+    }
+    else if (!(e->mtp = ink2_mtp_create(e->mg, m->w, ierr)))
       return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
   }
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
   const Ink2Options io = {o->max_ctx, step, 0, e->picks, e->mtp, o->budget,
-                          INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8};
+                          INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8, e->df};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
@@ -215,7 +226,7 @@ static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_t
 static uint32_t e_block(const void *p)
 {
   const Eng *e = p;
-  return e->mtp ? (uint32_t)e->mtp->block - 1 : 0;
+  return e->df ? (uint32_t)e->df->geo.block - 1 : e->mtp ? (uint32_t)e->mtp->block - 1 : 0;
 }
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -228,12 +239,25 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
 }
 
 
-/* the sequences' drafts in passes of INK2_DRAFT_LANES (ink2_seq_draft_all: the drafter once a pass for them all) */
+static int s_draft_df(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
+                      char err[OSMOS_ERR])
+{
+  Eng *e = p;
+  const double t0 = e->rp.on ? now_s() : 0;
+  const int k = ink2_seq_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err);
+  if (k >= 0 && e->rp.on)
+    e->rp.draft_s += now_s() - t0, e->rp.drafts++, e->rp.drafted += (uint64_t)k;
+  return k;
+}
+
+/* the sequences' drafts: DFlash2 a sequence a pass (engine_draft_each); DSpark MTP in passes of INK2_DRAFT_LANES */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
+  if (e->df)
+    return engine_draft_each(e, s_draft_df, seqs, y, n, conf_min, cum_min, drafts, conf, counts, &e->draft_passes, err);
   /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
      confidences than the engine's floor */
   const float floor_ = ink2_forward_whole(e->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;

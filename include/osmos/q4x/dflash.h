@@ -2,6 +2,7 @@
 #define OSMOS_Q4X_DFLASH_H
 
 #include "osmos/err.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "osmos/model/gguf.h"
@@ -19,6 +20,7 @@
 typedef struct Q4xDflashGeometry
 {
   int n_layers, n_embd, n_heads, n_kv_heads, head_dim, ff, n_vocab;
+  int valid_vocab; /* logits & candidate vocabulary (<= n_vocab; Ink2: 200058 vs padded 201024) */
   int window;      /* the attention's sliding window, both ways (its layers are not causal) */
   int block;       /* a round's block: the anchor and block - 1 drafts */
   int mask_token;  /* the drafts' input token */
@@ -27,6 +29,9 @@ typedef struct Q4xDflashGeometry
   int conv_group;  /* the dynamic convolutions' channels a group (a group's own kernel per token) */
   int sel_rank, sel_top_k;
   float eps, rope_base;
+  float softcap;      /* final_logit_softcapping (0: none; Ink2: 30.0) */
+  bool softcap_after; /* true: softcap applied after selector edge correction; false: before */
+  bool final_tap;     /* true: last tap is target_block_count (post-final-norm hidden; Ink2) */
 } Q4xDflashGeometry;
 
 typedef struct Q4xDflashLayer
@@ -49,6 +54,8 @@ typedef struct Q4xDflash
 typedef struct Q4xDflashTarget
 {
   int n_embd, n_vocab, n_layers;
+  int valid_vocab; /* 0: n_vocab; else real unpadded vocab <= n_vocab (Ink2: 200058 vs padded 201024) */
+  bool final_tap;  /* true: last tap must equal n_layers (post-final-norm); false: every tap < n_layers */
 } Q4xDflashTarget;
 
 Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR]);

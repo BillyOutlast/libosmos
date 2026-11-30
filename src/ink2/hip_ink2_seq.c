@@ -111,6 +111,8 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
   }
   if (ok && f->mtp)
     ok = ink2_mtp_seq_make(s);
+  if (ok && f->df)
+    ok = ink2_df_seq_make(s);
   if (!ok)
     return osmos_fail(err, "GPU memory refused (a sequence's caches)"), ink2_seq_destroy(s), NULL;
   return s;
@@ -133,6 +135,7 @@ void ink2_seq_destroy(Ink2Seq *s)
       ledger_free(led, s->vw[l].d);
   }
   ink2_mtp_seq_free(s);
+  ink2_df_seq_free(s);
   free(s);
 }
 
@@ -176,6 +179,8 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
       s->mend = s->pos;
     s->mlast_ok = false;
   }
+  if (s->df_pos > s->pos)
+    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   return true;
 }
 
@@ -270,7 +275,7 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
     s->kw[l].held = s->vw[l].held = 0;
   }
   s->pos = 0, s->reach = 0, s->prompt_end = 0, s->failed = !ok;
-  s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0;
+  s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0, s->df_lo = s->df_pos = 0;
   return ok;
 }
 
@@ -288,6 +293,7 @@ static void settle(Ink2Seq *s, int32_t pos, bool mark)
   }
   s->pos = pos, s->reach = 0, s->prompt_end = 0, s->failed = false;
   s->mfrom = s->mend = 0, s->mlast_ok = false; /* the drafter's context not saved: seeded again from here */
+  s->df_lo = s->df_pos = pos; /* DFlash2 rings not saved: loaded sequence drafts from empty context */
   s->tap_step = 0;        /* no step's taps its own: a seed waits for its next step */
 }
 

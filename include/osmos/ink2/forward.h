@@ -9,6 +9,7 @@
 #include "osmos/ink2/weights.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
+struct Q4xDflash;
 
 /* a sequence's tokens a rollback can drop: a drafted round's (OSMOS_MAX_BLOCK) - its windows and conv histories keep
    that many rows past what the next token reads */
@@ -40,6 +41,7 @@ typedef struct Ink2Options
                             at its destroy (stderr) - a measurement's build */
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  const struct Q4xDflash *dflash; /* DFlash2 drafter (osmos/q4x/dflash.h), or NULL: none (mutually exclusive with mtp) */
 } Ink2Options;
 
 Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, char err[OSMOS_ERR]);

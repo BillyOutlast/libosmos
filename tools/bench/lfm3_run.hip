@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   if (dpath) {
     dg = gguf_create(dpath, gerr);
     if (!dg) return std::fprintf(stderr, "%s\n", gerr), 1;
-    const Q4xDflashTarget t = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers};
+    const Q4xDflashTarget t = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers, 0, false};
     df = q4x_dflash_create_for(dg, &t, err);
     CHECK(df);
   }
