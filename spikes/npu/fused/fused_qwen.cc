@@ -31,7 +31,7 @@ constexpr int NR = NROWS;
 #include "iq4nl_lut.h"
 constexpr int BLK = 8 * 18; // a K-step's bytes a row: 8 blocks of 32
 #elif QFMT == 1
-#include "iq3xxs_tables.h"
+#include "iq3xxs_grid4.h"
 constexpr int BLK = 98;
 #elif QFMT == 2
 #include "iq2s_tables.h"
@@ -46,7 +46,11 @@ constexpr int RB = ROWSTRIDE;
 constexpr int RB = BLK;
 #endif
 
+#ifdef HSTEP
+alignas(64) static uint8_t Bm[NR * 128 * 9 / 8];
+#else
 alignas(64) static uint8_t Bm[NR * 256 * 9 / 8];
+#endif
 
 static inline uint32_t u32_at(const uint8_t *p) {
   const uint16_t *h = (const uint16_t *)p;
@@ -110,11 +114,17 @@ static void decode_tile(const uint8_t *__restrict w) {
         AIE_LOOP_UNROLL_FULL
         for (int l = 0; l < 4; l++) {
           const uint8_t *q = band + 2 + 8 * g + 2 * l;
-#define LO(r) aie::load_v<8>((const int16 *)iq3_lo[q[RB * (r)]])
-#define HI(r) aie::load_v<8>((const int16 *)iq3_hi[q[RB * (r) + 1]])
-          const aie::vector<int16, 64> vi = aie::bit_or(BCAST8(LO), BCAST8(HI));
-#undef LO
-#undef HI
+          alignas(64) uint32_t tmp[32];
+          AIE_LOOP_UNROLL_FULL
+          for (int r = 0; r < 8; r++) {
+            const uint32_t *g0 = iq3_grid4[q[RB * r]];
+            const uint32_t *g1 = iq3_grid4[q[RB * r + 1]];
+            tmp[4 * r + 0] = g0[0];
+            tmp[4 * r + 1] = g0[1];
+            tmp[4 * r + 2] = g1[0];
+            tmp[4 * r + 3] = g1[1];
+          }
+          const aie::vector<int16, 64> vi = aie::load_v<64>((const int16 *)tmp);
 #define S(r) ((uint32_t)ksigns_iq2xs[(aux[r] >> (7 * l)) & 127])
           const uint32_t lo = S(0) | S(1) << 8 | S(2) << 16 | S(3) << 24, hi = S(4) | S(5) << 8 | S(6) << 16 | S(7) << 24;
 #undef S
@@ -319,6 +329,7 @@ static void decode_tile(const uint8_t *__restrict w) {
 // token half (decode_tile's one half, Bm's first), C (2 halves of 64 x NR f32) zeroed at the first; ROWMAJOR the steps
 extern "C" void fused_step_h(const uint8_t *__restrict w, uint8_t *__restrict a, float *__restrict c, int32_t hstep,
                              int32_t mhalf) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
   float *ch = c + mhalf * (64 * NR);
   if (hstep == 0)
     for (int i = 0; i < 64 * NR; i += 16) aie::store_v(ch + i, aie::zeros<float, 16>());
@@ -333,6 +344,7 @@ extern "C" void fused_step_h(const uint8_t *__restrict w, uint8_t *__restrict a,
 
 extern "C" void fused_step_f32(const uint8_t *__restrict w, uint8_t *__restrict a, float *__restrict c, int32_t kstep,
                                int32_t piece) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
   const int half = piece >> 1, kh = piece & 1;
   float *ch = c + half * (64 * NR);
   if (kstep == 0 && kh == 0)

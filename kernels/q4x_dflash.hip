@@ -21,12 +21,14 @@ constexpr uint32_t kHalf = Q4X_DF_HEAD / 2;
 constexpr uint32_t kQ8Block = 32, kQ8Bytes = 34; /* ggml's Q8_0: an f16 scale, then 32 int8 */
 
 
-__global__ void rope_kernel(float* x, uint32_t n_tok, uint32_t heads, uint32_t stride, const int32_t* pos, float base) {
+__global__ void rope_kernel(float* x, uint32_t n_tok, uint32_t heads, uint32_t stride, const int32_t* pos,
+                            int32_t pos0, float base) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= (uint64_t) n_tok * heads * kHalf) return;
   const uint32_t d = (uint32_t) (i % kHalf), h = (uint32_t) (i / kHalf % heads), t = (uint32_t) (i / kHalf / heads);
   float* v = x + (uint64_t) t * stride + (uint64_t) h * Q4X_DF_HEAD;
-  const float a = (float) pos[t] * (float) (1.0 / pow((double) base, 2.0 * d / Q4X_DF_HEAD)); /* its frequency rounded once */
+  const int32_t p = pos ? pos[t] : pos0 + (int32_t) t;
+  const float a = (float) p * (float) (1.0 / pow((double) base, 2.0 * d / Q4X_DF_HEAD)); /* its frequency rounded once */
   const float c = cosf(a), s = sinf(a), x1 = v[d], x2 = v[d + kHalf];
   v[d] = x1 * c - x2 * s, v[d + kHalf] = x2 * c + x1 * s;
 }
@@ -55,7 +57,7 @@ __global__ void ring_kernel(float* ring, uint32_t ring_rows, const float* x, uin
 
 __device__ inline bool better(float a, int32_t ia, float b, int32_t ib) { return a > b || (a == b && ia < ib); }
 
-// a block a row: each thread its strided values' k best (insertion), then thread 0 the block's k best of those
+// a block a row: each thread its strided values' k best (insertion), then 3-stage parallel tree merge (256 -> 32 -> 4 -> 1)
 __global__ void topk_kernel(const float* logits, uint32_t vocab, uint32_t k, float* val, int32_t* idx) {
   __shared__ float sv[kThreads * Q4X_DF_TOPK];
   __shared__ int32_t si[kThreads * Q4X_DF_TOPK];
@@ -72,16 +74,35 @@ __global__ void topk_kernel(const float* logits, uint32_t vocab, uint32_t k, flo
   }
   for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
   __syncthreads();
+  auto merge_lists = [&](uint32_t first_list, uint32_t n_lists) {
+    for (uint32_t j = 0; j < k; j++) v[j] = sv[first_list * k + j], id[j] = si[first_list * k + j];
+    for (uint32_t l = 1; l < n_lists; l++) {
+      const uint32_t base = (first_list + l) * k;
+      for (uint32_t m = 0; m < k; m++) {
+        const float x = sv[base + m];
+        const int32_t ii = si[base + m];
+        if (!better(x, ii, v[k - 1], id[k - 1])) break; /* sorted descending: rest cannot beat v[k - 1] */
+        uint32_t j = k - 1;
+        for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
+        v[j] = x, id[j] = ii;
+      }
+    }
+  };
+  // Stage 1: 32 threads merge 8 sorted lists each (256 -> 32)
+  if (threadIdx.x < 32) merge_lists(threadIdx.x * 8u, 8u);
+  __syncthreads();
+  if (threadIdx.x < 32)
+    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
+  __syncthreads();
+  // Stage 2: 4 threads merge 8 sorted lists each (32 -> 4)
+  if (threadIdx.x < 4) merge_lists(threadIdx.x * 8u, 8u);
+  __syncthreads();
+  if (threadIdx.x < 4)
+    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
+  __syncthreads();
+  // Stage 3: thread 0 merges 4 sorted lists (4 -> 1)
   if (threadIdx.x) return;
-  for (uint32_t j = 0; j < k; j++) v[j] = -INFINITY, id[j] = INT32_MAX;
-  for (uint32_t c = 0; c < kThreads * k; c++) {
-    const float x = sv[c];
-    const int32_t i = si[c];
-    if (!better(x, i, v[k - 1], id[k - 1])) continue;
-    uint32_t j = k - 1;
-    for (; j > 0 && better(x, i, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-    v[j] = x, id[j] = i;
-  }
+  merge_lists(0u, 4u);
   for (uint32_t j = 0; j < k; j++) val[blockIdx.x * k + j] = v[j], idx[blockIdx.x * k + j] = id[j];
 }
 
@@ -121,7 +142,15 @@ __global__ void select_kernel(const float* val, const int32_t* idx, uint32_t row
 extern "C" bool q4x_df_rope(float* x, uint32_t n_tok, uint32_t heads, uint32_t stride, const int32_t* pos, float base,
                             void* stream) {
   if (!x || !pos || !n_tok || !heads || stride < heads * Q4X_DF_HEAD || !(base > 0)) return false;
-  rope_kernel<<<grid((uint64_t) n_tok * heads * kHalf), kThreads, 0, st(stream)>>>(x, n_tok, heads, stride, pos, base);
+  rope_kernel<<<grid((uint64_t) n_tok * heads * kHalf), kThreads, 0, st(stream)>>>(x, n_tok, heads, stride, pos, 0, base);
+  return ok();
+}
+
+extern "C" bool q4x_df_rope_from(float* x, uint32_t n_tok, uint32_t heads, uint32_t stride, int32_t pos0, float base,
+                                 void* stream) {
+  if (!x || !n_tok || !heads || stride < heads * Q4X_DF_HEAD || pos0 < 0 || !(base > 0)) return false;
+  rope_kernel<<<grid((uint64_t) n_tok * heads * kHalf), kThreads, 0, st(stream)>>>(x, n_tok, heads, stride, nullptr,
+                                                                                   pos0, base);
   return ok();
 }
 

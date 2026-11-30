@@ -9,9 +9,11 @@
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/lsa_ops.h"
+#include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/lsa.h"
 #include "osmos/lfm3/forward.h"
+#include "osmos/npu/npu.h"
 #include "osmos/q4x/dflash.h"
 #include "../q4x/dflash_core.h"
 #include "osmos/gpu/overflow.h"
@@ -68,6 +70,7 @@ struct Lfm3Forward
   OverflowFlag ovf;              /* its reset (osmos/gpu/overflow.h): owed when one failed */
   int32_t *overflow, *pin_overflow; /* an activation past f16's range in a read (mm_x16's): the step refused */
   void *st;
+  void *wait_ev; /* spin-wait on decode steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
   /* a step's buffers: max_tokens rows each */
   int32_t *tok, *pin_tok;
   float *h, *xn, *y, *bcx, *u, *qf, *kf, *vf, *qr, *kr, *g, *att, *ga, *up, *act;
@@ -88,6 +91,13 @@ struct Lfm3Forward
   uint32_t df_ring;
   uint64_t steps; /* the steps run: a sequence's taps its last step's (Lfm3Seq.step_id) */
   Lfm3DfBuf d;
+  /* optional XDNA 2 dense Q8_0 FFN gate+up offload (Lfm3Options' npu): static [0, NPU_DENSE_LFM3_COLS) partition */
+  Npu *npu;
+  hipStream_t npu_st;
+  hipEvent_t npu_ready, npu_packed;
+  uint32_t npu_slices;
+  const void **npu_wg, **npu_wu;
+  void **npu_c0, **npu_c1;
   GpuBufs bufs; /* the step's buffers (want[]'s): freed from it */
 };
 

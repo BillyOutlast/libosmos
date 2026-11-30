@@ -111,6 +111,8 @@ uint64_t lfm3_identity(const Lfm3Forward *f)
   h = fnv(g, sizeof *g, h), h = fnv_u64(f->ring, h), h = fnv_u64(f->lsa, h), h = fnv_u64(f->lsa_id, h), h = fnv_u64(f->yarn_from, h), h = fnv_u64(f->stages, h), h = fnv_u64(f->yarn_static_ctx, h), h = fnv(f->stage, sizeof f->stage, h);
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
+  if (f->npu)
+    h = fnv_u64(0x4e50553200000000ull | NPU_DENSE_LFM3_COLS, h);
   return h;
 }
 

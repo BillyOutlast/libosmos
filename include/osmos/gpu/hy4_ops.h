@@ -54,6 +54,10 @@ bool hy4_hc_pre(const float *h, const float *fn, const float *scale, const float
                 float *post, float *scratch, void *stream);
 bool hy4_hc_post(float *h, const float *y, const float *post, uint32_t hc, uint32_t dim, uint32_t n_tok,
                  void *stream);
+bool hy4_rms_hc_post(float *h, const float *x, const float *add, const float *norm_w, float eps, const float *post,
+                     uint32_t hc, uint32_t dim, uint32_t n_tok, void *stream);
+bool hy4_head_meta(int32_t *cnt, uint32_t *xo, uint32_t heads, int32_t n, uint32_t stride, void *stream);
+bool hy4_scatter_f32(float *dst, const float *src, const int32_t *where, uint32_t n, void *stream);
 bool hy4_engram_rows(const float *rows, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
                      float *emb, void *stream);
 bool hy4_engram_update(float *h, const float *kv, const float *kv_b, const float *gate, const float *hc_scale,
@@ -108,6 +112,9 @@ bool hy4_dfly_sel_runs(const Hy4DflySelRun *runs, uint32_t n_runs, uint32_t pool
                        uint32_t cap, void *stream);
 bool hy4_dfly_pick(const float *logits, uint32_t n, int32_t *id, float *p, void *stream);
 bool hy4_dfly_pick_many(const float *logits, uint32_t n, uint32_t rows, int32_t *id, float *p, void *stream);
+uint64_t hy4_dfly_pick_scratch(uint32_t rows);
+bool hy4_dfly_pick_fast(const float *logits, uint32_t n, uint32_t rows, int32_t *id, float *p, void *scratch,
+                        void *stream);
 
 #endif
 

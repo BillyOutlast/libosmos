@@ -119,6 +119,8 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
   return NULL;
 }
 
+#define OSMOS_SAMPLE_MAX 32
+
 Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
@@ -139,8 +141,15 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   if (!(e->ledger = ledger_create(e->ram_kept, err)) ||
       !ledger_check(e->ledger, ledger_malloc(e->ledger, (void **)&e->drow, (size_t)e->vocab * sizeof *e->drow), err,
                     "the engine's sampling row") ||
-      !ledger_check(e->ledger, ledger_malloc(e->ledger, (void **)&e->dpick, sizeof *e->dpick), err,
-                    "the engine's sampling pick") ||
+      !ledger_check(e->ledger, ledger_malloc(e->ledger, (void **)&e->dpick, OSMOS_SAMPLE_MAX * sizeof *e->dpick), err,
+                    "the engine's sampling picks") ||
+      !ledger_check(e->ledger,
+                    ledger_host_malloc(e->ledger, (void **)&e->hpick, OSMOS_SAMPLE_MAX * sizeof *e->hpick, 0), err,
+                    "the engine's sampling host picks") ||
+      !ledger_check(e->ledger, ledger_malloc(e->ledger, &e->samp_scr, ops_sample_scratch(OSMOS_SAMPLE_MAX)), err,
+                    "the engine's sampling scratch") ||
+      (hipEventCreateWithFlags((hipEvent_t *)&e->samp_ev, hipEventDisableTiming) != hipSuccess &&
+       (osmos_fail(err, "a GPU call failed (the engine's sampling event)"), true)) ||
       !engine_named(m->fam, err, (e->impl = m->fam->create(m->impl, o, e->ledger, err)) != NULL))
     return osmos_destroy(e), NULL;
   e->apart = m->fam->reads_apart || (m->fam->apart && m->fam->apart(e->impl));
@@ -153,6 +162,9 @@ void osmos_destroy(Osmos *e)
     return;
   if (e->impl)
     e->fam->destroy(e->impl); /* (the family's build, its borrowed ledger still here) */
+  if (e->samp_ev)
+    hipEventDestroy((hipEvent_t)e->samp_ev);
+  ledger_free(e->ledger, e->samp_scr), ledger_host_free(e->ledger, e->hpick);
   ledger_free(e->ledger, e->drow), ledger_free(e->ledger, e->dpick);
   ledger_destroy(e->ledger); /* last: everything it counted returned */
   free(e->row), free(e);
@@ -282,17 +294,42 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
 
 bool osmos_sampled(const OsmosSampling *s) { return s && s->temperature > 0; }
 
-static bool draw(Osmos *e, const float *dev, void *stream, const OsmosSampling *s, uint64_t position, int32_t *id,
-                 char err[OSMOS_ERR])
+static bool sample_wait(Osmos *e, const KeptView *k, hipStream_t st)
+{
+  if (k && k->settle)
+    return k->settle(k->settle_ctx);
+  hipEvent_t ev = (hipEvent_t)e->samp_ev;
+  if (hipEventRecord(ev, st) != hipSuccess)
+    return false;
+  hipError_t r;
+  while ((r = hipEventQuery(ev)) == hipErrorNotReady)
+    ;
+  return r == hipSuccess;
+}
+
+static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
+                       const OsmosSampling *s, uint64_t pos0, int32_t *ids, char err[OSMOS_ERR])
 {
   if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1))
     return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1]");
-  if (!ops_sample(dev, e->vocab, s->temperature, s->top_p, s->top_k, ops_draw_uniform(s->seed, position), e->dpick,
-                  stream) ||
-      hipMemcpyAsync(id, e->dpick, sizeof *id, hipMemcpyDeviceToHost, (hipStream_t)stream) != hipSuccess ||
-      hipStreamSynchronize((hipStream_t)stream) != hipSuccess)
-    return osmos_fail(err, "a GPU call failed (a sampled token)");
-  return *id >= 0 || osmos_fail(err, "a sampled row with a NaN or +inf (or every token excepted)");
+  const hipStream_t st = (hipStream_t)(k ? k->stream : NULL);
+  for (uint32_t off = 0; off < rows; off += OSMOS_SAMPLE_MAX)
+  {
+    const uint32_t nr = rows - off < OSMOS_SAMPLE_MAX ? rows - off : OSMOS_SAMPLE_MAX;
+    float u[OSMOS_SAMPLE_MAX];
+    for (uint32_t i = 0; i < nr; i++)
+      u[i] = ops_draw_uniform(s->seed, pos0 + off + i);
+    if (!ops_sample_batch(dev + (uint64_t)off * stride, e->vocab, nr, stride, s->temperature, s->top_p, s->top_k, u,
+                          e->dpick, e->samp_scr, k ? k->stream : NULL) ||
+        hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
+        !sample_wait(e, k, st))
+      return osmos_fail(err, "a GPU call failed (a sampled token)");
+    memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
+    for (uint32_t i = 0; i < nr; i++)
+      if (ids[off + i] < 0)
+        return osmos_fail(err, "a sampled row with a NaN or +inf (or every token excepted)");
+  }
+  return true;
 }
 
 bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR])
@@ -306,7 +343,24 @@ bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t posit
   const float *dev = kept_row(&k, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
-  return draw(e, dev, k.stream, s, position, id, err);
+  return draw_batch(e, dev, 1, e->vocab, &k, s, position, id, err);
+}
+
+bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
+                        char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!osmos_sampled(s))
+    return osmos_greedy(e, row0, rows, ids, err);
+  if (!e || !ids || !rows)
+    return osmos_fail(err, "no engine or rows");
+  const KeptView k = kept_of(e);
+  if (row0 + rows < row0 || row0 + rows > k.rows)
+    return osmos_fail(err, "the row's logits not kept");
+  for (uint32_t r = 0; r < rows; r++)
+    if (k.slot[row0 + r] < 0 || k.slot[row0 + r] != k.slot[row0] + (int32_t)r)
+      return osmos_fail(err, "the row's logits not kept");
+  return draw_batch(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, pos0, ids, err);
 }
 
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
@@ -330,7 +384,7 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
     if (except[i] >= 0 && (uint32_t)except[i] < e->vocab &&
         hipMemcpyAsync(e->drow + except[i], &ninf, sizeof ninf, hipMemcpyHostToDevice, st) != hipSuccess)
       return osmos_fail(err, "a GPU call failed (a row's copy)");
-  return draw(e, e->drow, k.stream, s, position, id, err);
+  return draw_batch(e, e->drow, 1, e->vocab, &k, s, position, id, err);
 }
 
 uint32_t osmos_block(const Osmos *e) { return e ? e->fam->block(e->impl) : 0; }

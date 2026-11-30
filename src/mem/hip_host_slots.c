@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* MADV_HUGEPAGE, MADV_POPULATE_WRITE */
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -36,7 +37,41 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, char err[OSMOS_ERR]
     free(h);
     return NULL;
   }
-  void *m = mmap(NULL, h->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+  /* 2 MiB-aligned THP backing for multi-MiB host slot regions: cuts IOMMU page-table walks by 512x when the NPU reads
+     weights via SVA beside the GPU (measured -4% drag on 4 KiB pages) */
+  const uint64_t huge = 2ull << 20;
+  void *m = MAP_FAILED;
+  if (h->bytes >= huge)
+  {
+    void *raw = mmap(NULL, h->bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw != MAP_FAILED)
+    {
+      const uintptr_t a = (uintptr_t)raw;
+      const uintptr_t aligned = (a + (uintptr_t)huge - 1) & ~(uintptr_t)(huge - 1);
+      const size_t head = (size_t)(aligned - a);
+      const size_t tail = (size_t)huge - head;
+      if (head)
+        munmap(raw, head);
+      if (tail)
+        munmap((uint8_t *)aligned + h->bytes, tail);
+      m = (void *)aligned;
+#ifdef MADV_HUGEPAGE
+      (void)madvise(m, h->bytes, MADV_HUGEPAGE);
+#endif
+      bool populated = false;
+#ifdef MADV_POPULATE_WRITE
+      populated = madvise(m, h->bytes, MADV_POPULATE_WRITE) == 0;
+#endif
+      if (!populated)
+      {
+        volatile uint8_t *p = (volatile uint8_t *)m;
+        for (uint64_t off = 0; off < h->bytes; off += page)
+          p[off] = 0;
+      }
+    }
+  }
+  if (m == MAP_FAILED)
+    m = mmap(NULL, h->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
   if (m == MAP_FAILED)
   {
     osmos_fail(err, "host slots: %llu bytes could not be mapped", (unsigned long long)h->bytes);

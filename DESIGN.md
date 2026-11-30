@@ -7632,3 +7632,80 @@ and the untouched base `ink2-mini-mtp-q8.gguf` DSpark drafter.
 - **Measured `inkling-2-mini-liberated` (`performance` profile):** `decode_bench.py` 2K plain **28.7 / 64.7 / 85.8 tok/s**
   (2.99x), drafted **33.7 / 80.0 / 102.9 tok/s** (3.05x, 66–81% acc, 0 hash diffs); `agent_bench.py --fast --plain` 13.3 s
   wall, 12/12 turns drafted == plain bit-for-bit.
+
+### 0.21.0: bit-exact single-stream speedups & XDNA 2 NPU redesign (2026-11-29)
+
+Two pillars: (1) single-stream (`S=1`) prefill and decode optimizations across all six shipped packs with **100%
+bit-exact answers** (`diff: ok` vs `0.20.1` baselines), and (2) a full AMD XDNA 2 NPU redesign delivering strict
+split/batch/repeat determinism, 2 MiB THP backing, 1.9–3.3x faster Qwen IRON kernels, a 0-ULP bit-exact GPU<->NPU
+`Q8_0` hardware proof + roofline characterization, and dense `Q8_0 -> BFP16` prompt offload on `osmos1.7b`.
+
+#### Part 1: Single-stream (`S=1`) bit-exact optimization
+Measured on `session_bench.py --fast` (8-step recorded rig session in each pack's shipped mode, `performance` profile;
+`0.20.1` baseline -> `0.21.0`, every pack 8/8 `diff: ok` bit-for-bit):
+
+| Pack (shipped mode) | Step-0 prompt tok/s | Median decode tok/s | Aggregate decode tok/s | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| `osmos1.7b` (sampled) | 5,368.0 -> **5,648.7 (+5.2%)** | 77.08 -> **92.32 (+19.8%)** | 77.73 -> **93.17 (+19.9%)** | 11.3 -> **10.0 s (-11.4%)** |
+| `inkling-2-mini` (drafted, sampled) | 1,290.9 -> **1,393.2 (+7.9%)** | 79.09 -> **81.64 (+3.2%)** | 48.62 -> **50.26 (+3.4%)** | 29.7 -> **28.3 s (-4.5%)** |
+| `qwen38-ud-iq3_xxs` (drafted, greedy) | 868.4 -> **913.9 (+5.2%)** | 67.59 -> **68.79 (+1.8%)** | 64.58 -> **66.28 (+2.6%)** | 28.0 -> **27.3 s (-2.5%)** |
+| `hy4-flash` (drafted, greedy) | 498.4 -> **554.2 (+11.2%)** | 35.08 -> **35.73 (+1.9%)** | 30.17 -> **30.94 (+2.6%)** | 46.1 -> **41.8 s (-9.4%)** |
+| `osmos-evo-1017` (drafted, sampled) | 205.1 -> **240.7 (+17.4%)** | 41.05 -> **41.72 (+1.6%)** | 30.04 -> **30.79 (+2.5%)** | 77.2 -> **72.0 s (-6.8%)** |
+| `osmos-evo-inkling` (drafted, sampled) | 344.1 -> **377.6 (+9.7%)** | 28.61 -> **35.88 (+25.4%)** | 21.39 -> **26.21 (+22.5%)** | 95.0 -> **84.9 s (-10.6%)** |
+
+Key bit-exact changes:
+- **Multi-block GPU sampling (`kernels/ops.hip`, `src/run/hip_engine.c`, `tools/serve/`):** replaced single-workgroup
+  `ops_sample` with multi-block split-reduction + `ops_sample_batch()` (one launch + one sync for all drafted verify
+  rows, exact `top_k` / `top_p` / CDF bits verified in `test_sample_gpu`), cutting sampled overhead sharply on
+  `osmos1.7b` (+19.8% decode), `osmos-evo-inkling` (+25.4% decode), `inkling-2-mini`, and `osmos-evo-1017`.
+- **Shared attention & GEMM kernels:**
+  - `kernels/attn_core_kernel.h`: halved prompt stage `ST` 4 -> 2, split `Q` fragments across Wave32 halves via
+    `ds_bpermute` (`kQHalf`, freeing 32 VGPRs/lane at zero LDS cost), and cached per-wave relative-position query
+    vectors in LDS (`kRelLds`).
+  - `kernels/mm.hip` / `kernels/q8.h` / `kernels/q8.hip`: fused `ops_swiglu_x16_rows()` (direct sparse-row SwiGLU ->
+    tiled f16), fused `ops_rms_add_rms_x16()` and `ops_rms_x16_ctrl_many()` (verified bit-exact in `test_fuse_gpu`),
+    `mm_group_gemm` / `mm_tokens_x16` tuning (`test_mm_gpu`), and `q8.h` / `q8_experts.hip` fast paths.
+- **Per-family `S=1` hot paths:**
+  - *LFM3 (`src/lfm3/`, `src/lsa/hip_lsa_close.c`):* parallelized `lsa_block()` closing across CPU threads via
+    `cpu_par_rows` (bit-exact independent blocks) and fused pre-FFN `ops_rms_add_rms_x16` + `ops_swiglu_x16`.
+  - *Ink2 (`src/ink2/`, `kernels/ink2_mtp.hip`):* fused loop-ctrl + RMS + x16 (`ops_rms_x16_ctrl_many`), streamlined
+    MTP drafter and expert steps, spin-wait sync via `gpu_stream_wait` (`src/run/hip_gpu.c`).
+  - *Hy4 (`src/hy4/`, `kernels/hy4.hip`):* fused `hy4_rms_hc_post`, `hy4_head_meta`, `hy4_scatter_f32`, and multi-block
+    `hy4_dfly_pick_fast` (eliminating single-CU bottlenecks in DFly2 drafting and prefill).
+  - *Q4x & DS4 (`src/q4x/`, `src/ds4/`, `kernels/q4x_{mtp,dflash}.hip`):* multi-block `q4x_top_fast`, contiguous
+    `q4x_df_rope_from`, and streamlined DS4 DSpark draft round + host-wait overlap.
+
+#### Part 2: AMD XDNA 2 NPU redesign (`--npu`)
+Full hardware record in `spikes/npu/RESEARCH.md` ("0.21.0"). Highlights:
+- **2 MiB THP host slots & zero-churn async XRT driver (`src/mem/hip_host_slots.c`, `src/npu/npu_xrt.cpp`):**
+  `host_slots_create` backs caches >= 2 MiB with 2 MiB-aligned `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`
+  (verified `AnonHugePages=8192 kB` on 8 MiB in `test_npu_live_gpu`, 512x fewer IOMMU walks). `npu_xrt.cpp`
+  pre-allocates `a_sub` sub-BOs once at `npu_open`, adds async `npu_submit`/`npu_wait`, and tracks `Dma::off` +
+  `Dma::bytes` so ROCm suballocated (`< 2 MiB`, `off != 0`) `hipMalloc` buffers export/import cleanly at any
+  `--max-tokens`.
+- **Kernel precision & 8-column Qwen `SPLIT_MATS`:** switched all MoE IRON kernels to `aie::rounding_mode::conv_even`
+  (-35% RMSE, -34x bias); moved Qwen gate+up to 8-col single-pass `SPLIT_MATS` with compact 2 KiB `iq3xxs_grid4.h`
+  (`iq3xxs` `573 -> 301 us` / **1.90x**, `iq4nl-down` `403 -> 123 us` / **3.28x**).
+- **Strict determinism on MoE (DS4 & Q4x):** replaced 0.7.0's dynamic token-count NPU selection with static Bresenham
+  ownership `npu_owns_expert(e, E, share)` + registered tail staging (`NpuTailCopy` / `npu_copy_tail`) so every expert
+  runs on the exact same processor regardless of chunk split or batch size (`S=1` vs `S=2`), stamped with `"NPU2"`
+  forward identity. DS4 adds `2x` skew headroom (`DS4_NPU_MAX_BATCH = 192`, eliminating NULL-stream overflow stalls) and
+  `hipEventDisableTiming`. Live 8K prompts: `osmos-evo-1017` `630 -> 646 tok/s` (+2.5%, `OSMOS_NPU_SHARE_DS = 0.08f`);
+  `qwen38-ud-iq3_xxs` `938.1 -> 947.0 tok/s` (+1.0%, `OSMOS_NPU_SHARE_QWEN = 0.06f`); live E2E Qwen3.8-Flash
+  (`15,222` XDNA 2 dispatches) **0 differing bits** across repeatability, splits, and `S=2` batching.
+- **0-ULP bit-exact `Q8_0` proof & roofline law:** proved **0 / 262,144 differing bits** (536.9M MACs on real
+  `osmos1.7b-Q8_0.gguf` weights) between Radeon 8060S (`wmma_i32_16x16x16_iu8_w32` + GPU `aie_add_dev`) and 32-core
+  XDNA 2 dense INT8 (`mmul<8,8,8>`, `USE_VADD=1`). Roofline measurement proved GPU `mm_f16` (`37.6 TF`) outpaces
+  `GPU mmq_q8 + NPU int8` (`25.7 + 4.25 = 29.95 TF`), so production keeps GPU on `mm_f16` and runs XDNA 2 native
+  `BFP16` (`conv_even`) on a static deterministic column split.
+- **Dense `Q8_0 -> BFP16` offload on `osmos1.7b` (`q8-dense-gu/`, `src/lfm3/`, `src/run/hip_engine_lfm3.c`):** 8-col
+  `SPLIT_MATS` (`NR=32, PASSES=2, M=256, M_TILE=32, WD=2`) computes FFN gate+up columns `[0, 1024)` with direct strided
+  `ROWMAJOR` drain into `f->ga`/`f->up` (zero merge copy, overlapped via non-blocking `f->npu_st` side stream). Live
+  `osmos1.7b` 8K prompts: GPU `7,038 -> 7,118 tok/s` mean (peak `7,163.8 tok/s`, +1.1–2.7%), decode unchanged,
+  2,047-token quality `dPPL = +0.0262%` / `mean KL = 0.000122` / `99.41%` top-1 / 64/64 identical greedy tokens, and
+  **0 differing bits** across repeatability, splits, `S=2` batching, and suballocated `max_tokens=128`.
+- **Verification:** all host tests (`make tests`), ASan/UBSan/LSan (`make asan`), TSan (`make tsan`), **103/103** API
+  tests (`make api-test`), **80/80** installer tests (`test_install.py`), **118/118** GPU tests (`make gpu-tests`,
+  `NPU=0`), live `NPU=1` `test_npu_pack_gpu` + `test_npu_live_gpu` (THP, async driver, Q4x 38B & LFM3 `osmos1.7b` E2E
+  determinism, suballocated dmabuf, zero ledger leaks) + `test_engine_ledger_gpu`, and `tools/npu/build.sh` on all three
+  sets (`ds`, `qwen`, `lfm3`, `corr 0.999960–0.999988`).

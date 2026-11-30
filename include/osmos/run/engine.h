@@ -66,8 +66,8 @@ typedef struct OsmosOptions
 } OsmosOptions;
 
 /* the NPU's default shares: each model's best measured */
-#define OSMOS_NPU_SHARE_DS 0.15f
-#define OSMOS_NPU_SHARE_QWEN 0.05f
+#define OSMOS_NPU_SHARE_DS 0.08f
+#define OSMOS_NPU_SHARE_QWEN 0.06f
 
 /* the counters a bench and the server's stats read: zeros where a family has none */
 typedef struct OsmosStats
@@ -108,6 +108,8 @@ typedef struct OsmosSampling
 } OsmosSampling;
 bool osmos_sampled(const OsmosSampling *s);
 bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR]);
+bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
+                        char err[OSMOS_ERR]);
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR]);
 

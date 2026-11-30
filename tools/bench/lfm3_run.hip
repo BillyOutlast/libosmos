@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
   }
   const uint32_t B = df ? (uint32_t) df->geo.block : 1;  // a round's rows: y and its drafts
   const Lfm3Options o = {S > B ? S : B, P + Dn + B + 1, B, file_head ? LFM3_HEAD_FILE : LFM3_HEAD_Q8_0, nullptr, 0,
-                         nullptr, 0, 0, 0, df};
+                         nullptr, 0, 0, 0, df, nullptr, getenv("NPU"), 0.0f};
   Lfm3Forward* f = lfm3_forward_create(w, &o, err);
   CHECK(f);
   Lfm3Seq* s = lfm3_seq_create(f, err);
@@ -128,6 +128,13 @@ int main(int argc, char** argv) {
   std::printf("prompt: %u tokens in %.3f s (%.1f tok/s)\ndecode: %u tokens in %.3f s (%.2f tok/s, %.2f ms a token); "
               "ids hash %016llx\n", P, p1 - p0, P / (p1 - p0), Dn, d1 - d0, Dn / (d1 - d0), 1000 * (d1 - d0) / Dn,
               (unsigned long long) hash);
+  if (getenv("NPU")) {
+    uint64_t nc = 0, np = 0;
+    double nw = 0;
+    lfm3_forward_npu_stats(f, &nc, &np, &nw);
+    std::printf("the NPU: %llu calls, %llu slices, %.1f ms host wait\n", (unsigned long long) nc,
+                (unsigned long long) np, nw / 1e3);
+  }
   lfm3_seq_destroy(s), lfm3_forward_destroy(f), lfm3_weights_destroy(w), gguf_destroy(g);
   q4x_dflash_destroy(df), gguf_destroy(dg);
   return 0;

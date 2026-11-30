@@ -18,6 +18,7 @@
 #include "osmos/text/json.h"
 #include "lfm3_impl.h"
 #include "osmos/err.h"
+#include "osmos/run/gpu.h"
 
 #define READ_PIECE (64ull << 20)
 
@@ -203,10 +204,21 @@ void lfm3_forward_destroy(Lfm3Forward *f)
 {
   if (!f)
     return;
+  npu_close(f->npu), f->npu = NULL;
+  if (f->npu_st)
+    (void)hipStreamSynchronize(f->npu_st), (void)hipStreamDestroy(f->npu_st), f->npu_st = NULL;
+  if (f->npu_ready)
+    (void)hipEventDestroy(f->npu_ready), f->npu_ready = NULL;
+  if (f->npu_packed)
+    (void)hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
+  free(f->npu_wg), free(f->npu_wu), free(f->npu_c0), free(f->npu_c1);
+  f->npu_wg = f->npu_wu = NULL, f->npu_c0 = f->npu_c1 = NULL;
   lsa_closer_destroy(f->closer); /* (its jobs done: their events on the step's stream, their copies into the
                                     sequences' buckets) */
   lsa_scratch_destroy(f->lsa_s);
   free(f->h_ik), free(f->h_cent), free(f->h_mem);
+  if (f->wait_ev)
+    gpu_event_destroy(f->wait_ev);
   if (f->st)
     hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
@@ -301,6 +313,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   if (!ok && !err[0]) /* a refusal before keeps its own message */
     osmos_fail(err, "the ropes refused (their shape, or a context past YaRN's reach)");
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
+  ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));
   ok = ok && upload(f, err) && df_make(f, o->dflash, err);
   ok = ok && joints(f, err) && (!o->lsa || lsa_load(f, o->lsa, err));
   if (ok && o->lsa)
@@ -333,11 +346,12 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   uint64_t wide = ff > 3 * D ? ff : 3 * D;
   if (q > wide)
     wide = q;
+  const uint64_t n_ga = o->npu ? (n + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS * NPU_DENSE_TOKENS : n;
   const GpuWant want[] = {
       {&f->tok, n * 4},          {&f->h, n * D * F},       {&f->xn, n * D * F},    {&f->y, n * D * F},
       {&f->bcx, n * 3 * D * F},  {&f->u, n * D * F},       {&f->qf, n * q * F},    {&f->kf, n * kv * F},
       {&f->vf, n * kv * F},      {&f->qr, n * q * F},      {&f->kr, n * kv * F},   {&f->g, n * g->n_heads * F},
-      {&f->att, n * q * F},      {&f->ga, n * ff * F},     {&f->up, n * ff * F},   {&f->act, n * ff * F},
+      {&f->att, n * q * F},      {&f->ga, n_ga * ff * F},  {&f->up, n_ga * ff * F},{&f->act, n * ff * F},
       {&f->xf, lr * D * F},      {&f->logits, lr * g->n_vocab * F}, {&f->hk, lr * D * F},
       {&f->ids, lr * 4},         {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
       {&f->fa_scratch, scratch},
@@ -354,9 +368,52 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
        hipDeviceSynchronize() == hipSuccess;
   for (int s = 0; ok && s < 2; s++)
     ok = (f->attn[s] = attn_core_create(&ad[s], f->fa_scratch, scratch, err)) != NULL;
+  if (ok && o->npu)
+  {
+    const uint32_t slices = (uint32_t)(n_ga / NPU_DENSE_TOKENS);
+    char nerr[OSMOS_ERR] = "";
+    if (g->n_embd != 2048 || g->n_ff != 7680)
+      ok = osmos_fail(err, "the NPU: dense Q8_0 kernels are osmos1.7b's (2048 -> 7680)");
+    else if (!(f->npu = npu_open(f->ledger, o->npu, (uint32_t)D, (uint32_t)ff, slices, nerr)) ||
+             !npu_has(f->npu, NPU_DENSE_GU, QTYPE_Q8_0) ||
+             !npu_device(f->npu, f->ga, n_ga * ff * F, nerr) ||
+             !npu_device(f->npu, f->up, n_ga * ff * F, nerr))
+      ok = osmos_fail(err, "%s", nerr[0] ? nerr : "the NPU: no q8-dense-gu kernel found");
+    for (int l = 0; ok && l < g->n_layers; l++)
+    {
+      const Lfm3Layer *L = &w->layer[l];
+      if (L->ffn_gate->type != QTYPE_Q8_0 || L->ffn_up->type != QTYPE_Q8_0)
+        continue;
+      if (f->j_ffn[l])
+        ok = npu_device(f->npu, (void *)f->j_ffn[l], L->ffn_gate->bytes + L->ffn_up->bytes, nerr) ||
+             osmos_fail(err, "%s", nerr);
+      else
+        ok = (npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_gate), L->ffn_gate->bytes, nerr) &&
+              npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_up), L->ffn_up->bytes, nerr)) ||
+             osmos_fail(err, "%s", nerr);
+    }
+    if (ok)
+    {
+      f->npu_slices = slices;
+      ok = ((f->npu_wg = malloc(slices * sizeof *f->npu_wg)) && (f->npu_wu = malloc(slices * sizeof *f->npu_wu)) &&
+            (f->npu_c0 = malloc(slices * sizeof *f->npu_c0)) && (f->npu_c1 = malloc(slices * sizeof *f->npu_c1)) &&
+            hipStreamCreateWithFlags(&f->npu_st, hipStreamNonBlocking) == hipSuccess &&
+            hipEventCreateWithFlags(&f->npu_ready, hipEventDisableTiming) == hipSuccess &&
+            hipEventCreateWithFlags(&f->npu_packed, hipEventDisableTiming) == hipSuccess) ||
+           osmos_fail(err, "the NPU: out of memory");
+    }
+  }
   if (!ok)
     return lfm3_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   return f;
+}
+
+void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us)
+{
+  const NpuStats st = npu_stats(f ? f->npu : NULL);
+  if (calls) *calls = st.calls;
+  if (parts) *parts = st.parts;
+  if (wait_us) *wait_us = st.wait_us;
 }
 
 void lfm3_forward_tap(Lfm3Forward *f, lfm3_tap_fn fn, void *arg)

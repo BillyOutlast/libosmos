@@ -21,6 +21,7 @@
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/run/draft.h"
+#include "osmos/run/gpu.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 #include "osmos/model/safetensors.h"
@@ -55,7 +56,8 @@ struct Hy4Dfly
   Layer layer[HY4_DFLY_LAYERS];
   float *eh;  /* the fusion's eh_proj, its rows times its gate (F32: gate * (W x) = (gate W) x) */
   float *enorm, *hnorm, *final_norm, *hidden_norm, *embed_norm;
-  const void *corr_gate, *corr_up, *corr_down;
+  void *corr_gu; /* [corr_gate; corr_up] concatenated for one mv_joint launch per draft step */
+  const void *corr_down;
   uint32_t ff, corr_ff, cap;
   /* a pass's buffers (LANE_ROWS rows; a lane's one-row ones HY4_DRAFT_LANES) */
   int32_t *ids, *pos, *sel, *n_sel, *pick, *y_ids;
@@ -63,7 +65,7 @@ struct Hy4Dfly
   float *logits;
   int32_t *pin_ids, *pin_pos, *pin_pick, *pin_y, *pin_overflow;
   float *pin_prob;
-  void *x16;
+  void *x16, *pick_scr, *ev;
   int32_t *overflow;
   OverflowFlag ovf;
 };
@@ -233,6 +235,7 @@ void hy4_dfly_free(Hy4Forward *f)
   struct Hy4Dfly *d = f ? f->dfly : NULL;
   if (!d)
     return;
+  gpu_event_destroy(d->ev);
   gpu_bufs_free(&d->bufs); /* every buffer it made - its weights' table's too: from the record */
   free(d->dev);
   gguf_destroy(d->st);
@@ -325,9 +328,36 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   }
   ok = ok && ((small(&d->bufs, d->st, en, &d->enorm) && small(&d->bufs, d->st, hn, &d->hnorm) && small(&d->bufs, d->st, fnm, &d->final_norm) &&
                small(&d->bufs, d->st, chn, &d->hidden_norm) && small(&d->bufs, d->st, cen, &d->embed_norm) &&
-               matrix(d, cg, pin, &d->corr_gate) && matrix(d, cu, pin, &d->corr_up) &&
                matrix(d, cd, pin, &d->corr_down)) ||
               osmos_fail(err, "DFly2: its shared tensors not read into GPU memory"));
+  if (ok)
+  { /* concatenate corr_gate and corr_up for one mv_joint launch per draft chain step */
+    if (d->q8)
+    {
+      const uint64_t one = (uint64_t)d->corr_ff * 2 * D;
+      float *xg = tensor_f32(d->st, cg, &(uint64_t){0}), *xu = tensor_f32(d->st, cu, &(uint64_t){0});
+      float *both = xg && xu ? malloc(2 * one * F) : NULL;
+      if (both)
+        memcpy(both, xg, one * F), memcpy(both + one, xu, one * F);
+      ok = (both && hy4_q8_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu)) ||
+           osmos_fail(err, "DFly2: corr_gu Q8_0 not made");
+      free(both), free(xg), free(xu);
+    }
+    else
+    {
+      void *tg = NULL, *tu = NULL;
+      ok = (hy4_alloc(&d->bufs, &d->corr_gu, cg->bytes + cu->bytes) &&
+            !gpu_read_tensor(d->bufs.ledger, d->st, cg, pin, READ_PIECE, &tg) &&
+            !gpu_read_tensor(d->bufs.ledger, d->st, cu, pin, READ_PIECE, &tu) &&
+            hipMemcpy(d->corr_gu, tg, cg->bytes, hipMemcpyDeviceToDevice) == hipSuccess &&
+            hipMemcpy((uint8_t *)d->corr_gu + cg->bytes, tu, cu->bytes, hipMemcpyDeviceToDevice) == hipSuccess) ||
+           osmos_fail(err, "DFly2: corr_gu BF16 not made");
+      if (tg)
+        ledger_free(d->bufs.ledger, tg);
+      if (tu)
+        ledger_free(d->bufs.ledger, tu);
+    }
+  }
   ledger_host_free(f->ledger, pin);
   const GgufTensor *out = f->w->output;
   if (ok && q8 && (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
@@ -355,10 +385,12 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
        hy4_alloc(&d->bufs, &d->out, R * D * F) && hy4_alloc(&d->bufs, &d->ga, R * ffm * F) && hy4_alloc(&d->bufs, &d->up, R * ffm * F) &&
        hy4_alloc(&d->bufs, &d->act, R * ffm * F) && hy4_alloc(&d->bufs, &d->z, R * D * F) && hy4_alloc(&d->bufs, &d->e, N * D * F) &&
        hy4_alloc(&d->bufs, &d->c, N * D * F) && hy4_alloc(&d->bufs, &d->logits, N * V * F) &&
-       hy4_alloc(&d->bufs, &d->x16, X16 * wide * 2) && hy4_alloc(&d->bufs, &d->overflow, 4) &&
+       hy4_alloc(&d->bufs, &d->x16, X16 * wide * 2) && hy4_alloc(&d->bufs, &d->pick_scr, hy4_dfly_pick_scratch(N)) &&
+       hy4_alloc(&d->bufs, &d->overflow, 4) &&
        hy4_pinned(&d->bufs, &d->pin_ids, R * 4) && hy4_pinned(&d->bufs, &d->pin_pos, R * 4) &&
        hy4_pinned(&d->bufs, &d->pin_pick, R * 4) && hy4_pinned(&d->bufs, &d->pin_y, N * 4) &&
-       hy4_pinned(&d->bufs, &d->pin_overflow, 4) && hy4_pinned(&d->bufs, &d->pin_prob, R * F);
+       hy4_pinned(&d->bufs, &d->pin_overflow, 4) && hy4_pinned(&d->bufs, &d->pin_prob, R * F) &&
+       (d->ev = gpu_event_create()) != NULL;
   if (ok)
   {
     d->ovf = (OverflowFlag){d->overflow, 4, false, d->pin_overflow};
@@ -508,26 +540,26 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
   for (uint32_t j = 1; ok && j < R; j++)
   {
     const int32_t *prev = j == 1 ? d->y_ids : d->pick + (uint64_t)(j - 2) * lanes;
+    const MvOut corr_outs[2] = {{d->ga, d->corr_ff, d->corr_ff}, {d->up, d->corr_ff, d->corr_ff}};
     ok = ops_rms(d->z + (uint64_t)j * D, D, R * D, d->hidden_norm, eps, lanes, d->cat, 2 * D, f->st) &&
          q4x_rows(emb->type, hy4_dev(f, emb), erow, D, prev, lanes, d->e, f->st) &&
          ops_rms(d->e, D, D, d->embed_norm, eps, lanes, d->cat + D, 2 * D, f->st) &&
-         mat(f, d->wtype, d->corr_gate, d->corr_ff, 2 * D, d->cat, lanes, d->ga) &&
-         mat(f, d->wtype, d->corr_up, d->corr_ff, 2 * D, d->cat, lanes, d->up) &&
+         mv_joint(d->wtype, d->corr_gu, 2 * D, d->cat, 2 * D, lanes, corr_outs, 2, f->st) &&
          ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, f->st) &&
          mat(f, d->wtype, d->corr_down, D, d->corr_ff, d->act, lanes, d->c) &&
          ops_add_strided(d->c, D, d->z + (uint64_t)j * D, R * D, D, lanes, f->st) && hy4_draft_part(f, 26, &pt) &&
          (d->head4 ? mat(f, QTYPE_Q4_0, d->head4, V, D, d->c, lanes, d->logits)
           : f->head8 ? mat(f, QTYPE_Q8_0, f->head8, V, D, d->c, lanes, d->logits)
                      : hy4_mat(f, f->w->output, V, D, d->c, lanes, d->logits, false)) &&
-         hy4_dfly_pick_many(d->logits, V, lanes, d->pick + (uint64_t)(j - 1) * lanes,
-                            d->prob + (uint64_t)(j - 1) * lanes, f->st) &&
+         hy4_dfly_pick_fast(d->logits, V, lanes, d->pick + (uint64_t)(j - 1) * lanes,
+                            d->prob + (uint64_t)(j - 1) * lanes, d->pick_scr, f->st) &&
          hy4_draft_part(f, 27, &pt);
   }
   const size_t n_out = (size_t)most * lanes;
   ok = ok && hipMemcpyAsync(d->pin_pick, d->pick, n_out * 4, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
        hipMemcpyAsync(d->pin_prob, d->prob, n_out * F, hipMemcpyDeviceToHost, f->st) == hipSuccess &&
        overflow_read(&d->ovf, f->st) &&
-       hipStreamSynchronize(f->st) == hipSuccess;
+       gpu_stream_wait(d->ev, f->st, true);
   if (!ok)
   {
     (void)hipStreamSynchronize(f->st);

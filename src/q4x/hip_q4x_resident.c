@@ -215,7 +215,8 @@ bool q4x_mtp_buffers(Q4xForward *f, char *err)
   const bool ok = alloc(f, &m->hid, n * hd * F) && alloc(f, &m->hin, n * hd * F) && alloc(f, &m->emb, n * D * F) &&
                   alloc(f, &m->hn, n * hd * F) && alloc(f, &m->join, 2 * n * hd * F) &&
                   alloc(f, &m->logits, (uint64_t)rows * dv * F) && alloc(f, &m->top_id, rows * 4) &&
-                  alloc(f, &m->top_p, rows * 4) && pinned(f, &m->pin_id, rows * 4) && pinned(f, &m->pin_p, rows * 4);
+                  alloc(f, &m->top_p, rows * 4) && alloc(f, &m->top_part, q4x_top_scratch((uint32_t)rows)) &&
+                  pinned(f, &m->pin_id, rows * 4) && pinned(f, &m->pin_p, rows * 4);
   return ok || osmos_fail(err, "GPU memory refused (the MTP head's buffers)");
 }
 

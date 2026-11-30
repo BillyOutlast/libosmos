@@ -362,13 +362,18 @@ __device__ inline float combine(const Codes& c, const int* g, const int* q) {
 
 // the block's sum against x's 8 words, before x's scale: its integers by v_dot4, then combine's
 template <quant::Type T>
-__device__ inline float block_sum(const Codes& c, const int* x) {
+__device__ inline float block_sum(const Codes& c, const int* x, const int* q_in = nullptr) {
   int g[2], q[4] = {0, 0, 0, 0};
   for (int h = 0; h < 2; h++)
     g[h] = dot4(c.w[4 * h + 3], x[4 * h + 3],
                 dot4(c.w[4 * h + 2], x[4 * h + 2], dot4(c.w[4 * h + 1], x[4 * h + 1], dot4(c.w[4 * h], x[4 * h], 0))));
-  if constexpr (kQuarters<T>)
-    for (int k = 0; k < 4; k++) q[k] = dot4(0x01010101, x[2 * k + 1], dot4(0x01010101, x[2 * k], 0));
+  if constexpr (kQuarters<T>) {
+    if (q_in) {
+      for (int k = 0; k < 4; k++) q[k] = q_in[k];
+    } else {
+      for (int k = 0; k < 4; k++) q[k] = dot4(0x01010101, x[2 * k + 1], dot4(0x01010101, x[2 * k], 0));
+    }
+  }
   return combine<T>(c, g, q);
 }
 
@@ -528,8 +533,11 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
       for (int i = 0; i < P; i++) {
         if (t0 + i < NT) {
           const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
-          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x), ag[t0 + i]);
-          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x), au[t0 + i]);
+          int qsum[4] = {0, 0, 0, 0};
+          if constexpr (kQuarters<T>)
+            for (int k = 0; k < 4; k++) qsum[k] = dot4(0x01010101, x[2 * k + 1], dot4(0x01010101, x[2 * k], 0));
+          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x, qsum), ag[t0 + i]);
+          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x, qsum), au[t0 + i]);
         }
       }
     }

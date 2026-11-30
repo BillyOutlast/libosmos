@@ -30,8 +30,8 @@ The installer builds the engine, downloads pinned model files (SHA-256 verified)
 clients only unless `--allow-origin` is set). Useful flags:
 
 - `--abliterated` overlays huihui-ai's abliteration without modifying stock shards (DeepSeek and Qwen).
-- `--npu` enables XRT NPU prompt acceleration beside the GPU (DeepSeek and `qwen38-ud-iq3_xxs`; opt-in, deterministic
-  bits of its own).
+- `--npu` enables XRT NPU prompt acceleration beside the GPU (DeepSeek, `qwen38-ud-iq3_xxs`, and `osmos1.7b`; opt-in,
+  strictly deterministic across splits and batches, bits of its own).
 - `--have <dir>` reuses local files; `--doctor` checks GPU memory limit, ROCm, power profile, `O_DIRECT`, and disk.
 - `--rig` registers the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>`
   (`--rig-dev` uses this checkout). Manage versions with `--upgrade [ver] [--rows ...]`, `--rollback`, `--versions`,
@@ -60,7 +60,18 @@ fills orphaned tool calls). Override context with `--ctx` (`512k`, `1m`, ...).
 ## Speed
 
 Measured on one Strix Halo (`performance` profile, nothing else running). All 6 packs produce bit-for-bit identical
-answers across 1, 2, 4, and 8 streams and between plain and drafted (0 hash diffs against 0.19.0 / 0.18.x baselines).
+answers across 1, 2, 4, and 8 streams and between plain and drafted (0 hash diffs against 0.20.1 / 0.19.0 / 0.18.x baselines).
+
+### Single-stream & XDNA 2 NPU highlights (osmos 0.21.0)
+
+- **Bit-exact single-stream (`S=1`) gains** (`tools/serve/session_bench.py --fast`, shipped mode, 0.20.1 -> 0.21.0, all 6 packs 8/8 `diff: ok`):
+  - `osmos1.7b`: prompt **5,649** (+5.2%), median decode **92.3 tok/s** (+19.8%), wall **-11.4%**.
+  - `osmos-evo-inkling`: prompt **378** (+9.7%), median decode **35.9 tok/s** (+25.4%), wall **-10.6%**.
+  - `hy4-flash`: prompt **554** (+11.2%), median decode **35.7 tok/s** (+1.9%), wall **-9.4%**.
+  - `osmos-evo-1017`: prompt **241** (+17.4%), median decode **41.7 tok/s** (+1.6%), wall **-6.8%**.
+  - `inkling-2-mini`: prompt **1,393** (+7.9%), median decode **81.6 tok/s** (+3.2%), wall **-4.5%**.
+  - `qwen38-ud-iq3_xxs`: prompt **914** (+5.2%), median decode **68.8 tok/s** (+1.8%), wall **-2.5%**.
+- **XDNA 2 NPU prompt offload (`--npu`, opt-in, 0 differing bits across splits & batches):** `osmos-evo-1017` 8K prompt `630 ->` **646 tok/s** (+2.5%), `qwen38-ud-iq3_xxs` `938 ->` **947 tok/s** (+1.0%), `osmos1.7b` dense `Q8_0` `7,038 ->` **7,118 tok/s** mean (peak **7,164 tok/s**, +1.1–2.7%, KL `0.000122`).
 
 ### Multi-stream throughput (osmos 0.20.0)
 

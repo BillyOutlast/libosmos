@@ -67,6 +67,7 @@ __global__ void kv_put_kernel(_Float16* ring, uint32_t ring_rows, const float* x
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= (uint64_t) n * row) return;
   const uint32_t t = (uint32_t) (i / row), c = (uint32_t) (i % row);
+  if (n > ring_rows && t < n - ring_rows) return; /* its slot a newer row's: written once, by the newest */
   ring[(uint64_t) ((uint32_t) (pos0 + (int32_t) t) % ring_rows) * row + c] = (_Float16) x[i];
 }
 

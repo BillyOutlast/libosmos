@@ -46,11 +46,11 @@ uint64_t forward_identity(const Forward *f)
     const char *p = i < f->w->n_files ? f->w->paths[i] : f->w->engram->paths[i - f->w->n_files];
     h = fnv_file(p, h);
   }
-  if (f->npu) /* the NPU's sums its own, its parts by its share (forward_npu): another's states */
+  if (f->npu) /* the NPU's sums its own, its static expert set by share (forward_npu): another's states */
   {
     uint32_t share;
     memcpy(&share, &f->npu_share, sizeof share);
-    h = fnv_u64(0x4e50550000000000ull | share, h);
+    h = fnv_u64(0x4e50553200000000ull | share, h);
   }
   return h;
 }

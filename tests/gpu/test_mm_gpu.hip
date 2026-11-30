@@ -590,6 +590,58 @@ int main() {
   CHECK(!mm_run(13, nullptr, 24, 256, nullptr, 1, nullptr, 24, nullptr));   // rows not 16s
   CHECK(!mm_run(13, nullptr, 32, 256, nullptr, MM_MAX_TOKENS + 1, nullptr, 32, nullptr));  // too many tokens
   std::printf("  refusals: F32 and BF16 (the matvec's), rows not a multiple of 16, %d tokens\n", MM_MAX_TOKENS + 1);
+  // mm_group: Q8_0 odd width (192 cols: Hy4 k_b) and slabs < W (512 cols: Hy4 v_b) bit-exact vs mm_tokens
+  {
+    for (uint32_t cols : {192u, 512u}) {
+      const uint32_t rows = cols == 192u ? 512u : 128u, nmat = 4u, ntok = 160u;
+      const uint64_t mat = (uint64_t) rows * (cols / 32u * 34u);
+      std::vector<uint8_t> wh(nmat * mat);
+      for (size_t i = 0; i < wh.size(); i++) wh[i] = (uint8_t) ((i * 73u + 19u) & 0x3bu);
+      std::vector<float> xh((size_t) nmat * ntok * cols);
+      for (float& v : xh) v = uniform();
+      uint8_t* wd = nullptr;
+      float *xd = nullptr, *yg = nullptr, *yr = nullptr;
+      void *x16g = nullptr, *x16r = nullptr;
+      int32_t *ovf = nullptr, *dcnt = nullptr;
+      const void** dw = nullptr;
+      uint32_t *dxo = nullptr, *dyo = nullptr;
+      CHECK(hipMalloc(&wd, wh.size()) == hipSuccess && hipMemcpy(wd, wh.data(), wh.size(), hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&xd, xh.size() * 4) == hipSuccess && hipMemcpy(xd, xh.data(), xh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&yg, (size_t) nmat * ntok * rows * 4) == hipSuccess && hipMalloc(&yr, (size_t) ntok * rows * 4) == hipSuccess);
+      CHECK(hipMalloc(&x16g, (size_t) nmat * ntok * cols * 2) == hipSuccess && hipMalloc(&x16r, (size_t) ntok * cols * 2) == hipSuccess);
+      CHECK(hipMalloc(&ovf, 4) == hipSuccess && hipMemset(ovf, 0, 4) == hipSuccess);
+      CHECK(hipMalloc(&dw, nmat * sizeof(void*)) == hipSuccess && hipMalloc(&dcnt, nmat * 4) == hipSuccess &&
+            hipMalloc(&dxo, nmat * 4) == hipSuccess && hipMalloc(&dyo, nmat * 4) == hipSuccess);
+      std::vector<const void*> hw(nmat);
+      std::vector<uint32_t> hxo(nmat), hyo(nmat);
+      for (uint32_t m = 0; m < nmat; m++) hw[m] = wd + m * mat;
+      CHECK(hipMemcpy(dw, hw.data(), nmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+      for (uint32_t nt : {1u, 17u, 48u, 64u, 160u}) {
+        const uint32_t nt16 = (nt + MM_TILE - 1) / MM_TILE * MM_TILE;
+        std::vector<int32_t> hcnt(nmat, (int32_t) nt);
+        for (uint32_t m = 0; m < nmat; m++) {
+          hxo[m] = m * nt16 * cols, hyo[m] = m * nt * rows;
+          CHECK(mm_x16(xd + (size_t) m * ntok * cols, cols, nt, cols, (uint16_t*) x16g + (size_t) hxo[m], ovf, nullptr));
+        }
+        CHECK(hipMemcpy(dcnt, hcnt.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dxo, hxo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dyo, hyo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(mm_group(8, dw, dcnt, nmat, nt, rows, cols, x16g, dxo, cols, yg, dyo, rows, nullptr));
+        for (uint32_t m = 0; m < nmat; m++) {
+          CHECK(mm_tokens(8, hw[m], rows, yr, rows, nullptr, 0, nullptr, 0, cols, xd + (size_t) m * ntok * cols, cols,
+                          nt, x16r, ovf, false, nullptr));
+          const std::vector<float> got = host_of(yg + (size_t) hyo[m], (size_t) nt * rows),
+                                   want = host_of(yr, (size_t) nt * rows);
+          CHECK(std::memcmp(got.data(), want.data(), got.size() * 4) == 0);
+        }
+      }
+      CHECK(hipFree(wd) == hipSuccess && hipFree(xd) == hipSuccess && hipFree(yg) == hipSuccess &&
+            hipFree(yr) == hipSuccess && hipFree(x16g) == hipSuccess && hipFree(x16r) == hipSuccess &&
+            hipFree(ovf) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dcnt) == hipSuccess &&
+            hipFree(dxo) == hipSuccess && hipFree(dyo) == hipSuccess);
+    }
+    std::printf("  mm_group Q8_0 odd (192 cols) and slabs < W (512 cols): bit-exact vs mm_tokens at 1..160 tokens\n");
+  }
   attn_x16();
   bf16_case();
   batch_case();

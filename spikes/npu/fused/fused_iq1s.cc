@@ -218,6 +218,7 @@ void fused_iq1s(const uint8_t *__restrict w, uint8_t *__restrict a, uint8_t *__r
 
 extern "C" void fused_step_f32(const uint8_t *__restrict w, uint8_t *__restrict a, float *__restrict c, int32_t kstep,
                                int32_t piece) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
   const int half = piece >> 1, kh = piece & 1;
   float *ch = c + half * (64 * NR);
   if (kstep == 0 && kh == 0)

@@ -30,6 +30,28 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void round_kernel(const floa
   if (lane == 0) d[(uint64_t) r * nblk + s] = lane_q8_scale(a);
 }
 
+// round only the active entry rows (xrow[m] .. xrow[m] + cnt[m] - 1) so split ready/cold launches never double-round
+// or touch uninitialized cold rows
+__global__ __launch_bounds__(kWave* kWavesPerBlock) void round_entries_kernel(const float* __restrict__ x,
+                                                                               const int32_t* __restrict__ xrow,
+                                                                               const int32_t* __restrict__ cnt,
+                                                                               uint32_t cols, uint32_t xs,
+                                                                               int8_t* __restrict__ q,
+                                                                               float* __restrict__ d) {
+  const uint32_t m = blockIdx.y;
+  const int32_t c = cnt[m];
+  if (c <= 0) return;
+  const uint32_t nblk = cols / LANE_Q8_VALUES, blk = blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
+  const int lane = threadIdx.x % kWave;
+  if (blk >= (uint32_t) c * nblk) return;
+  const uint32_t r = (uint32_t) xrow[m] + blk / nblk, s = blk % nblk;
+  const float v = x[(uint64_t) r * xs + (uint64_t) s * LANE_Q8_VALUES + lane];
+  float a = fabsf(v);
+  for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
+  q[(uint64_t) r * cols + (uint64_t) s * LANE_Q8_VALUES + lane] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
+  if (lane == 0) d[(uint64_t) r * nblk + s] = lane_q8_scale(a);
+}
+
 }  // namespace q8
 
 namespace {
@@ -197,6 +219,15 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
 #undef CASE
     default: return false;
   }
+}
+
+bool q8::round_entries(const float* x, const int32_t* xrow, const int32_t* cnt, uint32_t n_ent, uint32_t max_cnt,
+                       uint32_t cols, uint32_t xs, int8_t* q, float* d, hipStream_t s) {
+  if (!n_ent || !max_cnt || !cols || cols % LANE_Q8_VALUES || xs < cols) return false;
+  const uint32_t blocks = max_cnt * (cols / LANE_Q8_VALUES);
+  q8::round_entries_kernel<<<dim3((blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock, n_ent),
+                             q8::kWave * q8::kWavesPerBlock, 0, s>>>(x, xrow, cnt, cols, xs, q, d);
+  return hipGetLastError() == hipSuccess;
 }
 
 extern "C" bool q8_round(const float* x, uint32_t rows, uint32_t cols, uint32_t xs, int8_t* q, float* d,

@@ -23,12 +23,14 @@ typedef struct DfBuf
   float *h, *x, *xc, *dyn, *q, *att, *a, *gate, *up, *hn; /* the block's: residual, normed, convolved, .. its out */
   float *logits, *hp, *val; /* the head's at the block's drafts' places, the selector's projection, the top-k */
   float *top_p;             /* each place's greatest token's probability (q4x_top: a draft's confidence's) */
+  void *top_part;           /* q4x_top_fast's scratch */
   int32_t *idx, *path, *top_id;
   int32_t *tok, *iota; /* device: the block's tokens (y, then masks); 0 .. max_ctx + block (a run's positions) */
   int32_t *pin_tok, *pin_path, *pin_idx; /* pinned: the block's anchor in; its path, the top-k's ids, values, p out */
   float *pin_val, *pin_p;
   GpuBufs bufs;        /* the device buffers' record (osmos/gpu/bufs.h: its ledger the pinned ones' too) */
   AttnCore *attn;      /* the layers' attention (the core's draft block: the rings' ring rows, the window) */
+  void *wait_ev;       /* spin-wait event for low-latency draft completion (osmos/run/gpu.h) */
 } DfBuf;
 
 /* a target's calls the drafter's math goes through - each on its own stream, its own matrices' path */

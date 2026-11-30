@@ -5,11 +5,13 @@
    decode's (q35_attn_decode, Q35_ATTN_DECODE_MAX tokens a call) - a token's bits however its sequence is split into
    steps or shares one */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
 
+#include "osmos/cpu/par.h"
 #include "osmos/gpu/attn_shape.h"
 #include "osmos/gpu/lfm3_ops.h"
 #include "osmos/gpu/mm.h"
@@ -18,6 +20,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/gpu/q35_ops.h"
+#include "osmos/run/gpu.h"
 #include "lfm3_impl.h"
 #include "osmos/err.h"
 
@@ -57,15 +60,65 @@ static bool mat16(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t c
   return mat(f, t, rows, cols, x, n, y, read);
 }
 
-/* the FFN's gate and up on xn, its f16 once */
-static bool ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, uint32_t n, float *ga, float *up,
-                   bool read)
+/* two matrices on x (its f16 already whole in x16 when have16): one paired mm_tokens_x16 launch when mm takes both and
+   their types match (reads x16 once, identical per-matrix math), else each matrix on its own */
+static bool mat2_16(Lfm3Forward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
+                    float *y1, uint32_t cols, const float *x, uint32_t n, bool read, bool have16)
 {
-  const bool xn16 = x16_once(f, L->ffn_gate, ff, D, f->xn, n, read);
-  return mat16(f, L->ffn_gate, ff, D, f->xn, n, ga, read, xn16) && mat16(f, L->ffn_up, ff, D, f->xn, n, up, read, xn16);
+  if (have16 && read && t0->type == t1->type && mm_takes(f, t0, r0, cols) && mm_takes(f, t1, r1, cols))
+    return mm_tokens_x16(t0->type, lfm3_dev(f, t0), r0, y0, r0, lfm3_dev(f, t1), r1, y1, r1, cols, f->x16, n, f->st);
+  return mat16(f, t0, r0, cols, x, n, y0, read, have16) && mat16(f, t1, r1, cols, x, n, y1, read, have16);
 }
 
-static bool conv(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read)
+static bool op_takes(const Lfm3Forward *f, int l, uint32_t D)
+{
+  const Lfm3Geometry *g = &f->w->geo;
+  const Lfm3Layer *L = &f->w->layer[l];
+  return g->kind[l] == LFM3_CONV ? mm_takes(f, L->in_proj, 3 * D, D)
+                                 : mm_takes(f, L->q, (uint32_t)(g->n_heads * g->head_dim), D);
+}
+
+/* the FFN's gate and up on xn, its f16 once (fused with the norm before it when have16) and paired in one launch;
+   when f->npu is active during prompt reads, statically splits [0, NPU_DENSE_LFM3_COLS) to XDNA 2 (direct strided
+   drain into ga/up, 100% split & batch invariant!) and [NPU_DENSE_LFM3_COLS, ff) to GPU mm_tokens_x16 concurrently */
+static bool ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, uint32_t n, float *ga, float *up,
+                   bool read, bool have16)
+{
+  const bool xn16 = have16 || x16_once(f, L->ffn_gate, ff, D, f->xn, n, read);
+  if (read && f->npu && xn16 && L->ffn_gate->type == QTYPE_Q8_0 && L->ffn_up->type == QTYPE_Q8_0 &&
+      ff > NPU_DENSE_LFM3_COLS && ga == f->ga && up == f->up)
+  {
+    const uint32_t nc = NPU_DENSE_LFM3_COLS, gpu_r = ff - nc;
+    const uint32_t slices = (n + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS;
+    const uint64_t row_bytes = (uint64_t)(D / 32u) * 34u;
+    const uint64_t w_npu_bytes = (uint64_t)nc * row_bytes;
+    const uint8_t *wg = (const uint8_t *)lfm3_dev(f, L->ffn_gate);
+    const uint8_t *wu = (const uint8_t *)lfm3_dev(f, L->ffn_up);
+    if (slices > f->npu_slices ||
+        hipEventRecord(f->npu_ready, (hipStream_t)f->st) != hipSuccess ||
+        hipStreamWaitEvent(f->npu_st, f->npu_ready, 0) != hipSuccess ||
+        !npu_pack_a_dense(f->xn, n, D, NPU_DENSE_LFM3_MTILE, (uint8_t *)npu_a(f->npu), f->npu_st) ||
+        hipEventRecord(f->npu_packed, f->npu_st) != hipSuccess ||
+        !mm_tokens_x16(QTYPE_Q8_0, wg + w_npu_bytes, gpu_r, ga + nc, ff, wu + w_npu_bytes, gpu_r, up + nc, ff, D,
+                       f->x16, n, f->st) ||
+        hipEventSynchronize(f->npu_packed) != hipSuccess)
+      return false;
+    for (uint32_t s = 0; s < slices; s++)
+    {
+      f->npu_wg[s] = wg, f->npu_wu[s] = wu;
+      f->npu_c0[s] = ga + (uint64_t)s * NPU_DENSE_TOKENS * ff;
+      f->npu_c1[s] = up + (uint64_t)s * NPU_DENSE_TOKENS * ff;
+    }
+    char nerr[OSMOS_ERR] = "";
+    if (!npu_run(f->npu, NPU_DENSE_GU, QTYPE_Q8_0, slices, f->npu_wg, f->npu_wu, w_npu_bytes, f->npu_c0, f->npu_c1,
+                 nerr))
+      return fprintf(stderr, "lfm3: the NPU: %s\n", nerr), false;
+    return true;
+  }
+  return mat2_16(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, D, f->xn, n, read, xn16);
+}
+
+static bool conv(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool have16)
 {
   const Lfm3Geometry *g = &f->w->geo;
   const Lfm3Layer *L = &f->w->layer[l];
@@ -74,7 +127,7 @@ static bool conv(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint3
   for (uint32_t r = 0; r < runs; r++)
     cr[r] = (Lfm3ConvRun){f->bcx + (uint64_t)run[r].off * 3 * D, run[r].s->conv[l],
                           f->u + (uint64_t)run[r].off * D, run[r].len, run[r].s->cur};
-  return mat(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read) &&
+  return mat16(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read, have16) &&
          lfm3_shortconv_runs(cr, runs, D, (uint32_t)g->conv_taps, lfm3_fv(f, L->conv), LFM3_CONV_SLOTS, f->st) &&
          mat(f, L->out_proj, D, D, f->u, n, f->y, read);
 }
@@ -101,6 +154,24 @@ static bool kv_put_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, const
   return q4x_kv_put_runs(pr, n_pr, kv, f->st);
 }
 
+typedef struct
+{
+  const float *ik;
+  float *cent;
+  int32_t *mem;
+  uint32_t b0;
+  atomic_bool failed;
+} Lfm3ClosePar;
+
+static void lfm3_close_range(void *arg, uint64_t r0, uint64_t r1)
+{
+  Lfm3ClosePar *p = arg;
+  for (uint64_t i = r0; i < r1; i++)
+    if (!lsa_block(p->ik + i * LSA_WINDOW * LSA_DIM, p->b0 + (uint32_t)i, p->cent + i * LSA_BUCKETS * LSA_DIM,
+                   p->mem + i * LSA_BUCKETS * LSA_CAP))
+      atomic_store_explicit(&p->failed, true, memory_order_relaxed);
+}
+
 /* a full layer's blocks closed up to `want` (each its 512 keys indexed): its index vectors to the host, Ward there
    (src/lsa's lsa_block), its buckets back - every full layer's at once (the count the sequence's) */
 static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint32_t from, bool defer)
@@ -121,10 +192,20 @@ static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint3
                        hipMemcpyDeviceToHost, f->st) != hipSuccess ||
         hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
       return false;
-    for (uint32_t i = 0; i < k; i++)
-      if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i, f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
-                     f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
+    if (k > 1)
+    {
+      Lfm3ClosePar p = {f->h_ik, f->h_cent, f->h_mem, b0, false};
+      cpu_par_rows(k, 1, lfm3_close_range, &p);
+      if (atomic_load_explicit(&p.failed, memory_order_relaxed))
         return false;
+    }
+    else
+    {
+      for (uint32_t i = 0; i < k; i++)
+        if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i, f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
+                       f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
+          return false;
+    }
     if (hipMemcpy(s->cent[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_DIM, f->h_cent, (uint64_t)k * LSA_BUCKETS * LSA_DIM * F,
                   hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(s->mem[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_CAP, f->h_mem, (uint64_t)k * LSA_BUCKETS * LSA_CAP * 4,
@@ -279,7 +360,7 @@ static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, i
   return ok;
 }
 
-static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read)
+static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool have16)
 {
   const Lfm3Geometry *g = &f->w->geo;
   const Lfm3Layer *L = &f->w->layer[l];
@@ -292,13 +373,11 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   float *qf = joint1 ? f->jo : f->qf, *kf = joint1 ? f->jo + q : f->kf, *vf = joint1 ? f->jo + q + kv : f->vf;
   float *gt = joint1 ? f->jo + q + 2 * kv : f->g;
   const MvOut aout[4] = {{f->qf, q, q}, {f->kf, kv, kv}, {f->vf, kv, kv}, {f->g, H, H}};
-  const bool xn16 = !joint && x16_once(f, L->q, q, D, f->xn, n, read); /* (q, k, v and the gate on one f16) */
+  const bool xn16 = !joint && (have16 || x16_once(f, L->q, q, D, f->xn, n, read)); /* (q, k, v and the gate on one f16) */
   bool ok = joint1  ? mv_strided(L->q->type, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
             : joint ? mv_joint(L->q->type, f->j_attn[l], D, f->xn, D, n, aout, 4, f->st)
-                    : mat16(f, L->q, q, D, f->xn, n, f->qf, read, xn16) &&
-                          mat16(f, L->k, kv, D, f->xn, n, f->kf, read, xn16) &&
-                          mat16(f, L->v, kv, D, f->xn, n, f->vf, read, xn16) &&
-                          mat16(f, L->gate, H, D, f->xn, n, f->g, read, xn16);
+                    : mat2_16(f, L->q, q, f->qf, L->k, kv, f->kf, D, f->xn, n, read, xn16) &&
+                          mat2_16(f, L->v, kv, f->vf, L->gate, H, f->g, D, f->xn, n, read, xn16);
   const float *qn = lfm3_fv(f, L->q_norm), *kn = lfm3_fv(f, L->k_norm);
   if (ok && sliding)
   {
@@ -358,7 +437,7 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
 /* a layer: its operator and its SwiGLU, each on xn (the norm before it, already made) and each one launch after into
    the residual with the next norm (ops_rms_add_rms: the post-norm, the add, the next pre-norm - the FFN's, then the
    next layer's attention's; the last layer's none) */
-static bool layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read)
+static bool layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool *xn16)
 {
   const Lfm3Geometry *g = &f->w->geo;
   const Lfm3Layer *L = &f->w->layer[l];
@@ -368,14 +447,28 @@ static bool layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint
   const bool joint1 = joint && n == 1;
   float *ga = joint1 ? f->jo : f->ga, *up = joint1 ? f->jo + ff : f->up;
   const MvOut fout[2] = {{f->ga, ff, ff}, {f->up, ff, ff}};
-  return (g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read) : attention(f, run, runs, l, n, read)) &&
-         ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm), g->rms_eps, D, n, f->xn,
-                         f->st) &&
-         (joint1  ? mv_strided(L->ffn_gate->type, f->j_ffn[l], 2 * ff, D, f->xn, D, 1, f->jo, 2 * ff, f->st)
-          : joint ? mv_joint(L->ffn_gate->type, f->j_ffn[l], D, f->xn, D, n, fout, 2, f->st)
-                  : ffn_in(f, L, ff, D, n, ga, up, read)) &&
-         ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) && mat(f, L->ffn_down, D, ff, f->act, n, f->y, read) &&
-         ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, f->xn, f->st);
+  const bool can_x16 = read && n <= f->max_tokens && n <= MM_X16_ROWS_MAX;
+  const bool ffn16 = can_x16 && mm_takes(f, L->ffn_gate, ff, D);
+  const bool dn16 = can_x16 && mm_takes(f, L->ffn_down, D, ff);
+  const bool next16 = next && can_x16 && op_takes(f, l + 1, D);
+  const bool ok =
+      (g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read, *xn16) : attention(f, run, runs, l, n, read, *xn16)) &&
+      (ffn16 ? ops_rms_add_rms_x16(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm), g->rms_eps, D,
+                                   n, f->xn, f->x16, f->overflow, f->st)
+             : ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm), g->rms_eps, D, n,
+                               f->xn, f->st)) &&
+      (joint1  ? mv_strided(L->ffn_gate->type, f->j_ffn[l], 2 * ff, D, f->xn, D, 1, f->jo, 2 * ff, f->st)
+       : joint ? mv_joint(L->ffn_gate->type, f->j_ffn[l], D, f->xn, D, n, fout, 2, f->st)
+               : ffn_in(f, L, ff, D, n, ga, up, read, ffn16)) &&
+      (dn16 ? ops_swiglu_x16(ga, up, ff, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st) &&
+                  mm_tokens_x16(L->ffn_down->type, lfm3_dev(f, L->ffn_down), D, f->y, D, NULL, 0, NULL, 0, ff, f->x16,
+                                n, f->st)
+            : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) && mat(f, L->ffn_down, D, ff, f->act, n, f->y, read)) &&
+      (next16 ? ops_rms_add_rms_x16(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, f->xn, f->x16,
+                                    f->overflow, f->st)
+              : ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, f->xn, f->st));
+  *xn16 = next16;
+  return ok;
 }
 
 /* the step (lfm3_step_runs); keep_from: rows below it not kept whatever the prompts say (lfm3_step's: its last rows) */
@@ -440,13 +533,16 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
       s->stage = stage[r], s->turned = (uint32_t)s->pos, s->back = 0;
   }
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
+  bool xn16 = read && n <= f->max_tokens && n <= MM_X16_ROWS_MAX && g->n_layers > 0 && op_takes(f, 0, D);
   ok = ok && hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
             ops_embed(f->w->embd->type, lfm3_dev(f, f->w->embd), D, f->tok, n, 1, f->h, f->st) &&
-            ops_rms(f->h, D, D, lfm3_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st);
+            (xn16 ? ops_rms_x16(f->h, D, D, lfm3_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
+                                f->overflow, f->st)
+                  : ops_rms(f->h, D, D, lfm3_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st));
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
   {
-    ok = layer(f, run, runs, l, n, read);
+    ok = layer(f, run, runs, l, n, read, &xn16);
     if (ok && f->df && f->tap_of[l] >= 0) /* the drafter's feature: the layer's output, every row of the step */
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
@@ -463,8 +559,8 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (ok && kept)
     ok = ops_rms(h_kept, D, D, lfm3_fv(f, f->w->out_norm), g->rms_eps, kept, f->xf, D, f->st) &&
          mv_strided(f->head_type, f->head, V, D, f->xf, D, kept, f->logits, V, f->st);
-  /* f->overflow is only written by mm_x16 during reads: skip its D2H on decode steps */
-  ok = ok && (!read || overflow_read(&f->ovf, f->st)) && hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+  /* f->overflow is only written by mm_x16 during reads: skip its D2H on decode steps; spin-wait on decode */
+  ok = ok && (!read || overflow_read(&f->ovf, f->st)) && gpu_stream_wait(f->wait_ev, f->st, !read);
   const int32_t over = ok && read ? *f->pin_overflow : 0;
   f->rows = ok && !over ? n : 0;
   if (!ok || over)

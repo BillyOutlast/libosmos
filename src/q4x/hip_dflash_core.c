@@ -12,6 +12,7 @@
 
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/run/gpu.h"
 #include "dflash_core.h"
 #include "osmos/run/draft.h"
 #include "osmos/err.h"
@@ -41,8 +42,8 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
       {&d->x, B * D * F},      {&d->xc, B * D * F},     {&d->dyn, B * dyn * F},    {&d->q, B * q * F},
       {&d->att, B * q * F},    {&d->a, B * D * F},      {&d->gate, B * ff * F},    {&d->up, B * ff * F},
       {&d->hn, B * D * F},     {&d->logits, B * V * F}, {&d->hp, B * (uint64_t)g->sel_rank * F},
-      {&d->val, B * k * F},    {&d->idx, B * k * 4},    {&d->top_p, B * F},        {&d->path, B * 4},
-      {&d->top_id, B * 4},     {&d->tok, B * 4},        {&d->iota, iota * 4},
+      {&d->val, B * k * F},    {&d->idx, B * k * 4},    {&d->top_p, B * F},        {&d->top_part, q4x_top_scratch((uint32_t)B)},
+      {&d->path, B * 4},       {&d->top_id, B * 4},     {&d->tok, B * 4},          {&d->iota, iota * 4},
   };
   bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) && gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
@@ -62,11 +63,13 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
                            .block = ATTN_BLOCK_DRAFT, .slots = ring, .max_tokens = (uint32_t)B,
                            .max_keys = ring + (uint32_t)B};
   char err[OSMOS_ERR];
-  return ok && (d->attn = attn_core_create(&ad, NULL, 0, err)) != NULL; /* (its scores in the LDS: no scratch) */
+  return ok && (d->attn = attn_core_create(&ad, NULL, 0, err)) != NULL &&
+         (d->wait_ev = gpu_event_create()) != NULL; /* (its scores in the LDS: no scratch) */
 }
 
 void df_buffers_free(DfBuf *d)
 {
+  gpu_event_destroy(d->wait_ev);
   attn_core_destroy(d->attn);
   gpu_bufs_free(&d->bufs); /* (its device and pinned buffers alike: the record's) */
   memset(d, 0, sizeof *d);
@@ -160,12 +163,12 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
        h->mat(h->ctx, df->sel_proj, R, D, d->hn + D, D, n, d->hp, R) &&
        q4x_df_select(d->val, d->idx, n, K, d->hp, R, h->dev(h->ctx, df->sel_pred), h->dev(h->ctx, df->sel_succ), y,
                      d->path, s) &&
-       q4x_top(d->logits, V, n, V, d->top_id, d->top_p, s) &&
+       q4x_top_fast(d->logits, V, n, V, d->top_id, d->top_p, d->top_part, s) &&
        hipMemcpyAsync(d->pin_path, d->path, n * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_idx, d->idx, n * K * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_val, d->val, n * K * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_p, d->top_p, n * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
-       (!h->before_sync || h->before_sync(h->ctx)) && hipStreamSynchronize(s) == hipSuccess;
+       (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (a draft)"), -1;
   if (h->after_sync && !h->after_sync(h->ctx, err))

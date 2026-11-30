@@ -25,6 +25,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/run/gpu.h"
 #include "osmos/mem/arena.h"
 #include "osmos/err.h"
 
@@ -306,7 +307,7 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
                                    f->gpick, f->gw, f->st) ||
                 hipMemcpyAsync(f->hgpick, f->gpick, P * 4, hipMemcpyDeviceToHost, f->st) != hipSuccess)) ||
       hipMemcpyAsync(f->hpick, f->pick, 2 * P * 4, hipMemcpyDeviceToHost, f->st) != hipSuccess ||
-      hipStreamSynchronize(f->st) != hipSuccess)
+      !gpu_stream_wait(f->wait_ev, f->st, P < E))
     return osmos_fail(err, "a GPU call failed (the router)");
   if (f->pf.on)
     f->pf.step[PF_ROUTE] += ink2_pf_now() - r0;

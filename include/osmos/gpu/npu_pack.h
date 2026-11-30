@@ -24,23 +24,46 @@ bool npu_pack_a(const float *x, uint32_t K, const int32_t *tok, uint32_t parts, 
 bool npu_pack_a_x16(const void *x16, uint32_t K, const int32_t *rows, uint32_t parts, bool halves, uint8_t *dst,
                     void *stream);
 
-/* Qwen's NPU parts (src/q4x: its tables built on the GPU, q4x_expert_tiles): a taken entry's weights (gate, up, down)
-   and where its rows go (ga / up at yg floats, y at yd) */
+/* Qwen's NPU parts (src/q4x: its tables built on the GPU, q4x_expert_tiles): a taken entry's weights (gate, up, down),
+   where its rows go (ga / up at yg floats, y at yd), and how many valid rows it holds in [1, NPU_TOKENS] */
 typedef struct NpuPart
 {
   const void *gate, *up, *down;
-  uint32_t yg, yd;
+  uint32_t yg, yd, valid;
 } NpuPart;
-#define NPU_SELECT_MAX 64u /* a layer's most parts (the NPU's share of a 4,096-token step's: ~32 at 10%) */
+#define NPU_SELECT_MAX 1024u /* a layer's most static-assigned parts across a 4,096-token step (never overflows) */
 
-/* the first `want` whole (NPU_TOKENS) entries of the tables' 128-token run [first, first + count), in table order:
-   their counts zeroed (mm_group skips them), each's weights and offsets to sel (the host's), their count to n_sel,
-   their tokens' rows (gidx, the gate's and up's input) to tok and their slots (the down's input, x16's) to slot - each
-   [part][NPU_TOKENS], the parts past them to want -1 (zero rows: a pack of want parts, before the host knows n_sel).
-   ptr the tables' weights ([gate, up, down][entries]); D, ff the tokens' and slots' widths */
+/* A partial (< NPU_TOKENS) NPU part's safe tail copy: copies `rows` contiguous rows of width `cols` from
+   the NPU tail staging slot src0 -> dst0 (and src1 -> dst1 when non-NULL, for gate + up) without clobbering
+   adjacent rows in ga/upr/ye. */
+typedef struct NpuTailCopy
+{
+  const float *src0, *src1;
+  float *dst0, *dst1;
+  uint32_t rows;
+} NpuTailCopy;
+
+bool npu_copy_tail(const NpuTailCopy *copies, uint32_t n_copies, uint32_t cols, void *stream);
+
+/* Dense Q8_0 NPU input pack (spikes/npu/fused/fused_q8.py): packs n contiguous rows of x (f32, K wide, K % 128 == 0)
+   into ceil(n / 256) slices of 256 x K bfp16ebs8 (rows >= n padded with 0.0f), with [K/128][256/m_tile] pieces of
+   m_tile x 128 in 8x8 sub-tile raster order. */
+bool npu_pack_a_dense(const float *x, uint32_t n, uint32_t K, uint32_t m_tile, uint8_t *dst, void *stream);
+
+/* Legacy whole-128 selection (kept for unit test compatibility) */
 bool npu_select_q4x(int32_t *cnt, uint32_t first, uint32_t count, uint32_t want, const void *const *ptr,
                     uint32_t entries, const uint32_t *xg, const uint32_t *yg, const uint32_t *xd, const uint32_t *yd,
                     const int32_t *gidx, uint32_t D, uint32_t ff, NpuPart *sel, uint32_t *n_sel, int32_t *tok,
                     int32_t *slot, void *stream);
+
+/* Deterministic static expert-ID selection over ALL entries [0, entries) of Qwen's expert tables:
+   takes every live entry (cnt[en] > 0, whether full 128 or partial < 128) belonging to an expert e in [0, n_exp)
+   satisfying ((e + 1) * k) / n_exp > (e * k) / n_exp (using off[0..3*n_exp-1] from q4x_expert_tiles to map yg -> e).
+   Zeroes cnt[en] so mm_group skips it, records NpuPart with exact valid count, fills tok/slot padded with -1 up to
+   max(n_sel, pad_parts) parts (capped at cap parts). Pure function of (e, n_exp, k) — 100% split & batch invariant! */
+bool npu_select_q4x_static(int32_t *cnt, uint32_t entries, const int32_t *off, uint32_t n_exp, uint32_t k,
+                           uint32_t pad_parts, uint32_t cap, const void *const *ptr, const uint32_t *xg,
+                           const uint32_t *yg, const uint32_t *xd, const uint32_t *yd, const int32_t *gidx, uint32_t D,
+                           uint32_t ff, NpuPart *sel, uint32_t *n_sel, int32_t *tok, int32_t *slot, void *stream);
 
 #endif

@@ -44,7 +44,9 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
                             e->xqd, e->up, e->ff, exact, e->by_count, s);
          }) &&
          ops_swiglu_lane(e->ga, e->up, e->ff, e->lim, e->scale, e->h_rows, e->h, stream);
-  ok = ok && q8_round(e->h, e->h_rows, e->ff, e->ff, e->hq, e->hqd, stream);
+  ok = ok && (fused && e->h_cnt
+                  ? q8::round_entries(e->h, e->xrow, e->cnt, e->n, e->max_cnt, e->ff, e->ff, e->hq, e->hqd, s)
+                  : q8_round(e->h, e->h_rows, e->ff, e->ff, e->hq, e->hqd, stream));
   return ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
            return q8::group(e->down_type, e->wd + a, e->cnt + a, e->xrow + a, NULL, n, c, e->d, e->ff, e->hq, e->hqd,
                             e->y, e->d, exact, e->by_count, s);

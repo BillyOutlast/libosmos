@@ -31,8 +31,10 @@ struct Region {
   xrt::bo bo;
 };
 
-struct Dma {  // hipMalloc'd, the NPU's through its dma-buf
+struct Dma {  // hipMalloc'd, the NPU's through its dma-buf (off != 0 when ROCm suballocates small <2 MiB buffers)
   void* d = nullptr;
+  uint64_t bytes = 0;
+  uint64_t off = 0;
   int fd = -1;
   xrt::bo bo;
 };
@@ -54,6 +56,10 @@ struct Kern {  // a format and kind's kernel: its own hardware context
   uint32_t ninstr;
 };
 
+struct Prepared {
+  xrt::bo x, y, c, d;
+};
+
 struct Npu {
   OsmosLedger* ledger = nullptr;  // borrowed: A's GPU memory counted in it
   xrt::device dev;
@@ -61,20 +67,30 @@ struct Npu {
   uint32_t max_parts = 0;
   uint64_t a_bytes[NPU_KINDS] = {}, c_bytes[NPU_KINDS] = {};  // a part's A, and its rows' bytes, by kind
   Dma a;
-  std::vector<Region> regions;  // the weights' host pages
-  std::vector<Dma> devs;         // GPU memory imported (dma-bufs): Qwen's weights, every engine's outputs
+  std::vector<xrt::bo> a_sub[NPU_KINDS];  // pre-allocated sub-BOs into n->a.bo (zero per-call churn)
+  std::vector<Region> regions;            // the weights' host pages
+  std::vector<Dma> devs;                  // GPU memory imported (dma-bufs): Qwen's weights, every engine's outputs
+  std::vector<Prepared> prep;             // kept alive across async submit .. wait
   std::vector<xrt::run> runs;
+  bool inflight = false;
+  uint32_t inflight_parts = 0;
+  double inflight_t0 = 0.0;
   NpuStats st{};
 };
 
 static bool dma(Npu* n, Dma& m, uint64_t bytes, char* err) {
-  uint64_t off = 0;
   if (ledger_malloc(n->ledger, &m.d, bytes) != hipSuccess) return say(err, "GPU memory (the ledger's, or HIP's)", nullptr), false;
-  if (hsa_amd_portable_export_dmabuf(m.d, bytes, &m.fd, &off) != HSA_STATUS_SUCCESS || off) {
+  if (hsa_amd_portable_export_dmabuf(m.d, bytes, &m.fd, &m.off) != HSA_STATUS_SUCCESS) {
     if (m.fd >= 0) (void) hsa_amd_portable_close_dmabuf(m.fd), m.fd = -1;
     return say(err, "a dma-buf export", nullptr), false;
   }
   m.bo = xrt::bo(n->dev, (xrt::bo::export_handle) m.fd);
+  if (m.off > m.bo.size() || bytes > m.bo.size() - m.off) {
+    m.bo = xrt::bo();
+    (void) hsa_amd_portable_close_dmabuf(m.fd), m.fd = -1;
+    return say(err, "a dma-buf export (offset past BO size)", nullptr), false;
+  }
+  m.bytes = bytes;
   return true;
 }
 
@@ -89,7 +105,9 @@ static const struct {
     {"iq2xxs-down", NPU_DOWN, 16},    {"iq1s-down", NPU_DOWN, 19},    {"iq2xs-down", NPU_DOWN, 17},
     {"iq2s-down", NPU_DOWN, 22},
     // Qwen's (its own shapes: a pack's npu/ names one model's set): IQ3_XXS 18, IQ2_S 22 gate + up, IQ4_NL 20 down
-    {"iq3xxs", NPU_GATE_UP, 18},      {"iq2s", NPU_GATE_UP, 22},      {"iq4nl-down", NPU_DOWN, 20}};
+    {"iq3xxs", NPU_GATE_UP, 18},      {"iq2s", NPU_GATE_UP, 22},      {"iq4nl-down", NPU_DOWN, 20},
+    // LFM3 / dense Q8_0 (GGUF Q8_0 = 8): 256-token slices, 8-col SPLIT_MATS gate + up strided drain
+    {"q8-dense-gu", NPU_DENSE_GU, 8}};
 
 extern "C" Npu* npu_open(OsmosLedger* l, const char* dir, uint32_t D, uint32_t FF, uint32_t max_parts,
                          char err[OSMOS_ERR]) {
@@ -116,7 +134,18 @@ extern "C" Npu* npu_open(OsmosLedger* l, const char* dir, uint32_t D, uint32_t F
     n->max_parts = max_parts;
     n->a_bytes[NPU_GATE_UP] = npu_a_bytes(D), n->c_bytes[NPU_GATE_UP] = (uint64_t) NPU_TOKENS * FF * 4;
     n->a_bytes[NPU_DOWN] = npu_a_bytes(FF), n->c_bytes[NPU_DOWN] = (uint64_t) NPU_TOKENS * D * 4;
-    if (!dma(n, n->a, max_parts * std::max(n->a_bytes[0], n->a_bytes[1]), err)) return npu_close(n), nullptr;
+    n->a_bytes[NPU_DENSE_GU] = (uint64_t) NPU_DENSE_TOKENS * D * 9 / 8;
+    n->c_bytes[NPU_DENSE_GU] = (uint64_t) NPU_DENSE_TOKENS * FF * 4;
+    uint64_t a_max = 0;
+    for (const Kern& kn : n->kern) a_max = std::max(a_max, n->a_bytes[kn.kind]);
+    if (!dma(n, n->a, max_parts * a_max, err)) return npu_close(n), nullptr;
+    for (int k = 0; k < NPU_KINDS; k++) {
+      if (n->a_bytes[k] > a_max) continue;
+      n->a_sub[k].reserve(max_parts);
+      for (uint32_t p = 0; p < max_parts; p++)
+        n->a_sub[k].emplace_back(n->a.bo, n->a_bytes[k], (size_t) (n->a.off + (uint64_t) p * n->a_bytes[k]));
+    }
+    n->prep.reserve(max_parts);
     n->runs.reserve(max_parts);
     return n;
   } catch (const std::exception& e) {
@@ -136,7 +165,13 @@ extern "C" bool npu_has(const Npu* n, NpuKind kind, uint32_t qtype) { return n &
 
 extern "C" void npu_close(Npu* n) {
   if (!n) return;
-  n->runs.clear(), n->regions.clear(), n->kern.clear();
+  if (n->inflight) {
+    char ignore[OSMOS_ERR] = "";
+    (void) npu_wait(n, ignore);
+  }
+  n->runs.clear(), n->prep.clear();
+  for (int k = 0; k < NPU_KINDS; k++) n->a_sub[k].clear();
+  n->regions.clear(), n->kern.clear();
   n->a.bo = xrt::bo();
   if (n->a.fd >= 0) (void) hsa_amd_portable_close_dmabuf(n->a.fd);
   if (n->a.d) (void) ledger_free(n->ledger, n->a.d);
@@ -149,13 +184,17 @@ extern "C" void npu_close(Npu* n) {
 
 extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR]) {
   Dma o;
-  uint64_t off = 0;
-  if (hsa_amd_portable_export_dmabuf(dev, bytes, &o.fd, &off) != HSA_STATUS_SUCCESS || off) {
+  if (hsa_amd_portable_export_dmabuf(dev, bytes, &o.fd, &o.off) != HSA_STATUS_SUCCESS) {
     if (o.fd >= 0) (void) hsa_amd_portable_close_dmabuf(o.fd);
-    return say(err, "GPU memory's dma-buf export (not a whole hipMalloc)", nullptr), false;
+    return say(err, "GPU memory's dma-buf export", nullptr), false;
   }
   try {
-    o.d = dev, o.bo = xrt::bo(n->dev, (xrt::bo::export_handle) o.fd);
+    o.d = dev, o.bytes = bytes, o.bo = xrt::bo(n->dev, (xrt::bo::export_handle) o.fd);
+    if (o.off > o.bo.size() || bytes > o.bo.size() - o.off) {
+      o.bo = xrt::bo();
+      (void) hsa_amd_portable_close_dmabuf(o.fd);
+      return say(err, "GPU memory's dma-buf export (offset past BO size)", nullptr), false;
+    }
   } catch (const std::exception& e) {
     (void) hsa_amd_portable_close_dmabuf(o.fd);
     return say(err, "GPU memory's import", e.what()), false;
@@ -181,9 +220,8 @@ static bool dev_view(Npu* n, const void* x, uint64_t bytes, xrt::bo& out) {
   const uint8_t* p = (const uint8_t*) x;
   for (Dma& o : n->devs) {
     const uint8_t* b = (const uint8_t*) o.d;
-    const uint64_t sz = (uint64_t) o.bo.size();
-    if (p >= b && (uint64_t) (p - b) <= sz && bytes <= sz - (uint64_t) (p - b))
-      return out = xrt::bo(o.bo, bytes, (size_t) (p - b)), true;
+    if (p >= b && (uint64_t) (p - b) <= o.bytes && bytes <= o.bytes - (uint64_t) (p - b))
+      return out = xrt::bo(o.bo, bytes, (size_t) (o.off + (uint64_t) (p - b))), true;
   }
   return false;
 }
@@ -197,37 +235,36 @@ static bool view(Npu* n, const void* w, uint64_t bytes, xrt::bo& out) {
   return dev_view(n, w, bytes, out);
 }
 
-extern "C" bool npu_run(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, const void* const* w0,
-                        const void* const* w1, uint64_t w_bytes, void* const* c0, void* const* c1, char err[OSMOS_ERR]) {
+extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, const void* const* w0,
+                           const void* const* w1, uint64_t w_bytes, void* const* c0, void* const* c1,
+                           char err[OSMOS_ERR]) {
+  if (!n) return say(err, "no handle", nullptr), false;
+  if (n->inflight) return say(err, "already in flight (call npu_wait first)", nullptr), false;
   if (parts > n->max_parts) return say(err, "more parts than its buffers", nullptr), false;
   Kern* kn = kern(n, kind, qtype);
   if (!kn) return say(err, "no kernel for the kind and format", nullptr), false;
   const double t0 = now_us();
-  const uint64_t ab = n->a_bytes[kind], cb = n->c_bytes[kind];
-  struct Prepared {
-    xrt::bo x, y, a, c, d;
-  };
+  const uint64_t cb = n->c_bytes[kind];
   try {
-    std::vector<Prepared> prep;
-    prep.reserve(parts);
+    n->prep.clear();
+    const bool dual = kind == NPU_GATE_UP || kind == NPU_DENSE_GU;
     for (uint32_t p = 0; p < parts; p++) {
       Prepared pr;
-      if (!view(n, w0[p], w_bytes, pr.x) || (kind == NPU_GATE_UP && !view(n, w1[p], w_bytes, pr.y)))
-        return say(err, "an expert outside its regions", nullptr), false;
-      if (kind == NPU_DOWN) pr.y = pr.x;  // the down kernel's second weight argument is unread
-      pr.a = xrt::bo(n->a.bo, ab, p * ab);
-      if (!dev_view(n, c0[p], cb, pr.c) || (kind == NPU_GATE_UP && !dev_view(n, c1[p], cb, pr.d)))
-        return say(err, "a part's rows outside the outputs", nullptr), false;
-      if (kind == NPU_DOWN) pr.d = pr.c;  // the down kernel's second output is unwritten
-      prep.push_back(std::move(pr));
+      if (!view(n, w0[p], w_bytes, pr.x) || (dual && !view(n, w1[p], w_bytes, pr.y)))
+        return n->prep.clear(), say(err, "an expert outside its regions", nullptr), false;
+      if (!dual) pr.y = pr.x;  // the down kernel's second weight argument is unread
+      if (!dev_view(n, c0[p], cb, pr.c) || (dual && !dev_view(n, c1[p], cb, pr.d)))
+        return n->prep.clear(), say(err, "a part's rows outside the outputs", nullptr), false;
+      if (!dual) pr.d = pr.c;  // the down kernel's second output is unwritten
+      n->prep.push_back(std::move(pr));
     }
     n->runs.clear();
     for (uint32_t p = 0; p < parts; p++)
-      n->runs.push_back(kn->k(3u, kn->instr, kn->ninstr, prep[p].x, prep[p].y, prep[p].a, prep[p].c, prep[p].d));
-    bool ok = true;
-    for (xrt::run& r : n->runs)
-      if (r.wait() != ERT_CMD_STATE_COMPLETED) ok = false;
-    if (!ok) return say(err, "a launch did not complete", nullptr), false;
+      n->runs.push_back(kn->k(3u, kn->instr, kn->ninstr, n->prep[p].x, n->prep[p].y, n->a_sub[kind][p], n->prep[p].c,
+                              n->prep[p].d));
+    n->inflight = true;
+    n->inflight_parts = parts;
+    n->inflight_t0 = t0;
   } catch (const std::exception& e) {
     for (xrt::run& r : n->runs) {
       try {
@@ -235,8 +272,32 @@ extern "C" bool npu_run(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, co
       } catch (...) {
       }
     }
+    n->runs.clear(), n->prep.clear();
     return say(err, "a launch", e.what()), false;
   }
-  n->st.calls++, n->st.parts += parts, n->st.wait_us += now_us() - t0;
   return true;
+}
+
+extern "C" bool npu_wait(Npu* n, char err[OSMOS_ERR]) {
+  if (!n || !n->inflight) return true;
+  bool ok = true;
+  try {
+    for (xrt::run& r : n->runs)
+      if (r.wait() != ERT_CMD_STATE_COMPLETED) ok = false;
+  } catch (const std::exception& e) {
+    n->runs.clear(), n->prep.clear(), n->inflight = false;
+    return say(err, "wait", e.what()), false;
+  }
+  const uint32_t parts = n->inflight_parts;
+  const double dt = now_us() - n->inflight_t0;
+  n->runs.clear(), n->prep.clear(), n->inflight = false;
+  if (!ok) return say(err, "a launch did not complete", nullptr), false;
+  n->st.calls++, n->st.parts += parts, n->st.wait_us += dt;
+  return true;
+}
+
+extern "C" bool npu_run(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, const void* const* w0,
+                        const void* const* w1, uint64_t w_bytes, void* const* c0, void* const* c1,
+                        char err[OSMOS_ERR]) {
+  return npu_submit(n, kind, qtype, parts, w0, w1, w_bytes, c0, c1, err) && npu_wait(n, err);
 }

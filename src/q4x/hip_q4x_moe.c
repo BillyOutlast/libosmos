@@ -11,6 +11,7 @@
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/gpu.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -47,7 +48,7 @@ static bool host_route(Q4xForward *f, int l, uint32_t e, MoeRoute *rt)
   Q4xBuf *b = &f->b;
   const uint32_t E = (uint32_t)f->w->geo.n_experts, k = (uint32_t)f->w->geo.n_used;
   if (hipMemcpyAsync(f->h_pin_ids, b->ids, (size_t)e * 4, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
-      hipStreamSynchronize(NULL) != hipSuccess)
+      !gpu_stream_wait(f->wait_ev, NULL, e < E))
     return false;
   *rt = (MoeRoute){f->h_by, f->h_row, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E, f->h_gidx, f->h_hidx,
                    f->h_est, 0, 0};

@@ -5,6 +5,9 @@
 
 bool gpu_sleep_on_waits(void);
 bool gpu_alive(void);
+void *gpu_event_create(void);
+void gpu_event_destroy(void *ev);
+bool gpu_stream_wait(void *ev, void *stream, bool spin);
 
 #endif
 

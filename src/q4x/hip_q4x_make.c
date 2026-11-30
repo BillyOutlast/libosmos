@@ -13,6 +13,7 @@
 #include "osmos/mem/experts.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -58,6 +59,8 @@ void q4x_forward_destroy(Q4xForward *f)
     (void)hipEventDestroy(f->e_gates);
   if (f->e_ix)
     (void)hipEventDestroy(f->e_ix);
+  if (f->wait_ev)
+    gpu_event_destroy(f->wait_ev);
   if (f->ple_read)
     rowread_destroy(f->ple_read); /* (a pending step's rows waited for first) */
   if (f->ple_fd >= 0)
@@ -116,7 +119,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       hipEventCreateWithFlags(&f->e_mix, hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&f->e_inj, hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&f->e_gates, hipEventDisableTiming) != hipSuccess ||
-      hipEventCreateWithFlags(&f->e_ix, hipEventDisableTiming) != hipSuccess)
+      hipEventCreateWithFlags(&f->e_ix, hipEventDisableTiming) != hipSuccess ||
+      !(f->wait_ev = gpu_event_create()))
     return osmos_fail(err, "a stream or event refused"), q4x_forward_destroy(f), NULL;
   if (!df_ok)
     return osmos_fail(err, "a drafter not of these weights, its codebooks not Q8_0, or its taps not tap_layers"),

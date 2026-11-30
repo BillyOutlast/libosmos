@@ -52,25 +52,21 @@ bool server_eos(const Server *sv, int32_t t)
   return false;
 }
 
-/* rows row0 .. row0 + rows - 1's greedy picks, one launch - nothing for a sampled request (server_answer draws each) */
-bool server_greedy(Server *sv, const OsmosSampling *samp, uint32_t row0, uint32_t rows, int32_t *picks,
-                   char err[OSMOS_ERR])
+/* rows row0 .. row0 + rows - 1's picks in one batched launch (greedy or sampled at positions pos0 .. pos0 + rows - 1) */
+bool server_picks(Server *sv, const OsmosSampling *samp, uint32_t row0, uint32_t rows, uint64_t pos0, int32_t *picks,
+                  char err[OSMOS_ERR])
 {
-  return osmos_sampled(samp) || osmos_greedy(sv->e, row0, rows, picks, err);
+  return osmos_sample_batch(sv->e, row0, rows, samp, pos0, picks, err);
 }
 
-/* a draw is keyed by the token's position (held->n + n), never by the step: a plain step and a drafted round draw the
-   same token there, so drafting keeps the bits. an end token before the answer has begun (--answer-after) is refused
-   for the row's best other token, at the same key */
+/* an end token before the answer has begun (--answer-after) is refused for the row's best other token, at the same
+   position key (held->n + n) */
 bool server_answer(Server *sv, const OsmosSampling *samp, const Ids *held, const int32_t *extra, uint32_t n,
                    uint32_t row, int32_t *pick, char err[OSMOS_ERR])
 {
-  const uint64_t at = (uint64_t)held->n + n;
-  if (osmos_sampled(samp) && !osmos_sample(sv->e, row, samp, at, pick, err))
-    return false;
   if (!sv->answer.blank || !server_eos(sv, *pick) || !answer_unbegun(&sv->answer, held->v, held->n, extra, n))
     return true;
-  return osmos_sample_except(sv->e, row, samp, at, sv->eos, (uint32_t)sv->n_eos, pick, err);
+  return osmos_sample_except(sv->e, row, samp, (uint64_t)held->n + n, sv->eos, (uint32_t)sv->n_eos, pick, err);
 }
 
 bool conv_create(Conv *c, const Server *sv)

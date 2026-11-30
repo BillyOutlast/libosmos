@@ -22,6 +22,7 @@
 #include "osmos/model/fnv.h"
 #include "osmos/model/qtype.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/run/gpu.h"
 #include "hy4_impl.h"
 #include "osmos/err.h"
 #include "osmos/err_hip.h"
@@ -32,6 +33,7 @@ void hy4_forward_destroy(Hy4Forward *f)
     return;
   if (f->st)
     hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
+  gpu_event_destroy(f->wait_ev);
   hy4_dfly_free(f);
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     attn_core_destroy(f->mla[l]);
@@ -105,12 +107,15 @@ static uint64_t mla_scratch(const Hy4Forward *f, uint32_t heads)
 static bool head_tables(Hy4Forward *f)
 {
   const Hy4Geometry *g = &f->w->geo;
-  const uint32_t L = (uint32_t)g->n_layers, M = HY4_MAX_HEADS, lat = (uint32_t)g->kv_lora, vd = (uint32_t)g->v_dim;
+  const uint32_t L = (uint32_t)g->n_layers, M = HY4_MAX_HEADS;
+  const uint32_t lat = (uint32_t)g->kv_lora, vd = (uint32_t)g->v_dim, nope = (uint32_t)g->nope_dim;
+  const uint32_t row = lat + (uint32_t)g->rope_dim;
+  const void **kb = calloc((size_t)L * M, sizeof *kb);
   const void **vb = calloc((size_t)L * M, sizeof *vb);
-  uint32_t xo[HY4_MAX_HEADS], yo[HY4_MAX_HEADS];
+  uint32_t kyo[HY4_MAX_HEADS], vyo[HY4_MAX_HEADS];
   for (uint32_t h = 0; h < M; h++)
-    xo[h] = h * lat * MM_TILE, yo[h] = h * vd;
-  bool ok = vb != NULL;
+    kyo[h] = h * row, vyo[h] = h * vd;
+  bool ok = kb != NULL && vb != NULL;
   for (uint32_t l = 0; ok && l < L; l++)
   {
     const Hy4Layer *Ly = &f->w->layer[l];
@@ -121,16 +126,20 @@ static bool head_tables(Hy4Forward *f)
       break;
     }
     for (uint32_t h = 0; h < (uint32_t)g->n_heads[l]; h++)
+    {
+      kb[(size_t)l * M + h] = (const uint8_t *)hy4_dev(f, Ly->k_b) + (uint64_t)h * lat * nope / 32 * 34;
       vb[(size_t)l * M + h] = (const uint8_t *)hy4_dev(f, Ly->v_b) + (uint64_t)h * vd * lat / 32 * 34;
+    }
   }
   const uint64_t tb = (uint64_t)L * M * sizeof *vb;
-  ok = ok && hy4_alloc(&f->bufs, &f->vb_tab, tb) &&
-       hy4_alloc(&f->bufs, &f->vb_xo, M * 4) && hy4_alloc(&f->bufs, &f->vb_yo, M * 4) &&
-       hy4_alloc(&f->bufs, &f->hcnt, M * 4) &&
+  ok = ok && hy4_alloc(&f->bufs, &f->kb_tab, tb) && hy4_alloc(&f->bufs, &f->vb_tab, tb) &&
+       hy4_alloc(&f->bufs, &f->kb_yo, M * 4) && hy4_alloc(&f->bufs, &f->vb_yo, M * 4) &&
+       hy4_alloc(&f->bufs, &f->head_xo, M * 4) && hy4_alloc(&f->bufs, &f->hcnt, M * 4) &&
+       hipMemcpy(f->kb_tab, kb, tb, hipMemcpyHostToDevice) == hipSuccess &&
        hipMemcpy(f->vb_tab, vb, tb, hipMemcpyHostToDevice) == hipSuccess &&
-       hipMemcpy(f->vb_xo, xo, M * 4, hipMemcpyHostToDevice) == hipSuccess &&
-       hipMemcpy(f->vb_yo, yo, M * 4, hipMemcpyHostToDevice) == hipSuccess;
-  free(vb);
+       hipMemcpy(f->kb_yo, kyo, M * 4, hipMemcpyHostToDevice) == hipSuccess &&
+       hipMemcpy(f->vb_yo, vyo, M * 4, hipMemcpyHostToDevice) == hipSuccess;
+  free(kb), free(vb);
   return ok;
 }
 
@@ -192,8 +201,9 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
     wide = ffe * (uint64_t)g->n_shexp;
   const uint64_t ecap = hy4_read_entries(n, g), scap = hy4_read_slots(n, g);
   const uint64_t xe = L > ffe ? L : ffe;
-  /* compact MoE staging capacity: covers prefill (2*nk + 3*ecap ptrs + 5*ecap u32 + 2*scap u32) and decode */
-  f->moe_cap = (3 * n * K + 2 * scap + 5 * ecap) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
+  /* compact MoE staging capacity: covers prefill (GPU q4x_expert_tiles or host route) and decode */
+  f->moe_cap = (3 * n * K + 2 * scap + 5 * ecap + 3 * (uint64_t)g->n_experts) * 4 + 3 * ecap * sizeof(void *) +
+               16 * MOE_STAGE_ALIGN;
   const struct
   {
     void *p;
@@ -205,6 +215,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->skip_output = o->head_q8 && w->output->type == QTYPE_BF16;
   bool ok = (uint64_t)hmax <= HY4_MAX_HEADS || osmos_fail(err, "more heads than this build's tables");
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
+  ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
   ok = ok && hy4_upload(f, err);
   if (ok)
     ok = head_tables(f) || osmos_fail(err, "a GPU allocation refused (the heads' tables)");

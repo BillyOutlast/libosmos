@@ -414,3 +414,43 @@ speed, the fixed build (8K prompt in 4K steps, performance, five rounds interlea
 0.10 the step's critical path. Qwen's default 0.05 (OSMOS_NPU_SHARE_QWEN). the first build's numbers (+3% at 0.10)
 were its wrong down's; the IQ2_S cost scaling's A/B (flat 925 against scaled 958 at 0.10) ran on it too - the bug
 changed the down's values read, not any launch's work, so the timing holds. decode the GPU's alone: ids the same.
+
+## 0.21.0: XDNA 2 redesign, strict determinism, 0-ULP bit-exact Q8_0 proof, and dense LFM3 offload (2026-11-29)
+
+### 1. Memory & driver foundations
+- **2 MiB THP backing (`src/mem/hip_host_slots.c`):** expert caches >= 2 MiB allocate via 2 MiB-aligned `mmap` + `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` before `hipHostRegister`. Verified via `/proc/self/smaps` in `test_npu_live_gpu`: 8 MiB `HostSlots` receives `AnonHugePages=8192 kB` (100% 2 MiB hugepages, 512x fewer IOMMU page walks) with exact `OsmosLedger` accounting.
+- **Zero-churn async XRT driver (`src/npu/npu_xrt.cpp`):** pre-allocates `a_sub[kind][p]` once in `npu_open` (sizing `n->a` only to loaded kinds), splits `npu_run` into async `npu_submit` + `npu_wait` (keeping `Prepared` sub-BOs alive until completion and draining inflight runs on `npu_close`), and tracks `Dma::off` + `Dma::bytes` so ROCm suballocated (`< 2 MiB`, `off != 0`) `hipMalloc` buffers export/import cleanly at any `--max-tokens`.
+
+### 2. Kernel precision & 8-column Qwen `SPLIT_MATS`
+- **`conv_even` rounding:** all MoE IRON kernels (`fused_iq2xxs.cc`, `fused_iq1s.cc`, `fused_iq2xs.cc`, `fused_qwen.cc`) switched from AIE2P default truncation (`floor`) to `aie::rounding_mode::conv_even`, cutting RMSE vs FP64 GPU by ~35% and bias by ~34x (`corr 0.999981-0.999988`).
+- **Qwen 8-col `SPLIT_MATS` (`fused_qwen.cc`, `fused_ds.py`, `iq3xxs_grid4.h`):** replaced `iq3_lo`/`iq3_hi` 8 KiB tables with a compact 2 KiB 4-element table (`iq3xxs_grid4.h`), freeing 6 KiB for double-buffered `AD=2` and moving Qwen gate+up to 8-col single-pass `SPLIT_MATS` (`cols 0..3 = gate`, `cols 4..7 = up`, `NR=40`):
+  - `iq3xxs` gate+up: `573 -> 301 us` (**2.79 TFLOP/s, 1.90x faster**)
+  - `iq4nl-down`: `403 -> 123 us` (**3.41 TFLOP/s, 3.28x faster**)
+
+### 3. Strict determinism on MoE (DS4 & Q4x)
+0.7.0 assigned NPU work dynamically from token counts (`floor(share * pairs / 128)` or first whole 128-token entries in table order), which changed bits whenever a prompt split across chunks or ran batched (`S > 1`).
+- **Static Bresenham expert ownership (`npu_owns_expert(e, E, share)` in `include/osmos/npu/npu.h`):** every expert `e` is statically owned by either NPU or GPU independent of token count, chunk split, or concurrent batch (`S=1` vs `S=2`).
+- **Safe tail staging (`NpuTailCopy` + `npu_copy_tail` in `kernels/npu_pack.hip`):** partial `< 128`-token parts write into dedicated registered tail scratch (`npu_tail_c0/c1`) and scatter only their valid `m` rows into `ga`/`up`/`out`, never clobbering adjacent GPU experts' rows.
+- **DS4 overflow fix & skew headroom (`src/ds4/hip_ds4_npu.c`):** active on all prompt reads (`f->reading`) and large steps (`P >= E`). Giving `2x` skew headroom (`DS4_NPU_MAX_BATCH = 192`) eliminated NULL-stream overflow chunks (which previously forced GPU syncs and regressed -12%) and switched events to `hipEventDisableTiming` (avoiding bogus `hipEventElapsedTime` reads).
+- **Live MoE verification (`performance`, 8,192 tokens, step 4,096):**
+  - `osmos-evo-1017` (`dbench`): GPU `635 / 630 / 583` (median `630`) -> **NPU `share=0.08`: `646 tok/s`** (`+2.5%`, 161 calls, 0 overflows, identical 32 decoded tokens `90b407589c62e31f`). Default `OSMOS_NPU_SHARE_DS = 0.08f`.
+  - `qwen38-ud-iq3_xxs` (`q4x_bench`, static `IQ2_S` 0.55x scaling): GPU `934.9 / 941.3` (mean `938.1`) -> **NPU `share=0.06`: `947.0 tok/s`** (`+1.0%`, identical 32 decoded tokens `5e82f3cb13e3ba73`). Default `OSMOS_NPU_SHARE_QWEN = 0.06f`.
+  - Live E2E `test_npu_live_gpu` on 38B Qwen3.8-Flash (`15,222` XDNA 2 dispatches): **0 differing bits** across repeatability, split `130+62`, split `37+155`, batch `S=2`, and 0 ledger leaks.
+
+### 4. 0-ULP bit-exact GPU <-> XDNA 2 Q8_0 proof and roofline law
+To evaluate whether GPU and XDNA 2 can produce literally identical IEEE-754 bits on `Q8_0` dense matmuls:
+- **Exact hardware match proved (0 / 262,144 differing bits across 536.9M MACs on real `osmos1.7b-Q8_0.gguf` weights):** AIE2P `vadd.f` (`aie_add` in `mlir-aie/python/utils/aie_fp32.py`) pre-rounds the smaller operand onto the larger operand's ULP grid with subnormal FTZ before adding. Matching this on Radeon 8060S (`wmma_i32_16x16x16_iu8_w32` + ~15-instruction `aie_add_dev`) against 32-core XDNA 2 dense INT8 (`mmul<8,8,8>`, `USE_VADD=1`) gave **0 differing bits** across all 262,144 FP32 outputs (`[256, 1024]`).
+- **Roofline law (why production keeps GPU on `mm_f16` + XDNA 2 on `BFP16`):**
+  - GPU `mm_f16` on `Q8_0` (`[2048, 7680]`): **37.6 TFLOP/s**
+  - GPU `mmq_q8` FMA (per-32-block INT8): 23.8-25.7 TFLOP/s
+  - GPU `mmq_q8` bit-exact (`aie_add_dev`): 7.5-8.0 TFLOP/s
+  - XDNA 2 INT8 `Q8_0`: 4.25 TOPS (`25.7 + 4.25 = 29.95 TF < 37.6 TF` — moving GPU off `mm_f16` loses net throughput!).
+  - Note: AIE2P `mmul_8_8<8,16,8>` is 2:4 sparse-B; dense INT8 is `mmul<8,8,8>` (512 MACs/cycle = 40.96 TOPS at 1.25 GHz).
+
+### 5. Dense `Q8_0 -> BFP16` prompt offload on `osmos1.7b` (LFM3)
+- **Kernel (`spikes/npu/fused/fused_q8.cc`, `fused_q8.py`; `q8-dense-gu/`):** 8-col `SPLIT_MATS` (`cols 0..3 = gate`, `cols 4..7 = up`, `NR=32`, `PASSES=2`, `M=256`, `M_TILE=32`, `WD=2`, `conv_even`) computes columns `[0, 1024)` (13.3% of `osmos1.7b`'s 7,680 FFN width) and drains directly in strided `ROWMAJOR` (`stride = 7680`) into `f->ga` and `f->up` — zero merge copy and zero tail staging buffer. Hits 8.73 TFLOP/s marginal (97% of the A-port `0.281 * NR = 8.99 TF` stream ceiling).
+- **Engine integration (`src/lfm3/hip_lfm3_{make,step,seq}.c`, `src/run/hip_engine_lfm3.c`):** runs `[0, 1024)` on XDNA 2 concurrently with `[1024, 7680)` on GPU `mm_tokens_x16` using a non-blocking `f->npu_st` side stream so `npu_pack_a_dense` overlaps GPU matmul. Active on every prompt read regardless of chunk length so arbitrary splits stay 100% bit-exact (`NR=40` / 1,280 cols measured -3.2% as NPU became critical path; `NR=32` / 1,024 cols hides completely behind GPU; `ffn_down` at `N=2048` is too narrow for `NR=32`).
+- **Live verification (`osmos1.7b`):**
+  - Speed (`lfm3_run`, 4 interleaved rounds, 8,192 tokens, step 4,096): GPU mean `7,038 tok/s` (`1.164 s`) -> **GPU+NPU mean `7,118 tok/s` (`1.151 s`, peak `7,163.8 tok/s`, +1.1% to +2.7%)**, decode unchanged (`94.87` vs `94.38 tok/s`).
+  - Quality (2,047 real tokens): GPU ppl `9.79934` vs NPU ppl `9.80190` (**dPPL +0.0262%**, **mean KL 0.000122**, **99.41% top-1 agreement**, **64/64 identical greedy tokens `f2f7e07a961d3bd0`**).
+  - Live E2E `test_npu_live_gpu` + `osmos-serve --npu`: **0 differing bits** across repeatability, split `130+170`, split `37+263`, batch `S=2`, and suballocated `max_tokens=128` (`128+128+44`), with 0 ledger leaks.

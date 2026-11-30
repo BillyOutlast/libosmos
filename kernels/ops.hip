@@ -67,15 +67,49 @@ __device__ inline void rms_row(const float* x, uint32_t n, uint32_t xs, const fl
   if (ctl) {
     const uint64_t o = (uint64_t) row * n;
     const float *cx = ctl->x + o, *cm = ctl->m + o, *cg = ctl->gain + o, *cf = ctl->forget + o;
-    float* co = ctl->out + o;
+    float* co = ctl->out ? ctl->out + o : nullptr;
+    constexpr uint32_t kCtrlRegs = 16;  // caches up to 4096 floats/row in registers (Mini C = 2304 -> 9 regs)
+    if (n <= kCtrlRegs * kThreads) {
+      float reg[kCtrlRegs];
+#pragma unroll
+      for (uint32_t j = 0; j < kCtrlRegs; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i < n) {
+          const float v = (cx[i] - tanhf(cf[i]) * cx[i]) + tanhf(cg[i]) * cm[i];
+          if (co) co[i] = v;
+          reg[j] = v;
+          ss += v * v;
+        }
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+#pragma unroll
+      for (uint32_t j = 0; j < kCtrlRegs; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i < n) {
+          const float ov = w ? (reg[j] * r) * w[i] : reg[j] * r;
+          if (yr) yr[i] = ov;
+          if (x16) mm::x16_put(x16, row, c0 + i, xts, ov, overflow);
+        }
+      }
+      return;
+    }
 #pragma unroll kRmsRun
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
       const float v = (cx[i] - tanhf(cf[i]) * cx[i]) + tanhf(cg[i]) * cm[i];  // ink2's loop_ctrl_kernel's
-      co[i] = v, ss += v * v;
+      if (co) co[i] = v;
+      ss += v * v;
     }
-  } else
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+      const float v = co ? co[i] : (cx[i] - tanhf(cf[i]) * cx[i]) + tanhf(cg[i]) * cm[i];
+      const float ov = w ? (v * r) * w[i] : v * r;
+      if (yr) yr[i] = ov;
+      if (x16) mm::x16_put(x16, row, c0 + i, xts, ov, overflow);
+    }
+    return;
+  }
 #pragma unroll kRmsRun
-    for (uint32_t i = threadIdx.x; i < n; i += kThreads) ss += xr[i] * xr[i];
+  for (uint32_t i = threadIdx.x; i < n; i += kThreads) ss += xr[i] * xr[i];
   const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
   for (uint32_t i0 = threadIdx.x; i0 < n; i0 += kRmsRun * kThreads) {
     float v[kRmsRun], g[kRmsRun];
@@ -111,6 +145,20 @@ __global__ void rms_many_kernel(RmsParts p, uint32_t n, float eps, uint32_t rows
   __shared__ float lds[kThreads];
   const uint32_t b = blockIdx.y;
   rms_row(p.x[b], n, p.xs[b], p.w[b], eps, p.y[b], p.ys[b], rows, p.x16[b], overflow, p.xts[b], p.c0[b], blockIdx.x, lds);
+}
+
+struct RmsCtrlParts {
+  OpsCtrl c[OPS_RMS_MANY];
+  const float* w[OPS_RMS_MANY];
+  float* y[OPS_RMS_MANY];
+  _Float16* x16[OPS_RMS_MANY];
+  uint32_t ys[OPS_RMS_MANY], xts[OPS_RMS_MANY], c0[OPS_RMS_MANY];
+};
+__global__ void rms_ctrl_many_kernel(RmsCtrlParts p, uint32_t n, float eps, uint32_t rows, int32_t* overflow) {
+  __shared__ float lds[kThreads];
+  const uint32_t b = blockIdx.y;
+  rms_row(p.c[b].out, n, n, p.w[b], eps, p.y[b], p.ys[b], rows, p.x16[b], overflow, p.xts[b], p.c0[b], blockIdx.x, lds,
+          &p.c[b]);
 }
 
 struct RmsPtrs {
@@ -541,8 +589,48 @@ __global__ void swiglu_kernel(const float* g, const float* u, uint32_t n, float 
   }
   const float gv = fminf(g[i], lim), uv = fminf(fmaxf(u[i], -lim), lim);
   const float v = silu(gv) * uv, o = scale ? v * scale[i / n] : v;
-  h[i] = o;
+  if (h) h[i] = o;
   if (x16) mm::x16_put(x16, t, c, n, o, overflow);
+}
+
+// Fused ops_swiglu + mm_x16_rows (when idx != NULL) or dense ops_swiglu_x16 with h == NULL (idx == NULL):
+// 8 adjacent columns per thread in tiled order (coalesced 16-byte stores, float4 loads), bit-exact.
+constexpr uint32_t kSwiRun = 8;
+__global__ void swiglu_x16_rows_kernel(const float* __restrict__ g, const float* __restrict__ u, uint32_t cols,
+                                       float lim, const float* __restrict__ scale, const int32_t* __restrict__ idx,
+                                       uint32_t slots, _Float16* __restrict__ x16, int32_t* overflow) {
+  const uint64_t o = ((uint64_t) blockIdx.x * kThreads + threadIdx.x) * kSwiRun;
+  const uint64_t tile = (uint64_t) mm::kTile * cols;
+  const uint32_t in = (uint32_t) (o % tile), frag = in % mm::kFrag;
+  const uint32_t t = (uint32_t) (o / tile) * mm::kTile + frag / mm::kTile;
+  const uint32_t pad = (slots + mm::kTile - 1) / mm::kTile * mm::kTile;
+  if (t >= (idx ? slots : pad)) return;
+  const uint32_t c = in / mm::kFrag * mm::kTile + frag % mm::kTile;
+  const int32_t r = idx ? idx[t] : (t < slots ? (int32_t) t : -1);
+  _Float16 h[kSwiRun];
+  bool over = false;
+  if (r >= 0) {
+    const uint64_t base = (uint64_t) r * cols + c;
+    const float4* gp = (const float4*) (g + base);
+    const float4* up = (const float4*) (u + base);
+    const float4 ga = gp[0], gb = gp[1], ua = up[0], ub = up[1];
+    const float gv[kSwiRun] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+    const float uv[kSwiRun] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+    const float sc = scale ? scale[r] : 1.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kSwiRun; j++) {
+      const float g1 = fminf(gv[j], lim), u1 = fminf(fmaxf(uv[j], -lim), lim);
+      const float v = silu(g1) * u1;
+      const float val = scale ? v * sc : v;
+      over |= !(fabsf(val) <= mm::kF16Max);
+      h[j] = (_Float16) val;
+    }
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < kSwiRun; j++) h[j] = (_Float16) 0.0f;
+  }
+  if (over) atomicOr(overflow, 1);
+  __builtin_memcpy(x16 + o, h, sizeof h);
 }
 
 // the lane's (lane.h): the same activation in operations the CPU repeats bit for bit
@@ -569,6 +657,24 @@ __global__ void gather_sum_kernel(float* y, const float* src, const int32_t* idx
   float s = 0.0f;
   for (uint32_t j = 0; j < m; j++) s += src[(uint64_t) idx[t * m + j] * dim + d];
   y[i] = add ? s + add[i] : s;
+}
+
+// float4 vectorized gather_sum_kernel: exact per-component summation order (100% bit-exact), 4x fewer load instructions
+__global__ void gather_sum4_kernel(float4* __restrict__ y, const float4* __restrict__ src, const int32_t* __restrict__ idx,
+                                   uint32_t m, uint32_t n, uint32_t dim4, const float4* __restrict__ add) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) n * dim4) return;
+  const uint32_t t = (uint32_t) (i / dim4), d = (uint32_t) (i % dim4);
+  float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (uint32_t j = 0; j < m; j++) {
+    const float4 v = src[(uint64_t) idx[t * m + j] * dim4 + d];
+    s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+  }
+  if (add) {
+    const float4 a = add[i];
+    s.x += a.x, s.y += a.y, s.z += a.z, s.w += a.w;
+  }
+  y[i] = s;
 }
 
 __global__ void scale_kernel(float* x, uint64_t n, float s) {
@@ -768,6 +874,442 @@ __global__ __launch_bounds__(kSampThreads) void sample_kernel(const float* x, ui
   *out = last;  // the slice's sum past r, its running sum short of it by rounding: its last kept token
 }
 
+// multi-block + multi-row sampling (ops_sample_batch): exact 1024-slice sum order of sample_kernel (16 slices per
+// block x 64 blocks = 1024 slices) spread across all CUs, 3-pass 11+11+10 bit radix select for top_k (canonicalizing
+// -0.0f to +0.0f to match x[i] >= tau), and 3-pass 10+10+10 bit uint64 fixed-point mass histogram for top_p < 1.0
+constexpr int kSampBlocks = 64;
+constexpr int kSampSlices = kSampThreads / kSampBlocks;  // 16 slices per block
+constexpr int kSampBlockThreads = 256;
+constexpr int kSampBatchMax = 32;
+constexpr int kSampLdsMax = 4096;  // 16 KB LDS for coalesced expf (covers vocab <= 262,144)
+
+struct alignas(16) SampState {
+  float m;
+  int bad;
+  uint32_t prefix;
+  uint32_t need;
+  uint32_t kb;
+  uint32_t tb;
+  uint64_t total_mass;
+  uint64_t need_mass;
+  float block_max[kSampBlocks];
+  int block_bad[kSampBlocks];
+  float slice_sum[kSampThreads];
+  union {
+    uint32_t hist[2048];
+    unsigned long long mass_hist[1024];
+  };
+};
+
+struct SampU {
+  float v[kSampBatchMax];
+};
+
+__device__ inline uint32_t samp_to_ord(float v) {
+  const float cv = (v == 0.0f) ? 0.0f : v;
+  const uint32_t u = __float_as_uint(cv);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ inline float samp_from_ord(uint32_t ord) {
+  const uint32_t u = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+  return __uint_as_float(u);
+}
+
+__global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                          float temp, float top_p, uint32_t top_k,
+                                                                          SampU su, int32_t* out) {
+  __shared__ float lds[kSampThreads];
+  __shared__ float pre[kSampThreads + 1];
+  __shared__ int bad;
+  const uint32_t row_id = blockIdx.x;
+  const float* row = x + (uint64_t) row_id * stride;
+  const float u = su.v[row_id];
+  const int t = threadIdx.x;
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint32_t lo = (uint64_t) t * per < n ? t * per : n, hi = lo + per < n ? lo + per : n;
+  if (!t) bad = 0;
+  __syncthreads();
+  float m = -INFINITY;
+  for (uint32_t i = lo; i < hi; i++) {
+    const float c = row[i];
+    if (!(c < INFINITY)) bad = 1;
+    else m = fmaxf(m, c);
+  }
+  lds[t] = m;
+  __syncthreads();
+  for (int h = kSampThreads / 2; h > 0; h >>= 1) {
+    if (t < h) lds[t] = fmaxf(lds[t], lds[t + h]);
+    __syncthreads();
+  }
+  m = lds[0];
+  __syncthreads();
+  if (bad || m == -INFINITY) {
+    if (!t) out[row_id] = -1;
+    return;
+  }
+  uint32_t kb = 0;
+  if (top_k && top_k < n) {
+    uint32_t a = 0x007FFFFFu, b = samp_to_ord(m) + 1u;
+    while (b - a > 1) {
+      const uint32_t mid = a + (b - a) / 2;
+      const float tau = samp_from_ord(mid);
+      float c = 0;
+      for (uint32_t i = lo; i < hi; i++) c += row[i] >= tau ? 1.0f : 0.0f;
+      if (samp_sum(c, lds) >= (float) top_k) a = mid;
+      else b = mid;
+    }
+    kb = __float_as_uint(expf((samp_from_ord(a) - m) / temp));
+  }
+  uint32_t tb = kb;
+  if (top_p < 1.0f) {
+    const float tk = __uint_as_float(kb);
+    float s = 0;
+    for (uint32_t i = lo; i < hi; i++) {
+      const float v = expf((row[i] - m) / temp);
+      if (v >= tk) s += v;
+    }
+    const float target = top_p * samp_sum(s, lds);
+    uint32_t a = kb, b = 0x3F800001u;
+    while (b - a > 1) {
+      const uint32_t mid = a + (b - a) / 2;
+      const float tau = __uint_as_float(mid);
+      float k = 0;
+      for (uint32_t i = lo; i < hi; i++) {
+        const float v = expf((row[i] - m) / temp);
+        if (v >= tau) k += v;
+      }
+      if (samp_sum(k, lds) >= target) a = mid;
+      else b = mid;
+    }
+    tb = a;
+  }
+  const float tau = __uint_as_float(tb);
+  float s = 0;
+  for (uint32_t i = lo; i < hi; i++) {
+    const float v = expf((row[i] - m) / temp);
+    if (v >= tau) s += v;
+  }
+  lds[t] = s;
+  __syncthreads();
+  if (!t) {
+    float acc = 0;
+    pre[0] = 0;
+    for (int k = 0; k < kSampThreads; k++) pre[k + 1] = acc += lds[k];
+  }
+  __syncthreads();
+  const float kept = pre[kSampThreads];
+  float r = u * kept;
+  if (r >= kept) r = nextafterf(kept, 0.0f);
+  if (!(pre[t] <= r && r < pre[t + 1])) return;
+  float c = pre[t];
+  int32_t last = -1;
+  for (uint32_t i = lo; i < hi; i++) {
+    const float v = expf((row[i] - m) / temp);
+    if (v >= tau && v > 0) {
+      last = (int32_t) i;
+      if ((c += v) > r) {
+        out[row_id] = (int32_t) i;
+        return;
+      }
+    }
+  }
+  out[row_id] = last;
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_max_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                     SampState* st) {
+  __shared__ float lm[kSampBlockThreads];
+  __shared__ int lb[kSampBlockThreads];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint64_t blo64 = (uint64_t) b * kSampSlices * per;
+  const uint64_t bhi64 = (uint64_t) (b + 1) * kSampSlices * per;
+  const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
+  const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
+  const float* row = x + (uint64_t) r * stride;
+  float m = -INFINITY;
+  int bad = 0;
+  for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
+    const float c = row[i];
+    if (!(c < INFINITY)) bad = 1;
+    else m = fmaxf(m, c);
+  }
+  const int t = threadIdx.x;
+  lm[t] = m, lb[t] = bad;
+  __syncthreads();
+  for (int h = kSampBlockThreads / 2; h > 0; h >>= 1) {
+    if (t < h) lm[t] = fmaxf(lm[t], lm[t + h]), lb[t] |= lb[t + h];
+    __syncthreads();
+  }
+  if (!t) st[r].block_max[b] = lm[0], st[r].block_bad[b] = lb[0];
+}
+
+__global__ __launch_bounds__(kSampBlocks) void samp_max_merge_kernel(uint32_t n, uint32_t top_k, float top_p,
+                                                                     SampState* st) {
+  __shared__ float lm[kSampBlocks];
+  __shared__ int lb[kSampBlocks];
+  const uint32_t r = blockIdx.x;
+  const int t = threadIdx.x;
+  lm[t] = st[r].block_max[t], lb[t] = st[r].block_bad[t];
+  __syncthreads();
+  for (int h = kSampBlocks / 2; h > 0; h >>= 1) {
+    if (t < h) lm[t] = fmaxf(lm[t], lm[t + h]), lb[t] |= lb[t + h];
+    __syncthreads();
+  }
+  if (!t) {
+    st[r].m = lm[0];
+    st[r].bad = lb[0] || lm[0] == -INFINITY;
+    st[r].prefix = 0;
+    st[r].need = top_k;
+    st[r].kb = 0;
+    st[r].tb = 0;
+    st[r].total_mass = 0;
+    st[r].need_mass = 0;
+  }
+  if (top_k && top_k < n) {
+    for (uint32_t i = t; i < 2048; i += kSampBlocks) st[r].hist[i] = 0;
+  } else if (top_p < 1.0f) {
+    for (uint32_t i = t; i < 1024; i += kSampBlocks) st[r].mass_hist[i] = 0;
+  }
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_topk_hist_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                           uint32_t shift, uint32_t bins,
+                                                                           uint32_t pref_mask, SampState* st) {
+  __shared__ uint32_t lh[2048];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  if (st[r].bad) return;
+  for (uint32_t i = threadIdx.x; i < bins; i += kSampBlockThreads) lh[i] = 0;
+  __syncthreads();
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint64_t blo64 = (uint64_t) b * kSampSlices * per;
+  const uint64_t bhi64 = (uint64_t) (b + 1) * kSampSlices * per;
+  const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
+  const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
+  const float* row = x + (uint64_t) r * stride;
+  const uint32_t prefix = st[r].prefix;
+  const uint32_t bin_mask = bins - 1u;
+  for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
+    const uint32_t ord = samp_to_ord(row[i]);
+    if ((ord & pref_mask) == prefix) atomicAdd(&lh[(ord >> shift) & bin_mask], 1u);
+  }
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < bins; i += kSampBlockThreads)
+    if (lh[i]) atomicAdd(&st[r].hist[i], lh[i]);
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_topk_pick_kernel(uint32_t shift, uint32_t bins, float temp,
+                                                                           float top_p, SampState* st) {
+  __shared__ uint32_t gsum[kSampBlockThreads];
+  const uint32_t r = blockIdx.x;
+  if (st[r].bad) return;
+  const uint32_t t = threadIdx.x;
+  const uint32_t per_t = bins / kSampBlockThreads;
+  uint32_t s = 0;
+  for (uint32_t j = 0; j < per_t; j++) s += st[r].hist[t * per_t + j];
+  gsum[t] = s;
+  __syncthreads();
+  if (!t) {
+    const uint32_t need = st[r].need;
+    uint32_t above = 0;
+    int g = kSampBlockThreads - 1;
+    for (; g > 0; g--) {
+      if (above + gsum[g] >= need) break;
+      above += gsum[g];
+    }
+    uint32_t best = (uint32_t) g * per_t;
+    for (int j = (int) per_t - 1; j >= 0; j--) {
+      const uint32_t bin = (uint32_t) g * per_t + (uint32_t) j;
+      const uint32_t c = st[r].hist[bin];
+      if (above + c >= need) {
+        best = bin;
+        break;
+      }
+      above += c;
+    }
+    st[r].prefix |= (best << shift);
+    st[r].need = need - above;
+    if (shift == 0) {
+      const float au = samp_from_ord(st[r].prefix);
+      st[r].kb = __float_as_uint(expf((au - st[r].m) / temp));
+      st[r].tb = st[r].kb;
+      st[r].prefix = 0;
+    }
+  }
+  __syncthreads();
+  if (shift > 0) {
+    for (uint32_t i = t; i < 2048; i += kSampBlockThreads) st[r].hist[i] = 0;
+  } else if (top_p < 1.0f) {
+    for (uint32_t i = t; i < 1024; i += kSampBlockThreads) st[r].mass_hist[i] = 0;
+  }
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_topp_hist_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                           float temp, uint32_t shift,
+                                                                           uint32_t pref_mask, double mass_scale,
+                                                                           SampState* st) {
+  __shared__ unsigned long long lh[1024];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  if (st[r].bad) return;
+  for (uint32_t i = threadIdx.x; i < 1024; i += kSampBlockThreads) lh[i] = 0;
+  __syncthreads();
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint64_t blo64 = (uint64_t) b * kSampSlices * per;
+  const uint64_t bhi64 = (uint64_t) (b + 1) * kSampSlices * per;
+  const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
+  const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
+  const float* row = x + (uint64_t) r * stride;
+  const float m = st[r].m;
+  const uint32_t kb = st[r].kb;
+  const uint32_t prefix = st[r].prefix;
+  for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
+    const float v = expf((row[i] - m) / temp);
+    const uint32_t vb = __float_as_uint(v);
+    if (vb >= kb && (vb & pref_mask) == prefix) {
+      const unsigned long long qv = (unsigned long long) llrint((double) v * mass_scale);
+      if (qv) atomicAdd(&lh[(vb >> shift) & 1023u], qv);
+    }
+  }
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < 1024; i += kSampBlockThreads)
+    if (lh[i]) atomicAdd(&st[r].mass_hist[i], lh[i]);
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_topp_pick_kernel(uint32_t shift, float top_p, SampState* st) {
+  __shared__ uint64_t gsum[kSampBlockThreads];
+  const uint32_t r = blockIdx.x;
+  if (st[r].bad) return;
+  const uint32_t t = threadIdx.x;
+  uint64_t s = 0;
+  for (uint32_t j = 0; j < 4; j++) s += (uint64_t) st[r].mass_hist[t * 4 + j];
+  gsum[t] = s;
+  __syncthreads();
+  if (!t) {
+    uint64_t need = st[r].need_mass;
+    if (shift == 20) {
+      uint64_t tot = 0;
+      for (int g = 0; g < kSampBlockThreads; g++) tot += gsum[g];
+      st[r].total_mass = tot;
+      uint64_t target = (uint64_t) ceil((double) top_p * (double) tot);
+      if (target > tot) target = tot;
+      if (target == 0) target = 1;
+      need = target;
+      st[r].prefix = 0;
+    }
+    uint64_t above = 0;
+    int g = kSampBlockThreads - 1;
+    for (; g > 0; g--) {
+      if (above + gsum[g] >= need) break;
+      above += gsum[g];
+    }
+    uint32_t best = (uint32_t) g * 4u;
+    for (int j = 3; j >= 0; j--) {
+      const uint32_t bin = (uint32_t) g * 4u + (uint32_t) j;
+      const uint64_t c = (uint64_t) st[r].mass_hist[bin];
+      if (above + c >= need) {
+        best = bin;
+        break;
+      }
+      above += c;
+    }
+    st[r].prefix |= (best << shift);
+    st[r].need_mass = need - above;
+    if (shift == 0) st[r].tb = st[r].prefix < st[r].kb ? st[r].kb : st[r].prefix;
+  }
+  __syncthreads();
+  if (shift > 0)
+    for (uint32_t i = t; i < 1024; i += kSampBlockThreads) st[r].mass_hist[i] = 0;
+}
+
+__global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                     float temp, SampState* st) {
+  __shared__ float p_lds[kSampLdsMax];
+  const uint32_t b = blockIdx.x, r = blockIdx.y;
+  if (st[r].bad) return;
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint64_t blo64 = (uint64_t) b * kSampSlices * per;
+  const uint64_t bhi64 = (uint64_t) (b + 1) * kSampSlices * per;
+  const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
+  const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
+  const uint32_t blen = bhi - blo;
+  const float* row = x + (uint64_t) r * stride;
+  const float m = st[r].m;
+  const float tau = __uint_as_float(st[r].tb);
+  if (blen <= kSampLdsMax) {
+    for (uint32_t j = threadIdx.x; j < blen; j += kSampBlockThreads) {
+      const float v = expf((row[blo + j] - m) / temp);
+      p_lds[j] = v >= tau ? v : 0.0f;
+    }
+    __syncthreads();
+    if (threadIdx.x < kSampSlices) {
+      const uint32_t s = threadIdx.x;
+      const uint32_t slo = s * per;
+      const uint32_t shi = slo + per < blen ? slo + per : blen;
+      float acc = 0.0f;
+      for (uint32_t j = slo; j < shi; j++) acc += p_lds[j];
+      st[r].slice_sum[b * kSampSlices + s] = acc;
+    }
+  } else if (threadIdx.x < kSampSlices) {
+    const uint32_t s = threadIdx.x;
+    const uint32_t sl_lo = blo + s * per;
+    const uint32_t lo = sl_lo < bhi ? sl_lo : bhi;
+    const uint32_t hi = lo + per < bhi ? lo + per : bhi;
+    float acc = 0.0f;
+    for (uint32_t i = lo; i < hi; i++) {
+      const float v = expf((row[i] - m) / temp);
+      if (v >= tau) acc += v;
+    }
+    st[r].slice_sum[b * kSampSlices + s] = acc;
+  }
+}
+
+__global__ __launch_bounds__(64) void samp_pick_kernel(const float* x, uint32_t n, uint32_t stride, float temp,
+                                                       SampU su, const SampState* st, int32_t* out) {
+  if (threadIdx.x != 0) return;
+  const uint32_t r = blockIdx.x;
+  if (st[r].bad) {
+    out[r] = -1;
+    return;
+  }
+  const float* row = x + (uint64_t) r * stride;
+  const float m = st[r].m;
+  const float tau = __uint_as_float(st[r].tb);
+  const float u = su.v[r];
+  float acc = 0.0f;
+  float kept = 0.0f;
+  for (int k = 0; k < kSampThreads; k++) kept += st[r].slice_sum[k];
+  float target = u * kept;
+  if (target >= kept) target = nextafterf(kept, 0.0f);
+  int win = kSampThreads - 1;
+  float pre = 0.0f;
+  for (int k = 0; k < kSampThreads; k++) {
+    const float next = acc + st[r].slice_sum[k];
+    if (acc <= target && target < next) {
+      win = k;
+      pre = acc;
+      break;
+    }
+    acc = next;
+  }
+  const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
+  const uint32_t lo = (uint64_t) win * per < n ? (uint32_t) ((uint64_t) win * per) : n;
+  const uint32_t hi = lo + per < n ? lo + per : n;
+  float c = pre;
+  int32_t last = -1;
+  for (uint32_t i = lo; i < hi; i++) {
+    const float v = expf((row[i] - m) / temp);
+    if (v >= tau && v > 0) {
+      last = (int32_t) i;
+      if ((c += v) > target) {
+        out[r] = (int32_t) i;
+        return;
+      }
+    }
+  }
+  out[r] = last;
+}
+
 
 }  // namespace
 
@@ -790,8 +1332,15 @@ extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const 
 // rms_kernel's sums on the new h into xn. a thread's values (i = its index + kThreads j) held in registers between the
 // halves: each read once, each written once
 constexpr uint32_t kRmsAddRegs = 24;  // a row's values a thread at most: 6,144 wide
+template <bool X16>
 __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t n,
-                                   float* xn) {
+                                   uint32_t rows, float* xn, _Float16* x16, int32_t* overflow) {
+  if constexpr (X16) {
+    if (blockIdx.x >= rows) {
+      for (uint32_t i = threadIdx.x; i < n; i += kThreads) mm::x16_put(x16, blockIdx.x, i, n, 0.0f, overflow);
+      return;
+    }
+  }
   __shared__ float lds[kThreads];
   float* yr = y + (uint64_t) blockIdx.x * n;
   float* hr = h + (uint64_t) blockIdx.x * n;
@@ -816,18 +1365,35 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
   }
   if (!w_next) return;
   const float r2 = 1.0f / sqrtf(block_sum<kThreads>(ss2, lds) / (float) n + eps);
-  float* xr = xn + (uint64_t) blockIdx.x * n;
+  float* xr = xn ? xn + (uint64_t) blockIdx.x * n : nullptr;
 #pragma unroll
   for (uint32_t j = 0; j < kRmsAddRegs; j++) {
     const uint32_t i = threadIdx.x + j * kThreads;
-    if (i < n) xr[i] = (hv[j] * r2) * w_next[i];
+    if (i < n) {
+      const float nv = (hv[j] * r2) * w_next[i];
+      if (xr) xr[i] = nv;
+      if constexpr (X16) mm::x16_put(x16, blockIdx.x, i, n, nv, overflow);
+    }
   }
 }
 
 extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
                                 uint32_t rows, float* xn, void* stream) {
   if (!h || !y || !w_post || (w_next && !xn) || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
-  rms_add_rms_kernel<<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, xn);
+  rms_add_rms_kernel<false><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
+                                                               nullptr);
+  return ok();
+}
+
+extern "C" bool ops_rms_add_rms_x16(float* h, float* y, const float* w_post, const float* w_next, float eps,
+                                    uint32_t dim, uint32_t rows, float* xn, void* x16, int32_t* overflow,
+                                    void* stream) {
+  if (!h || !y || !w_post || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
+  if (!x16) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
+  if (!w_next || !overflow || dim % mm::kTile || rows > MM_X16_ROWS_MAX) return false;
+  const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;
+  rms_add_rms_kernel<true><<<trows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn,
+                                                               (_Float16*) x16, overflow);
   return ok();
 }
 
@@ -872,8 +1438,8 @@ __global__ void rms_ctrl_kernel(OpsCtrl c, uint32_t n, const float* w, float eps
 
 extern "C" bool ops_rms_x16_ctrl(const OpsCtrl* c, uint32_t n, const float* w, float eps, uint32_t rows, float* y,
                                  uint32_t ys, void* x16, int32_t* overflow, void* stream) {
-  if (!c || !c->x || !c->m || !c->gain || !c->forget || !c->out || !y || !n || n % mm::kTile || !rows ||
-      rows > MM_MAX_TOKENS || !x16 || !overflow)
+  if (!c || !c->x || !c->m || !c->gain || !c->forget || !y || !n || n % mm::kTile || !rows ||
+      rows > MM_X16_ROWS_MAX || !x16 || !overflow)
     return false;
   rms_ctrl_kernel<<<tiles(rows), kThreads, 0, st(stream)>>>(*c, n, w, eps, y, ys, rows, (_Float16*) x16, overflow);
   return ok();
@@ -882,7 +1448,7 @@ extern "C" bool ops_rms_x16_ctrl(const OpsCtrl* c, uint32_t n, const float* w, f
 extern "C" bool ops_rms_x16_at(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows,
                                float* y, uint32_t ys, void* x16, uint32_t xts, uint32_t c0, int32_t* overflow,
                                void* stream) {
-  if (!n || n % mm::kTile || c0 % mm::kTile || c0 + n > xts || !rows || rows > MM_MAX_TOKENS || !x16 || !overflow)
+  if (!n || n % mm::kTile || c0 % mm::kTile || c0 + n > xts || !rows || rows > MM_X16_ROWS_MAX || !x16 || !overflow)
     return false;
   rms_kernel<<<tiles(rows), kThreads, 0, st(stream)>>>(x, n, xs, w, eps, y, ys, rows, (_Float16*) x16, overflow, xts,
                                                        c0);
@@ -891,7 +1457,7 @@ extern "C" bool ops_rms_x16_at(const float* x, uint32_t n, uint32_t xs, const fl
 
 extern "C" bool ops_rms_x16_many(const OpsRmsPart* parts, uint32_t count, uint32_t n, float eps, uint32_t rows,
                                  int32_t* overflow, void* stream) {
-  if (!parts || !count || count > OPS_RMS_MANY || !n || n % mm::kTile || !rows || rows > MM_MAX_TOKENS || !overflow)
+  if (!parts || !count || count > OPS_RMS_MANY || !n || n % mm::kTile || !rows || rows > MM_X16_ROWS_MAX || !overflow)
     return false;
   RmsParts p = {};
   for (uint32_t i = 0; i < count; i++) {  // (ops_rms_x16_at's refusals, each part)
@@ -901,6 +1467,23 @@ extern "C" bool ops_rms_x16_many(const OpsRmsPart* parts, uint32_t count, uint32
     p.xs[i] = q.x_stride, p.ys[i] = q.y_stride, p.xts[i] = q.xts, p.c0[i] = q.c0;
   }
   rms_many_kernel<<<dim3(tiles(rows), count), kThreads, 0, st(stream)>>>(p, n, eps, rows, overflow);
+  return ok();
+}
+
+extern "C" bool ops_rms_x16_ctrl_many(const OpsCtrl* ctrls, const OpsRmsPart* parts, uint32_t count, uint32_t n,
+                                      float eps, uint32_t rows, int32_t* overflow, void* stream) {
+  if (!ctrls || !parts || !count || count > OPS_RMS_MANY || !n || n % mm::kTile || !rows ||
+      rows > MM_X16_ROWS_MAX || !overflow)
+    return false;
+  RmsCtrlParts p = {};
+  for (uint32_t i = 0; i < count; i++) {
+    const OpsCtrl& c = ctrls[i];
+    const OpsRmsPart& q = parts[i];
+    if (!c.x || !c.m || !c.gain || !c.forget || !q.x16 || q.c0 % mm::kTile || q.c0 + n > q.xts) return false;
+    p.c[i] = c, p.w[i] = q.w, p.y[i] = q.y, p.x16[i] = (_Float16*) q.x16;
+    p.ys[i] = q.y_stride, p.xts[i] = q.xts, p.c0[i] = q.c0;
+  }
+  rms_ctrl_many_kernel<<<dim3(tiles(rows), count), kThreads, 0, st(stream)>>>(p, n, eps, rows, overflow);
   return ok();
 }
 
@@ -1085,9 +1668,26 @@ extern "C" bool ops_swiglu(const float* g, const float* u, uint32_t n, float lim
 
 extern "C" bool ops_swiglu_x16(const float* g, const float* u, uint32_t n, float lim, const float* scale,
                                uint32_t n_tok, float* h, void* x16, int32_t* overflow, void* stream) {
-  if (!n || n % mm::kTile || !n_tok || n_tok > MM_MAX_TOKENS || !x16 || !overflow) return false;
+  if (!n || n % mm::kTile || !n_tok || n_tok > MM_X16_ROWS_MAX || !x16 || !overflow) return false;
+  if (!h && (uintptr_t) g % 16 == 0 && (uintptr_t) u % 16 == 0) {
+    const uint64_t runs = (uint64_t) tiles(n_tok) * n / kSwiRun;
+    swiglu_x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
+        g, u, n, lim, scale, nullptr, n_tok, (_Float16*) x16, overflow);
+    return ok();
+  }
   swiglu_kernel<<<grid((uint64_t) n * tiles(n_tok)), kThreads, 0, st(stream)>>>(g, u, n, lim, scale, n_tok, h,
                                                                                 (_Float16*) x16, overflow);
+  return ok();
+}
+
+extern "C" bool ops_swiglu_x16_rows(const float* g, const float* u, uint32_t n, float lim, const float* scale,
+                                    const int32_t* idx, uint32_t slots, void* x16, int32_t* overflow, void* stream) {
+  if (!g || !u || !idx || !x16 || !overflow || !slots || !n || n % mm::kTile || (uintptr_t) g % 16 ||
+      (uintptr_t) u % 16)
+    return false;
+  const uint64_t runs = (uint64_t) (slots + mm::kTile - 1) / mm::kTile * mm::kTile * n / kSwiRun;
+  swiglu_x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
+      g, u, n, lim, scale, idx, slots, (_Float16*) x16, overflow);
   return ok();
 }
 
@@ -1101,14 +1701,22 @@ extern "C" bool ops_gather_rows(float* dst, const float* src, const int32_t* idx
 extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n, uint32_t dim,
                                void* stream) {
   if (!m || !n || !dim) return false;
-  gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, nullptr);
+  if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0)
+    gather_sum4_kernel<<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
+        (float4*) y, (const float4*) src, idx, m, n, dim / 4, nullptr);
+  else
+    gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, nullptr);
   return ok();
 }
 
 extern "C" bool ops_gather_sum_add(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n,
                                    uint32_t dim, const float* add, void* stream) {
   if (!m || !n || !dim || !add) return false;
-  gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, add);
+  if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0 && (uintptr_t) add % 16 == 0)
+    gather_sum4_kernel<<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
+        (float4*) y, (const float4*) src, idx, m, n, dim / 4, (const float4*) add);
+  else
+    gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, add);
   return ok();
 }
 
@@ -1223,6 +1831,11 @@ extern "C" float ops_draw_uniform(uint64_t seed, uint64_t position) {
   return (float) (mix(seed ^ mix(position)) >> 40) * 0x1p-24f;
 }
 
+extern "C" uint64_t ops_sample_scratch(uint32_t rows) {
+  const uint32_t cap = rows < (uint32_t) kSampBatchMax ? rows : (uint32_t) kSampBatchMax;
+  return (uint64_t) (cap ? cap : 1u) * (uint64_t) sizeof(SampState);
+}
+
 extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t* out,
                            void* stream) {
   if (!x || !out || !n || n >= (uint32_t) INT32_MAX || !(temperature > 0) || !(top_p > 0 && top_p <= 1) ||
@@ -1230,4 +1843,54 @@ extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float 
     return false;
   sample_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, temperature, top_p, top_k, u, out);
   return ok();
+}
+
+extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint32_t stride, float temperature,
+                                 float top_p, uint32_t top_k, const float* u, int32_t* out, void* scratch,
+                                 void* stream) {
+  if (!x || !out || !u || !scratch || !n || n >= (uint32_t) INT32_MAX || !rows || stride < n || !(temperature > 0) ||
+      !(top_p > 0 && top_p <= 1))
+    return false;
+  for (uint32_t r = 0; r < rows; r++)
+    if (!(u[r] >= 0.0f && u[r] < 1.0f)) return false;
+  const hipStream_t s = st(stream);
+  SampState* sst = (SampState*) scratch;
+  const double mass_scale = n <= (1u << 22) ? (double) (1ull << 40) : (double) (1ull << 32);
+  for (uint32_t off = 0; off < rows; off += (uint32_t) kSampBatchMax) {
+    const uint32_t nr = rows - off < (uint32_t) kSampBatchMax ? rows - off : (uint32_t) kSampBatchMax;
+    SampU su{};
+    for (uint32_t r = 0; r < nr; r++) su.v[r] = u[off + r];
+    const float* xr = x + (uint64_t) off * stride;
+    int32_t* orow = out + off;
+    if (n <= 4096u) {
+      sample_batch_small_kernel<<<nr, kSampThreads, 0, s>>>(xr, n, stride, temperature, top_p, top_k, su, orow);
+      if (!ok()) return false;
+      continue;
+    }
+    const dim3 grid_b(kSampBlocks, nr);
+    samp_max_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, sst);
+    samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, sst);
+    if (top_k && top_k < n) {
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 21u, 2048u, 0u, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(21u, 2048u, temperature, top_p, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 10u, 2048u, 0xFFE00000u, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, 2048u, temperature, top_p, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 0u, 1024u, 0xFFFFFC00u, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, 1024u, temperature, top_p, sst);
+    }
+    if (top_p < 1.0f) {
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 20u, 0u, mass_scale, sst);
+      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(20u, top_p, sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 10u, ~0u << 20, mass_scale,
+                                                                 sst);
+      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, top_p, sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 0u, ~0u << 10, mass_scale,
+                                                                 sst);
+      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, top_p, sst);
+    }
+    samp_sum_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, sst);
+    samp_pick_kernel<<<nr, 64, 0, s>>>(xr, n, stride, temperature, su, sst, orow);
+    if (!ok()) return false;
+  }
+  return true;
 }

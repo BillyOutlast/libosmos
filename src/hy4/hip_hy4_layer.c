@@ -95,41 +95,21 @@ bool hy4_joint_n(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x
   return ok;
 }
 
-/* a read's per-head matvecs on the matrix cores: head h's matrix (base + h head_bytes) over x's columns h xh ..
-   (rows xs apart: mm_tokens' strided x) into y + h yh (rows ys apart) - mm_tokens a head (mm_group's tiles want rows
-   of a whole slab: k_b's 192 columns are not), a token's sums its own */
-/* y = W x a head at a time (a read: every head's slice to its own x16 in one pass - mm_x16_heads - then mm_tokens
-   on each, ready) - k_b's: its 192 columns (q_nope) not a whole number of mm_group's slabs */
-static bool heads_each(Hy4Forward *f, uint32_t heads, const void *base, uint64_t head_bytes, uint32_t rows,
-                       uint32_t cols, const float *x, uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys,
-                       uint32_t yh)
-{
-  bool ok = true;
-  for (uint32_t a = 0; ok && a < n; a += MM_MAX_TOKENS)
-  {
-    const uint32_t c = n - a < MM_MAX_TOKENS ? n - a : MM_MAX_TOKENS, c16 = (c + MM_TILE - 1) / MM_TILE * MM_TILE;
-    ok = mm_x16_heads(x + (uint64_t)a * xs, xs, c, heads, xh, cols, f->x16, f->overflow, f->st);
-    for (uint32_t h = 0; ok && h < heads; h++)
-      ok = mm_tokens(QTYPE_Q8_0, (const uint8_t *)base + h * head_bytes, rows, y + (uint64_t)a * ys + (uint64_t)h * yh,
-                     ys, NULL, 0, NULL, 0, cols, NULL, xs, c, (_Float16 *)f->x16 + (uint64_t)h * c16 * cols,
-                     f->overflow, true, f->st);
-  }
-  return ok;
-}
-
-/* a read's per-head absorption: x (n rows, xs apart: every head's slice) to f16 once, then one mm_group over the
-   layer's heads (head_tables' matrices and offsets) - each head's sums mm_run's, the same bits as a head at a time.
-   MM_MAX_TOKENS a chunk (the x16's) */
+/* a read's per-head absorption: every head's slice of x packed to contiguous per-head tiled f16 once (mm_x16_heads,
+   skipping unused rope columns for k_b and keeping xts = cols for tight L2 locality), then one mm_group over the
+   layer's heads - each head's sums mm_run's, the same bits as a head at a time. MM_MAX_TOKENS a chunk */
 static bool heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols,
-                     const float *x, uint32_t xs, uint32_t n, float *y, uint32_t ys, const uint32_t *xo, const uint32_t *yo)
+                     const float *x, uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo)
 {
   bool ok = true;
   for (uint32_t a = 0; ok && a < n; a += MM_MAX_TOKENS)
   {
     const uint32_t c = n - a < MM_MAX_TOKENS ? n - a : MM_MAX_TOKENS;
-    ok = mm_x16(x + (uint64_t)a * xs, xs, c, xs, f->x16, f->overflow, f->st) &&
-         hipMemsetD32Async((hipDeviceptr_t)f->hcnt, (int)c, heads, f->st) == hipSuccess &&
-         mm_group(QTYPE_Q8_0, tab, f->hcnt, heads, c, rows, cols, f->x16, xo, xs, y + (uint64_t)a * ys, yo, ys, f->st);
+    const uint32_t c16 = (c + MM_TILE - 1) / MM_TILE * MM_TILE;
+    ok = mm_x16_heads(x + (uint64_t)a * xs, xs, c, heads, xh, cols, f->x16, f->overflow, f->st) &&
+         hy4_head_meta(f->hcnt, f->head_xo, heads, (int32_t)c, c16 * cols, f->st) &&
+         mm_group(QTYPE_Q8_0, tab, f->hcnt, heads, c, rows, cols, f->x16, f->head_xo, cols, y + (uint64_t)a * ys, yo,
+                  ys, f->st);
   }
   return ok;
 }
@@ -251,8 +231,8 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   if (ok && !sw)
     ok = hy4_ix_query(f->ixq, ixw, IH, ID, rd, f->freqs_sparse, f->pos, n, f->st);
   ok = ok && hy4_part_done(f, 9, &t);
-  ok = ok && (read ? heads_each(f, H, hy4_dev(f, L->k_b), (uint64_t)lat * nope / 32 * 34, lat, nope, f->q,
-                                H * qk, qk, n, f->qa, H * row, row) &&
+  ok = ok && (read ? heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, f->q, H * qk, qk, n, f->qa,
+                              H * row, f->kb_yo) &&
                          hy4_mla_qrope(f->q, H, qk, row, rd, freqs, f->pos, n, f->qa, f->st)
                    : hy4_mla_q(f->q, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, f->pos, n, f->qa, f->table, f->st));
   Hy4KvRun kv_runs[HY4_MAX_RUNS];
@@ -276,15 +256,16 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   for (uint32_t r = 0; ok && r < runs; r++)
     ok = dfly_snap(f, run[r].s, l, run[r].off, run[r].len);
   ok = ok && attn_core_run_many(f->mla[l], asteps, runs, f->st) && hy4_part_done(f, 12, &t);
-  ok = ok && (read ? heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, f->olat, H * lat, n, f->ao,
-                              H * vd, f->vb_xo, f->vb_yo) &&
+  ok = ok && (read ? heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, f->olat, H * lat, lat, n, f->ao,
+                              H * vd, f->vb_yo) &&
                          hy4_gate_mul(f->ao, gt, (uint64_t)n * H * vd, f->st)
                     : hy4_mla_out(f->olat, hy4_dev(f, L->v_b), gt, H, lat, vd, n, f->ao, f->table, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
   return ok &&
          hy4_mat(f, L->out, D, H * vd, f->ao, n, f->out, read) &&
-         ops_rms(f->out, D, D, hy4_fv(f, L->post_attn_norm), g->rms_eps, n, f->y, D, f->st) &&
-         hy4_hc_post(f->h, f->y, f->post, (uint32_t)g->hc, D, n, f->st) && hy4_part_done(f, 14, &t);
+         hy4_rms_hc_post(f->h, f->out, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D, n,
+                         f->st) &&
+         hy4_part_done(f, 14, &t);
 }
 
 /* the dense layer's FFN: gate and up, SwiGLU, down, the post norm into the streams */
@@ -302,8 +283,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read)
                     : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
          ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) &&
          hy4_mat(f, L->ffn_down, D, ff, f->act, n, f->out, read) &&
-         ops_rms(f->out, D, D, hy4_fv(f, L->post_ffn_norm), g->rms_eps, n, f->y, D, f->st) &&
-         hy4_hc_post(f->h, f->y, f->post, (uint32_t)g->hc, D, n, f->st);
+         hy4_rms_hc_post(f->h, f->out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D, n,
+                         f->st);
 }
 
 bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read)
