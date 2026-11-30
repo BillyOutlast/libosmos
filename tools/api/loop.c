@@ -124,7 +124,7 @@ static void text_turn(const Json *ms, size_t i, TextTurn *t)
   }
 }
 
-static bool buf_same(const JsonBuf *a, const JsonBuf *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
+static bool buf_same(const JsonBuf *a, const JsonBuf *b) { return a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n)); }
 static bool turn_oom(const TextTurn *t) { return t->text.oom || t->calls.oom || t->results.oom; }
 static void turn_free(TextTurn *t) { free(t->text.p), free(t->calls.p), free(t->results.p); }
 
