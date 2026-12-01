@@ -287,7 +287,7 @@
       "settings": {"max_context": 524288, "max_tokens": 4096, "stream_ngram": true}
     },
     "osmos-evo-inkling": {
-      "title": "Inkling-2-Small osmos-evo-inkling: UD-IQ1_S with its downs IQ2_S / IQ3_XXS and its attention and head Q5_K, drafted by its DSpark head, 256K context (longer: --ctx 1m)",
+      "title": "Inkling-2-Small osmos-evo-inkling: UD-IQ1_S with its downs IQ2_S / IQ3_XXS and its attention and head Q5_K, drafted by its DSpark head, 512K context (q8/q8 KV; longer: --ctx 1m)",
       "quality": {"wiki_kld": 0.1959},
       "shards": ["evo-inkling-1", "evo-inkling-2", "evo-inkling-3", "evo-inkling-4", "evo-inkling-5"], "gpu_gib": 21,
       "table": null,
@@ -297,7 +297,7 @@
       "overlay": null,
       "npu": null,
       "rig": {"id": "inkling-2-small-evo", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["inkling"]},
-      "settings": {"max_context": 262144, "max_tokens": 4096, "temperature": 1.0}
+      "settings": {"max_context": 524288, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0}
     },
     "osmos1.7b": {
       "title": "osmos1.7b v-r15 (LFM3-1.7B, Q8_0, trained against a Q4_0 KV cache; was vibes1.7b) with latent sparse attention, 256K context",
