@@ -22,6 +22,41 @@
 
 #define READ_PIECE (64ull << 20)
 
+_Static_assert(LSA_WINDOW == KV_PAGE_TOKENS, "LSA blocks align 1:1 with KV pages");
+
+static bool lfm3_kv_pool_make(Lfm3Forward *f, uint32_t kv_tokens, char *err)
+{
+  const Lfm3Geometry *g = &f->w->geo;
+  const uint32_t tok = kv_tokens ? kv_tokens : f->max_ctx;
+  const uint32_t pages = kv_pages_for(tok, KV_PAGE_TOKENS);
+  if (!(f->kv_pool = kv_pool_create(pages ? pages : 1u, KV_PAGE_TOKENS, err)))
+    return false;
+  const uint64_t np = kv_pool_total(f->kv_pool);
+  const uint64_t row = q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
+  const uint64_t kv_slab = np * KV_PAGE_TOKENS * row;
+  const uint64_t ik_slab = np * LSA_WINDOW * LSA_DIM * F;
+  const uint64_t cent_slab = np * LSA_BUCKETS * LSA_DIM * F;
+  const uint64_t mem_slab = np * LSA_BUCKETS * LSA_CAP * 4;
+  uint64_t bytes = 0;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    if (g->kind[l] != LFM3_FULL)
+      continue;
+    if (!lfm3_alloc(&f->bufs, &f->kc_pool[l], kv_slab) || !lfm3_alloc(&f->bufs, &f->vc_pool[l], kv_slab))
+      return osmos_fail(err, "GPU memory refused (the KV cache pool)");
+    bytes += 2 * kv_slab;
+    if (f->lsa)
+    {
+      if (!lfm3_alloc(&f->bufs, &f->ik_pool[l], ik_slab) || !lfm3_alloc(&f->bufs, &f->cent_pool[l], cent_slab) ||
+          !lfm3_alloc(&f->bufs, &f->mem_pool[l], mem_slab))
+        return osmos_fail(err, "GPU memory refused (the LSA KV pool)");
+      bytes += ik_slab + cent_slab + mem_slab;
+    }
+  }
+  f->kv_bytes = bytes;
+  return true;
+}
+
 bool lfm3_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 
 void lfm3_free(Lfm3Forward *f, void *p)
@@ -217,6 +252,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
   free(f->in_joint);
   lfm3_free(f, f->head_q8); /* (gpu_q8_rows': not the record's) */
   attn_core_destroy(f->attn[0]), attn_core_destroy(f->attn[1]);
+  kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer lfm3_alloc made - the step's, LSA's, the joints', the taps':
                               from the record, before the joints' table it NULLs */
   free(f->slot);
@@ -307,7 +343,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));
   ok = ok && upload(f, err) && df_make(f, o->dflash, err);
-  ok = ok && joints(f, err) && (!o->lsa || lsa_load(f, o->lsa, err));
+  ok = ok && joints(f, err) && (!o->lsa || lsa_load(f, o->lsa, err)) && lfm3_kv_pool_make(f, o->kv_tokens, err);
   if (ok && o->lsa)
     f->lsa_id = fnv_file(o->lsa, FNV_SEED);
   if (ok)
@@ -333,7 +369,8 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
                            .unit = 128,
                            .apart = true,
                            .max_tokens = f->max_tokens,
-                           .max_keys = s && f->ring > f->max_ctx ? f->ring : f->max_ctx}; /* (a ring past a short context) */
+                           .max_keys = s && f->ring > f->max_ctx ? f->ring : f->max_ctx, /* (a ring past a short context) */
+                           .page_size = s ? 0 : KV_PAGE_TOKENS};
   const uint64_t sc0 = attn_core_scratch(&ad[0]), sc1 = attn_core_scratch(&ad[1]), scratch = sc0 > sc1 ? sc0 : sc1;
   uint64_t wide = ff > 3 * D ? ff : 3 * D;
   if (q > wide)
@@ -412,4 +449,14 @@ void lfm3_forward_tap(Lfm3Forward *f, lfm3_tap_fn fn, void *arg)
 {
   if (f)
     f->tap = fn, f->tap_arg = arg;
+}
+
+uint64_t lfm3_forward_kv_bytes(const Lfm3Forward *f) { return f ? f->kv_bytes : 0; }
+uint32_t lfm3_forward_kv_pages(const Lfm3Forward *f) { return f && f->kv_pool ? kv_pool_total(f->kv_pool) : 0; }
+uint32_t lfm3_forward_kv_used(const Lfm3Forward *f) { return f && f->kv_pool ? kv_pool_used(f->kv_pool) : 0; }
+bool lfm3_forward_kv_full(const Lfm3Forward *f) { return f ? f->kv_full : false; }
+void lfm3_forward_kv_shuffle(Lfm3Forward *f, uint64_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, seed);
 }

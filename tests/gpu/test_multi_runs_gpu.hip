@@ -461,9 +461,201 @@ static void test_lsa_runs() {
     (void) hipFree(out_ref[r]), (void) hipFree(out_got[r]), (void) hipFree(n_ref[r]), (void) hipFree(n_got[r]);
   }
   CHECK(!lsa_read_runs_gpu(nullptr, 1, keys_sc, 1, max_b, nullptr));
+  // 3) Paged lsa_index_paged_gpu & lsa_index_runs_gpu (crossing 512 boundary on shuffled pages + poisoned gaps)
+  {
+    constexpr uint32_t PS = 4, PAGE = LSA_WINDOW, TP = 12;
+    const uint32_t plens[PS] = {7, 5, 515, 6};
+    const uint32_t ppos0[PS] = {509, 510, 0, 1021};
+    const int32_t pbt[PS][3] = {{9, 2, -1}, {6, 0, -1}, {11, 4, -1}, {8, 5, 1}};
+    // Unused physical pages: 3, 7, 10 remain poisoned with -777.0f
+    const uint32_t grp = 1, stride = KV * HD;
+    uint32_t ptotal = 0;
+    for (uint32_t r = 0; r < PS; r++) ptotal += plens[r];
+    std::vector<float> src((size_t) ptotal * stride);
+    for (auto& v : src) v = urnd(1.0f);
+    float* dsrc = dev_up(src);
+    float* ref = dev_zero<float>((size_t) ptotal * LSA_DIM);
+    std::vector<float> poison((size_t) TP * PAGE * LSA_DIM, -777.0f);
+    float *pool1 = dev_up(poison), *pool2 = dev_up(poison);
+    int32_t* dbt[PS];
+    LsaIndexRun pruns[PS];
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < PS; r++) {
+      dbt[r] = dev_up(std::vector<int32_t>(pbt[r], pbt[r] + 3));
+      CHECK(lsa_index_gpu(dsrc + (size_t) off * stride, plens[r], stride, KV, grp, HD, &fd, dW, true,
+                          ref + (size_t) off * LSA_DIM, nullptr));
+      CHECK(lsa_index_paged_gpu(dsrc + (size_t) off * stride, plens[r], stride, KV, grp, HD, &fd, dW, true, pool1,
+                                ppos0[r], dbt[r], PAGE, nullptr));
+      pruns[r] = {dsrc + (size_t) off * stride, pool2, plens[r], ppos0[r], dbt[r], PAGE};
+      off += plens[r];
+    }
+    CHECK(lsa_index_runs_gpu(pruns, PS, stride, KV, grp, HD, &fd, dW, true, nullptr));
+    const auto h_ref = dev_down(ref, (size_t) ptotal * LSA_DIM);
+    const auto h_p1 = dev_down(pool1, (size_t) TP * PAGE * LSA_DIM);
+    const auto h_p2 = dev_down(pool2, (size_t) TP * PAGE * LSA_DIM);
+    CHECK(std::memcmp(h_p1.data(), h_p2.data(), h_p1.size() * 4) == 0);
+    off = 0;
+    for (uint32_t r = 0; r < PS; r++) {
+      for (uint32_t t = 0; t < plens[r]; t++) {
+        const uint32_t lp = ppos0[r] + t;
+        const uint32_t pp = (uint32_t) pbt[r][lp / PAGE] * PAGE + (lp % PAGE);
+        CHECK(std::memcmp(&h_ref[(size_t) (off + t) * LSA_DIM], &h_p1[(size_t) pp * LSA_DIM], LSA_DIM * 4) == 0);
+      }
+      off += plens[r];
+    }
+    for (uint32_t up : {3u, 7u, 10u})
+      for (uint32_t i = 0; i < PAGE * LSA_DIM; i++) CHECK(h_p1[(size_t) up * PAGE * LSA_DIM + i] == -777.0f);
+    // Refusals
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, dbt[0], 0, nullptr));
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, dbt[0], 300, nullptr));
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, nullptr, PAGE, nullptr));
+    for (uint32_t r = 0; r < PS; r++) (void) hipFree(dbt[r]);
+    (void) hipFree(dsrc), (void) hipFree(ref), (void) hipFree(pool1), (void) hipFree(pool2);
+  }
+
+  // 4) Paged lsa_read_paged_gpu, lsa_read_runs_gpu (with block_table), and lsa_read_batch_paged_gpu
+  {
+    uint32_t tot_blk = 0;
+    for (uint32_t r = 0; r < S; r++) tot_blk += blocks_arr[r];
+    const uint32_t pool_pages = tot_blk + 16;
+    std::vector<int32_t> perm(pool_pages);
+    for (uint32_t i = 0; i < pool_pages; i++) perm[i] = (int32_t) ((i * 37u + 13u) % pool_pages);
+    // Ensure a bijection (37 and pool_pages may share factors; do simple Fisher-Yates)
+    for (uint32_t i = 0; i < pool_pages; i++) perm[i] = (int32_t) i;
+    for (uint32_t i = pool_pages - 1; i > 0; i--) {
+      const uint32_t j = (uint32_t) (std::abs((int) (urnd(10000.0f) * 100.0f))) % (i + 1);
+      std::swap(perm[i], perm[j]);
+    }
+    std::vector<float> p_cent((size_t) pool_pages * LSA_BUCKETS * LSA_DIM, std::nanf(""));
+    std::vector<int32_t> p_mem((size_t) pool_pages * LSA_BUCKETS * LSA_CAP, -99);
+    std::vector<float> h_cent[S], h_iq[S];
+    std::vector<int32_t> h_mem[S], h_bt[S];
+    int32_t* d_bt[S];
+    float* d_iqp[S];
+    uint32_t *or_ref[S], *or_p1[S], *or_p2[S], *nr_ref[S], *nr_p1[S], *nr_p2[S];
+    LsaReadRun prruns[S];
+    uint32_t cur_p = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t blks = blocks_arr[r], nb = blks * LSA_BUCKETS;
+      h_cent[r].resize((size_t) (nb ? nb : 1) * LSA_DIM);
+      h_mem[r].resize((size_t) (nb ? nb : 1) * LSA_CAP, -1);
+      h_bt[r].resize(blks ? blks : 1, -1);
+      for (uint32_t b = 0; b < nb; b++) {
+        const uint32_t src_b = (r == 7 && b % 3 == 0) ? 0 : b;
+        if (src_b == b) {
+          for (uint32_t d = 0; d < LSA_DIM; d++) h_cent[r][(size_t) b * LSA_DIM + d] = urnd(1.0f);
+        } else {
+          std::memcpy(&h_cent[r][(size_t) b * LSA_DIM], &h_cent[r][0], LSA_DIM * 4);
+        }
+        const uint32_t blk = b / LSA_BUCKETS;
+        for (uint32_t j = 0; j < 8; j++) h_mem[r][(size_t) b * LSA_CAP + j] = (int32_t) (blk * LSA_WINDOW + (b % 64) * 8 + j);
+      }
+      for (uint32_t blk = 0; blk < blks; blk++) {
+        const int32_t pp = perm[cur_p++];
+        h_bt[r][blk] = pp;
+        std::memcpy(&p_cent[(size_t) pp * LSA_BUCKETS * LSA_DIM], &h_cent[r][(size_t) blk * LSA_BUCKETS * LSA_DIM],
+                    LSA_BUCKETS * LSA_DIM * 4);
+        std::memcpy(&p_mem[(size_t) pp * LSA_BUCKETS * LSA_CAP], &h_mem[r][(size_t) blk * LSA_BUCKETS * LSA_CAP],
+                    LSA_BUCKETS * LSA_CAP * 4);
+      }
+      h_iq[r].resize(LSA_DIM);
+      for (auto& v : h_iq[r]) v = urnd(1.0f);
+    }
+    float* dp_cent = dev_up(p_cent);
+    int32_t* dp_mem = dev_up(p_mem);
+    for (uint32_t r = 0; r < S; r++) {
+      float* dc = dev_up(h_cent[r]);
+      int32_t* dm = dev_up(h_mem[r]);
+      d_iqp[r] = dev_up(h_iq[r]);
+      d_bt[r] = dev_up(h_bt[r]);
+      or_ref[r] = dev_zero<uint32_t>(LSA_READ_MAX), or_p1[r] = dev_zero<uint32_t>(LSA_READ_MAX),
+      or_p2[r] = dev_zero<uint32_t>(LSA_READ_MAX);
+      nr_ref[r] = dev_zero<uint32_t>(1), nr_p1[r] = dev_zero<uint32_t>(1), nr_p2[r] = dev_zero<uint32_t>(1);
+      CHECK(lsa_read_gpu(d_iqp[r], pos_arr[r], dc, dm, blocks_arr[r], ls, or_ref[r], nr_ref[r], nullptr));
+      CHECK(lsa_read_paged_gpu(d_iqp[r], pos_arr[r], dp_cent, dp_mem, blocks_arr[r], d_bt[r], ls, or_p1[r], nr_p1[r],
+                               nullptr));
+      prruns[r] = {d_iqp[r], dp_cent, dp_mem, pos_arr[r], blocks_arr[r], or_p2[r], nr_p2[r], d_bt[r]};
+      // Also verify lsa_read_batch_paged_gpu on run 5 (24 blocks = 1536 > LSA_TOP_P) & run 7 (ties)
+      if (r == 5 || r == 7) {
+        const uint32_t bn = 37, sub = 11, p0 = blocks_arr[r] * LSA_WINDOW - 20;
+        std::vector<float> biq((size_t) bn * LSA_DIM);
+        for (auto& v : biq) v = urnd(1.0f);
+        float *dbiq = dev_up(biq), *scr = dev_zero<float>(lsa_batch_scratch(sub, max_b));
+        uint32_t *dl_r = dev_zero<uint32_t>((size_t) bn * LSA_READ_MAX),
+                 *dl_p = dev_zero<uint32_t>((size_t) bn * LSA_READ_MAX);
+        int32_t *dn_r = dev_zero<int32_t>(bn), *dn_p = dev_zero<int32_t>(bn);
+        CHECK(lsa_read_batch_gpu(dbiq, bn, p0, dc, dm, blocks_arr[r], scr, sub, max_b, dl_r, dn_r, nullptr));
+        CHECK(lsa_read_batch_paged_gpu(dbiq, bn, p0, dp_cent, dp_mem, blocks_arr[r], d_bt[r], scr, sub, max_b, dl_p,
+                                       dn_p, nullptr));
+        const auto cr = dev_down(dn_r, bn), cp = dev_down(dn_p, bn);
+        CHECK(cr == cp);
+        const auto lr = dev_down(dl_r, (size_t) bn * LSA_READ_MAX), lp = dev_down(dl_p, (size_t) bn * LSA_READ_MAX);
+        for (uint32_t t = 0; t < bn; t++)
+          CHECK(std::memcmp(&lr[(size_t) t * LSA_READ_MAX], &lp[(size_t) t * LSA_READ_MAX], (size_t) cr[t] * 4) == 0);
+        (void) hipFree(dbiq), (void) hipFree(scr), (void) hipFree(dl_r), (void) hipFree(dl_p), (void) hipFree(dn_r),
+            (void) hipFree(dn_p);
+      }
+      (void) hipFree(dc), (void) hipFree(dm);
+    }
+    CHECK(lsa_read_runs_gpu(prruns, S, keys_sc, S, max_b, nullptr));
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t nr = dev_down(nr_ref[r], 1)[0], n1 = dev_down(nr_p1[r], 1)[0], n2 = dev_down(nr_p2[r], 1)[0];
+      CHECK(nr == n1 && nr == n2);
+      const auto a = dev_down(or_ref[r], nr), b1 = dev_down(or_p1[r], n1), b2 = dev_down(or_p2[r], n2);
+      CHECK(std::memcmp(a.data(), b1.data(), nr * 4) == 0 && std::memcmp(a.data(), b2.data(), nr * 4) == 0);
+      (void) hipFree(d_iqp[r]), (void) hipFree(d_bt[r]);
+      (void) hipFree(or_ref[r]), (void) hipFree(or_p1[r]), (void) hipFree(or_p2[r]);
+      (void) hipFree(nr_ref[r]), (void) hipFree(nr_p1[r]), (void) hipFree(nr_p2[r]);
+    }
+    (void) hipFree(dp_cent), (void) hipFree(dp_mem);
+  }
+
   lsa_scratch_destroy(ls);
   (void) hipFree(keys_sc), (void) hipFree(dW);
-  std::printf("  lsa_index_runs_gpu & lsa_read_runs_gpu: 8 seqs (0/<=1024/>1024/ties) bit-exact\n");
+  std::printf("  lsa_index_runs_gpu & lsa_read_runs_gpu (contiguous + paged + batch paged): 8 seqs bit-exact\n");
+}
+
+static void test_lfm3_kv_turn_paged() {
+  constexpr uint32_t KV = 4, HD = 128, PAIRS = 32, ROWS = 1234, PAGE = 512, TP = 7;
+  const uint64_t row_bytes = q4x_kv_row_bytes(KV * HD);
+  Q4xRope r0, r1;
+  CHECK(q4x_rope(HD, PAIRS, 1e6f, 1024, 1024, Q4X_THETA_HF, &r0));
+  CHECK(q4x_rope(HD, PAIRS, 1e6f, 1024, 4096, Q4X_THETA_HF, &r1));
+  std::vector<float> k_in((size_t) ROWS * KV * HD), v_in((size_t) ROWS * KV * HD);
+  for (auto& x : k_in) x = urnd(2.0f);
+  for (auto& x : v_in) x = urnd(2.0f);
+  float *dk = dev_up(k_in), *dv = dev_up(v_in);
+  uint8_t *kc_ref = dev_zero<uint8_t>((size_t) ROWS * row_bytes), *vc_tmp = dev_zero<uint8_t>((size_t) ROWS * row_bytes);
+  CHECK(q4x_kv_put(dk, dv, ROWS, KV * HD, kc_ref, vc_tmp, nullptr));
+  const auto kc_orig = dev_down(kc_ref, (size_t) ROWS * row_bytes);
+  CHECK(lfm3_kv_turn(kc_ref, ROWS, KV, HD, &r0, &r1, nullptr));
+  const auto want = dev_down(kc_ref, (size_t) ROWS * row_bytes);
+
+  const int32_t bt_h[3] = {5, 1, 3};  // gap pages 0, 2, 4, 6 remain poisoned with 0x5a
+  std::vector<uint8_t> pool_h((size_t) TP * PAGE * row_bytes, 0x5a);
+  for (uint32_t r = 0; r < ROWS; r++) {
+    const uint32_t pr = (uint32_t) bt_h[r / PAGE] * PAGE + (r % PAGE);
+    std::memcpy(&pool_h[(size_t) pr * row_bytes], &kc_orig[(size_t) r * row_bytes], row_bytes);
+  }
+  uint8_t* kc_pool = dev_up(pool_h);
+  int32_t* d_bt = dev_up(std::vector<int32_t>(bt_h, bt_h + 3));
+  CHECK(lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, PAGE, nullptr));
+  const auto got = dev_down(kc_pool, pool_h.size());
+  for (uint32_t r = 0; r < ROWS; r++) {
+    const uint32_t pr = (uint32_t) bt_h[r / PAGE] * PAGE + (r % PAGE);
+    CHECK(std::memcmp(&got[(size_t) pr * row_bytes], &want[(size_t) r * row_bytes], row_bytes) == 0);
+  }
+  for (uint32_t up : {0u, 2u, 4u, 6u})
+    for (size_t i = 0; i < (size_t) PAGE * row_bytes; i++) CHECK(got[(size_t) up * PAGE * row_bytes + i] == 0x5a);
+  for (uint32_t r = ROWS % PAGE; r < PAGE; r++)
+    for (size_t i = 0; i < row_bytes; i++) CHECK(got[((size_t) bt_h[2] * PAGE + r) * row_bytes + i] == 0x5a);
+  // Refusals
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, 0, nullptr));
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, 300, nullptr));
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, nullptr, PAGE, nullptr));
+  (void) hipFree(dk), (void) hipFree(dv), (void) hipFree(kc_ref), (void) hipFree(vc_tmp), (void) hipFree(kc_pool),
+      (void) hipFree(d_bt);
+  std::printf("  lfm3_kv_turn_paged: %u rows across 3 shuffled pages (poisoned gaps) bit-exact\n", ROWS);
 }
 
 static void test_q4x_ssm_runs() {
@@ -2027,6 +2219,7 @@ int main() {
   test_mv_joint();
   test_mv_wide_multi();
   test_lfm3_shortconv_runs();
+  test_lfm3_kv_turn_paged();
   test_q4x_qk_and_kv_put_runs();
   test_attn_core_many_lfm3();
   test_lsa_runs();

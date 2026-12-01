@@ -72,7 +72,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
   const uint32_t steps = osmos_step_tokens(o, Q35_STEP_TOKENS);
-  const Q35Options qo = {steps, o->max_ctx, Q35_LOGIT_ROWS, ledger};
+  const Q35Options qo = {.max_tokens = steps, .max_ctx = o->max_ctx, .logit_rows = Q35_LOGIT_ROWS, .ledger = ledger,
+                         .kv_tokens = o->kv_tokens};
   if (!(e->f = q35_forward_create_with(m->w, &qo, err)))
     return e_destroy(e), NULL;
   return e;

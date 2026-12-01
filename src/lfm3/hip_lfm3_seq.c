@@ -25,19 +25,15 @@ Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR])
   s->f = f, s->bufs.ledger = f->ledger;
   const Lfm3Geometry *g = &f->w->geo;
   const uint64_t conv = LFM3_CONV_SLOTS * conv_bytes(g), row = kv_row(g);
-  bool ok = true;
+  const uint32_t max_pages = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS);
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, max_pages ? max_pages : 1u);
   for (int l = 0; ok && l < g->n_layers; l++)
   {
-    const uint64_t rows = g->kind[l] == LFM3_SLIDING ? f->ring : f->max_ctx;
-    ok = g->kind[l] == LFM3_CONV ? lfm3_alloc(&s->bufs, &s->conv[l], conv) && hipMemset(s->conv[l], 0, conv) == hipSuccess
-                                 : lfm3_alloc(&s->bufs, &s->kc[l], rows * row) && lfm3_alloc(&s->bufs, &s->vc[l], rows * row);
-    if (ok && f->lsa && g->kind[l] == LFM3_FULL)
-    {
-      const uint64_t blocks = f->max_ctx / LSA_WINDOW + 1;
-      ok = lfm3_alloc(&s->bufs, &s->ik[l], (uint64_t)f->max_ctx * LSA_DIM * F) &&
-           lfm3_alloc(&s->bufs, &s->cent[l], blocks * LSA_BUCKETS * LSA_DIM * F) &&
-           lfm3_alloc(&s->bufs, &s->mem[l], blocks * LSA_BUCKETS * LSA_CAP * 4);
-    }
+    if (g->kind[l] == LFM3_CONV)
+      ok = lfm3_alloc(&s->bufs, &s->conv[l], conv) && hipMemset(s->conv[l], 0, conv) == hipSuccess;
+    else if (g->kind[l] == LFM3_SLIDING)
+      ok = lfm3_alloc(&s->bufs, &s->kc[l], (uint64_t)f->ring * row) &&
+           lfm3_alloc(&s->bufs, &s->vc[l], (uint64_t)f->ring * row);
   }
   const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
   for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings (its context's keys, values) */
@@ -52,11 +48,13 @@ void lfm3_seq_destroy(Lfm3Seq *s)
   if (!s)
     return;
   (void)lsa_closer_join(s->f->closer); /* (no job of its own still writing its buckets) */
+  kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
   gpu_bufs_free(&s->bufs); /* every GPU buffer it made: from its record */
   free(s);
 }
 
 int32_t lfm3_seq_position(const Lfm3Seq *s) { return s ? s->pos : -1; }
+uint32_t lfm3_seq_pages(const Lfm3Seq *s) { return s ? s->kv.n_pages : 0; }
 
 bool lfm3_seq_prompt(Lfm3Seq *s, uint32_t end)
 {
@@ -90,6 +88,8 @@ bool lfm3_seq_rollback(Lfm3Seq *s, uint32_t n)
   if (!s || s->broken || n > lfm3_seq_reach(s))
     return false;
   s->pos -= (int32_t)n, s->back -= n, s->cur = (s->cur + LFM3_CONV_SLOTS - n) % LFM3_CONV_SLOTS;
+  /* rollback never crosses a closed LSA block (lfm3_seq_reach), so trimmed pages are never owned by closer jobs */
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
     s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   return true;
@@ -102,6 +102,7 @@ void lfm3_seq_fail(Lfm3Seq *s)
 }
 
 #define STATE_MAGIC 0x53334d4cu /* "LM3S" */
+#define MARK_MAGIC 0x4b334d4cu  /* "LM3K" */
 #define STATE_VERSION 2u /* 2: its YaRN stage */
 
 uint64_t lfm3_identity(const Lfm3Forward *f)
@@ -139,14 +140,22 @@ static int parts(const Lfm3Seq *s, int32_t pos, uint32_t slot, uint32_t closed, 
   for (int l = 0; l < g->n_layers; l++)
     if (g->kind[l] == LFM3_CONV)
       p[n++] = state_part((uint8_t *)s->conv[l] + slot * conv, conv);
+    else if (g->kind[l] == LFM3_SLIDING)
+    {
+      p[n++] = state_part(s->kc[l], (uint64_t)f->ring * row);
+      p[n++] = state_part(s->vc[l], (uint64_t)f->ring * row);
+    }
     else
     {
-      const uint64_t rows = g->kind[l] == LFM3_SLIDING ? f->ring : (uint64_t)pos;
-      p[n++] = state_part(s->kc[l], rows * row), p[n++] = state_part(s->vc[l], rows * row);
-      if (f->lsa && g->kind[l] == LFM3_FULL)
-        p[n++] = state_part(s->ik[l], (uint64_t)pos * LSA_DIM * F),
-        p[n++] = state_part(s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F),
-        p[n++] = state_part(s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4);
+      p[n++] = state_part_paged(f->kc_pool[l], (uint64_t)pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
+      p[n++] = state_part_paged(f->vc_pool[l], (uint64_t)pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
+      if (f->lsa)
+        p[n++] = state_part_paged(f->ik_pool[l], (uint64_t)pos * LSA_DIM * F, s->kv.h_pages,
+                                  (uint64_t)LSA_WINDOW * LSA_DIM * F),
+        p[n++] = state_part_paged(f->cent_pool[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F, s->kv.h_pages,
+                                  (uint64_t)LSA_BUCKETS * LSA_DIM * F),
+        p[n++] = state_part_paged(f->mem_pool[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4, s->kv.h_pages,
+                                  (uint64_t)LSA_BUCKETS * LSA_CAP * 4);
     }
   return n;
 }
@@ -178,6 +187,7 @@ bool lfm3_seq_reset(Lfm3Seq *s, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence");
   (void)lsa_closer_join(s->f->closer); /* (a job of the old contents done before they are written over: never
                                           applied to the empty one after) */
+  kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->cur = 0, s->closed = 0, s->broken = false; /* empty */
   s->stage = 0, s->turned = 0, s->step_n = 0, s->df_lo = s->df_pos = 0; /* no step to seed from, no context */
   const Lfm3Geometry *g = &s->f->w->geo;
@@ -212,11 +222,103 @@ bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, 
   const int n = parts(s, h.pos, 0, h.closed, p);
   if (bytes != state_parts_bytes(sizeof h, p, n))
     return refuse(s, err, "a state not its position's size");
+  s->f->kv_full = false;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
+    return (void)lfm3_seq_reset(s, NULL), false;
   const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
   if (why)
     return refuse(s, err, why);
+  if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
+    return refuse(s, err, "a GPU call failed (the page table upload)");
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->cur = 0, s->closed = h.closed, s->broken = false;
   s->stage = h.stage, s->turned = 0;
   s->step_n = 0, s->df_lo = s->df_pos = s->pos; /* the drafter's rings not the state's: its context starts here */
+  return true;
+}
+
+typedef struct MarkHeader
+{
+  uint32_t magic, version;
+  uint64_t identity;
+  int32_t pos;
+  uint32_t closed;
+  uint32_t stage;
+  uint32_t turned;
+} MarkHeader;
+
+/* a lightweight mark's mutable parts: every shortconv's current slot and every sliding layer's ring (O(1) bytes,
+   skipping the full layers' paged KV/LSA slabs which only grow past pos) */
+static int mark_parts(const Lfm3Seq *s, uint32_t slot, StatePart *p)
+{
+  const Lfm3Forward *f = s->f;
+  const Lfm3Geometry *g = &f->w->geo;
+  const uint64_t row = kv_row(g), conv = conv_bytes(g);
+  int n = 0;
+  for (int l = 0; l < g->n_layers; l++)
+    if (g->kind[l] == LFM3_CONV)
+      p[n++] = state_part((uint8_t *)s->conv[l] + slot * conv, conv);
+    else if (g->kind[l] == LFM3_SLIDING)
+    {
+      p[n++] = state_part(s->kc[l], (uint64_t)f->ring * row);
+      p[n++] = state_part(s->vc[l], (uint64_t)f->ring * row);
+    }
+  return n;
+}
+
+uint64_t lfm3_seq_mark_bytes(const Lfm3Seq *s)
+{
+  if (!s)
+    return 0;
+  StatePart p[MAX_PARTS];
+  return state_parts_bytes(sizeof(MarkHeader), p, mark_parts(s, s->cur, p)) - sizeof(uint64_t);
+}
+
+bool lfm3_seq_mark_save(const Lfm3Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!s || !out || bytes != lfm3_seq_mark_bytes(s))
+    return osmos_fail(err, "no sequence, or a mark's room not its size");
+  (void)lsa_closer_join(s->f->closer);
+  if (s->broken)
+    return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
+  if (hipDeviceSynchronize() != hipSuccess)
+    return osmos_fail(err, "a GPU call failed (before the mark's save)");
+  MarkHeader h;
+  memset(&h, 0, sizeof h);
+  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = lfm3_identity(s->f);
+  h.pos = s->pos, h.closed = s->closed, h.stage = s->stage, h.turned = s->turned;
+  memcpy(out, &h, sizeof h);
+  StatePart p[MAX_PARTS];
+  const char *why = state_parts_to_host(p, mark_parts(s, s->cur, p), (uint8_t *)out + sizeof h);
+  return !why || osmos_fail(err, "%s", why);
+}
+
+bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!s || !in || bytes != lfm3_seq_mark_bytes(s))
+    return osmos_fail(err, "no sequence, or a mark not its size");
+  (void)lsa_closer_join(s->f->closer);
+  MarkHeader h;
+  memcpy(&h, in, sizeof h);
+  const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, lfm3_identity(s->f));
+  if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
+    return osmos_fail(err, "%s", bad);
+  if (h.closed != s->closed)
+    return osmos_fail(err, "a mark below a block LSA has closed since");
+  if (h.stage != s->stage)
+    return osmos_fail(err, "a mark before a YaRN stage crossing (earlier cached keys were turned since)");
+  if (s->broken)
+    return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
+  if (hipDeviceSynchronize() != hipSuccess)
+    return osmos_fail(err, "a GPU call failed (before the mark's load)");
+  StatePart p[MAX_PARTS];
+  if (state_parts_from_host(p, mark_parts(s, 0, p), (const uint8_t *)in + sizeof h))
+  {
+    lfm3_seq_reset(s, NULL);
+    return osmos_fail(err, "a GPU copy failed (the mark's load): the sequence emptied");
+  }
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->cur = 0, s->closed = h.closed, s->broken = false;
+  s->stage = h.stage, s->turned = h.turned, s->step_n = 0, s->df_lo = s->df_pos = h.pos;
   return true;
 }

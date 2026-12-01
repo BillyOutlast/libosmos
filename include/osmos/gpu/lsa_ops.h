@@ -29,17 +29,21 @@ typedef struct LsaIndexRun
   const float *src;
   float *out;
   uint32_t n;
+  uint32_t pos0;              /* logical position of row 0 when block_table != NULL */
+  const int32_t *block_table; /* device page table (NULL: contiguous out) */
+  uint32_t page_size;         /* power-of-2 rows per page when block_table != NULL */
 } LsaIndexRun;
 
 typedef struct LsaReadRun
 {
-  const float *iq;        /* this token's query index [LSA_DIM] */
-  const float *cent;      /* this sequence's closed centroids */
-  const int32_t *members; /* this sequence's closed members */
-  uint32_t p;             /* this token's position */
-  uint32_t blocks;        /* closed blocks available */
-  uint32_t *out;          /* output list [LSA_READ_MAX] */
-  uint32_t *n;            /* output count (device uint32_t) */
+  const float *iq;            /* this token's query index [LSA_DIM] */
+  const float *cent;          /* this sequence's closed centroids (or pool base when block_table != NULL) */
+  const int32_t *members;     /* this sequence's closed members (or pool base when block_table != NULL) */
+  uint32_t p;                 /* this token's position */
+  uint32_t blocks;            /* closed blocks available */
+  uint32_t *out;              /* output list [LSA_READ_MAX] */
+  uint32_t *n;                /* output count (device uint32_t) */
+  const int32_t *block_table; /* device page table (NULL: contiguous; 1 page == 1 LSA block) */
 } LsaReadRun;
 
 /* the read at position p over the first `blocks` closed blocks' buckets (device cent [blocks*64 x 64] F32, members
@@ -47,6 +51,8 @@ typedef struct LsaReadRun
    stream, never waited for (the radix's choices made on the device) */
 bool lsa_read_gpu(const float *iq, uint32_t p, const float *cent, const int32_t *members, uint32_t blocks,
                   LsaScratch *s, uint32_t *out, uint32_t *n, void *stream);
+bool lsa_read_paged_gpu(const float *iq, uint32_t p, const float *cent, const int32_t *members, uint32_t blocks,
+                        const int32_t *block_table, LsaScratch *s, uint32_t *out, uint32_t *n, void *stream);
 /* n_runs independent exact double-precision LSA reads in two launches (scores + per-token select/sort/gather), bit-for-bit
    identical to lsa_read_gpu / host lsa_read; keys_scratch holds cap * max_buckets uint64_t entries (cap >= 1) */
 bool lsa_read_runs_gpu(const LsaReadRun *runs, uint32_t n_runs, uint64_t *keys_scratch, uint32_t cap,
@@ -74,8 +80,14 @@ uint64_t lsa_batch_scratch(uint32_t n_sub, uint32_t max_buckets);
 bool lsa_read_batch_gpu(const float *iq, uint32_t n, uint32_t p0, const float *cent, const int32_t *members,
                         uint32_t blocks, float *scratch, uint32_t n_sub, uint32_t max_buckets, uint32_t *lists,
                         int32_t *counts, void *stream);
+bool lsa_read_batch_paged_gpu(const float *iq, uint32_t n, uint32_t p0, const float *cent, const int32_t *members,
+                              uint32_t blocks, const int32_t *block_table, float *scratch, uint32_t n_sub,
+                              uint32_t max_buckets, uint32_t *lists, int32_t *counts, void *stream);
 bool lsa_index_gpu(const float *src, uint32_t n, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
                    uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16, float *out, void *stream);
+bool lsa_index_paged_gpu(const float *src, uint32_t n, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
+                         uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16, float *out, uint32_t pos0,
+                         const int32_t *block_table, uint32_t page_size, void *stream);
 bool lsa_index_runs_gpu(const LsaIndexRun *runs, uint32_t n_runs, uint32_t row_stride, uint32_t kv_heads,
                         uint32_t group, uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16,
                         void *stream);

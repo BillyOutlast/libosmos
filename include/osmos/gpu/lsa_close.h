@@ -25,12 +25,13 @@ LsaCloser *lsa_closer_create(OsmosLedger *l, uint32_t slots, uint32_t blocks_max
 /* joined, then freed (NULL: nothing) */
 void lsa_closer_destroy(LsaCloser *c);
 
-/* blocks b0 .. b0 + k - 1 (dev_ik: block b0's first index vector, LSA_WINDOW x LSA_DIM a block) bucketed beside the
-   GPU into dev_cent / dev_mem (block b0's: LSA_BUCKETS x LSA_DIM, LSA_BUCKETS x LSA_CAP a block); the copy queued on
-   stream after its work. waits for a free slot when every one is in flight. *broken: set at the join if it fails.
-   false: nothing queued (k past blocks_max, a GPU call refused) - the caller closes them itself */
-bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k, float *dev_cent, int32_t *dev_mem,
-                      bool *broken, void *stream);
+/* blocks b0 .. b0 + k - 1 bucketed beside the GPU; when phys_pages == NULL, dev_ik/dev_cent/dev_mem point at block
+   b0's contiguous slice; when phys_pages != NULL (k physical page indices), they point at the shared pool bases and
+   block b0 + j lives at page phys_pages[j]. the copy queued on stream after its work. waits for a free slot when every
+   one is in flight. *broken: set at the join if it fails. false: nothing queued (k past blocks_max, a GPU call
+   refused) - the caller closes them itself */
+bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k, const int32_t *phys_pages,
+                      float *dev_cent, int32_t *dev_mem, bool *broken, void *stream);
 /* every queued job done and its failures applied (their *broken set); false when one failed since the last join */
 bool lsa_closer_join(LsaCloser *c);
 

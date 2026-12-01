@@ -95,8 +95,18 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->rope_stages && !lfm3_stages_parse(o->rope_stages, stages, &n_stages))
     return osmos_fail(err, "rope_stages: not from:factor,... (at most %d, each a 32-bit integer)", LFM3_MAX_STAGES),
            e_destroy(e), NULL;
-  const Lfm3Options ho = {steps,  o->max_ctx, LFM3_LOGIT_ROWS, LFM3_HEAD_Q8_0, m->lsa, 0, o->rope_stages ? stages : NULL,
-                          n_stages, 0, 0, e->df, ledger, o->npu, o->npu_share};
+  const Lfm3Options ho = {.max_tokens = steps,
+                          .max_ctx = o->max_ctx,
+                          .logit_rows = LFM3_LOGIT_ROWS,
+                          .head = LFM3_HEAD_Q8_0,
+                          .lsa = m->lsa,
+                          .stages = o->rope_stages ? stages : NULL,
+                          .n_stages = n_stages,
+                          .dflash = e->df,
+                          .ledger = ledger,
+                          .npu = o->npu,
+                          .npu_share = o->npu_share,
+                          .kv_tokens = o->kv_tokens};
   if (!(e->f = lfm3_forward_create(m->w, &ho, err)))
     return e_destroy(e), NULL;
   return e;
@@ -141,6 +151,16 @@ static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, cha
   return lfm3_seq_load_from(s, bytes, src, ctx, err);
 }
 
+static uint64_t s_mark_bytes(const void *s) { return lfm3_seq_mark_bytes(s); }
+static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return lfm3_seq_mark_save(s, out, bytes, err);
+}
+static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return lfm3_seq_mark_load(s, in, bytes, err);
+}
+
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
   Eng *e = p;
@@ -170,7 +190,7 @@ const OsmosFamily osmos_lfm3 = {
     e_step,       e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,       s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (lfm3_step_read)  */
-    NULL, NULL, NULL, /* no marks: the whole state */
+    s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (conv + sliding rings; trims full KV pages) */
     NULL, /* (its reads apart always) */
     NULL, NULL,
 };

@@ -107,6 +107,7 @@ typedef struct Lfm3Options
                                      the forward; NULL counts nothing */
   const char *npu;                /* optional XDNA 2 dense Q8_0 kernels directory (q8-dense-gu/), or NULL */
   float npu_share;                /* reserved (dense Q8_0 uses the kernel's static column partition) */
+  uint32_t kv_tokens;             /* shared full-layer KV+LSA pool capacity in tokens (0: max_ctx) */
 } Lfm3Options;
 /* under LSA_READ_MAX positions a sparse read is every key: the dense attention's */
 #define LFM3_LSA_SPARSE_FROM LSA_READ_MAX
@@ -118,11 +119,17 @@ bool lfm3_stages_parse(const char *c, Lfm3Stage t[LFM3_MAX_STAGES], uint32_t *n)
 Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, char err[OSMOS_ERR]);
 void lfm3_forward_destroy(Lfm3Forward *f);
 void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us);
+uint64_t lfm3_forward_kv_bytes(const Lfm3Forward *f);
+uint32_t lfm3_forward_kv_pages(const Lfm3Forward *f);
+uint32_t lfm3_forward_kv_used(const Lfm3Forward *f);
+bool lfm3_forward_kv_full(const Lfm3Forward *f);
+void lfm3_forward_kv_shuffle(Lfm3Forward *f, uint64_t seed);
 
 Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR]);
 void lfm3_seq_destroy(Lfm3Seq *s);
 bool lfm3_seq_reset(Lfm3Seq *s, char err[OSMOS_ERR]); /* oseq_reset's contract (osmos/run/engine.h) */
 int32_t lfm3_seq_position(const Lfm3Seq *s);
+uint32_t lfm3_seq_pages(const Lfm3Seq *s);
 
 /* one step over sequences' tokens (seqs[i] the next lens[i] tokens, consecutive; each sequence once): a token's bits
    the same however the sequences share the step or a sequence's tokens are split into steps. a row's logits kept
@@ -163,6 +170,12 @@ uint64_t lfm3_identity(const Lfm3Forward *f);
 uint64_t lfm3_seq_state_bytes(const Lfm3Seq *s);
 bool lfm3_seq_save_to(const Lfm3Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
+/* a lightweight mark: what later tokens mutate (the convolutions' current states and the sliding layers' rings, not
+   the full layers' paged KV/LSA slabs which only append); load refuses past the position, across an LSA block close,
+   or across a YaRN stage crossing (which turned earlier full-layer keys in place) */
+uint64_t lfm3_seq_mark_bytes(const Lfm3Seq *s);
+bool lfm3_seq_mark_save(const Lfm3Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 /* DFlash2 (a forward made with Lfm3Options' dflash): seed the drafter's context at positions from .. to - 1 from the
    sequence's last step's taps, and draft up to max tokens after y (the token at the sequence's position) -

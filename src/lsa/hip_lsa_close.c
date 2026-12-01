@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "osmos/cpu/par.h"
 #include "osmos/gpu/bufs.h"
@@ -15,9 +16,11 @@ typedef struct
 {
   float *ik, *cent; /* pinned: the blocks' index vectors in, their centroids out */
   int32_t *mem;     /* pinned: their members out */
+  int32_t *pages;   /* host copy of k physical page indices when paged */
   hipEvent_t copied; /* after the index vectors' copy, on the queuing stream */
   /* the job (valid while queued or running) */
   uint32_t b0, k;
+  bool paged;
   float *dev_cent;
   int32_t *dev_mem;
   bool *broken;
@@ -76,6 +79,19 @@ static bool run(LsaCloser *c, Slot *s)
                      s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
         return false;
   }
+  if (s->paged)
+  {
+    for (uint32_t i = 0; i < s->k; i++)
+    {
+      const uint64_t p = (uint32_t)s->pages[i];
+      if (hipMemcpyAsync(s->dev_cent + p * LSA_BUCKETS * LSA_DIM, s->cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
+                         (uint64_t)LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) != hipSuccess ||
+          hipMemcpyAsync(s->dev_mem + p * LSA_BUCKETS * LSA_CAP, s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
+                         (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) != hipSuccess)
+        return false;
+    }
+    return hipStreamSynchronize(c->st) == hipSuccess;
+  }
   return hipMemcpyAsync(s->dev_cent, s->cent, (uint64_t)s->k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) ==
              hipSuccess &&
          hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) ==
@@ -127,6 +143,7 @@ LsaCloser *lsa_closer_create(OsmosLedger *l, uint32_t slots, uint32_t blocks_max
     ok = gpu_bufs_host(&c->bufs, l, &s->ik, (uint64_t)blocks_max * LSA_WINDOW * LSA_DIM * F) &&
          gpu_bufs_host(&c->bufs, l, &s->cent, (uint64_t)blocks_max * LSA_BUCKETS * LSA_DIM * F) &&
          gpu_bufs_host(&c->bufs, l, &s->mem, (uint64_t)blocks_max * LSA_BUCKETS * LSA_CAP * 4) &&
+         (s->pages = calloc(blocks_max, sizeof *s->pages)) != NULL &&
          hipEventCreateWithFlags(&s->copied, hipEventDisableTiming) == hipSuccess;
     c->free_slot[i] = ok;
   }
@@ -170,8 +187,11 @@ void lsa_closer_destroy(LsaCloser *c)
     pthread_join(c->th, NULL);
   }
   for (uint32_t i = 0; c->slot && i < c->n_slots; i++)
+  {
     if (c->slot[i].copied)
       hipEventDestroy(c->slot[i].copied);
+    free(c->slot[i].pages);
+  }
   if (c->st)
     hipStreamDestroy(c->st);
   gpu_bufs_free(&c->bufs);
@@ -182,8 +202,8 @@ void lsa_closer_destroy(LsaCloser *c)
   free(c);
 }
 
-bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k, float *dev_cent, int32_t *dev_mem,
-                      bool *broken, void *stream)
+bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k, const int32_t *phys_pages,
+                      float *dev_cent, int32_t *dev_mem, bool *broken, void *stream)
 {
   if (!c || !k || k > c->blocks_max)
     return false;
@@ -202,12 +222,29 @@ bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k
   c->free_slot[i] = false;
   pthread_mutex_unlock(&c->mu);
   Slot *s = &c->slot[i];
-  s->b0 = b0, s->k = k, s->dev_cent = dev_cent, s->dev_mem = dev_mem, s->broken = broken, s->failed = false;
-  const bool copied = hipMemcpyAsync(s->ik, dev_ik, (uint64_t)k * LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost,
-                                     (hipStream_t)stream) == hipSuccess;
+  s->b0 = b0, s->k = k, s->paged = phys_pages != NULL, s->dev_cent = dev_cent, s->dev_mem = dev_mem, s->broken = broken,
+  s->failed = false;
+  bool copied = true, any_copied = false;
+  if (phys_pages)
+  {
+    memcpy(s->pages, phys_pages, (size_t)k * sizeof *s->pages);
+    for (uint32_t j = 0; copied && j < k; j++)
+    {
+      const uint64_t p = (uint32_t)phys_pages[j];
+      copied = hipMemcpyAsync(s->ik + (uint64_t)j * LSA_WINDOW * LSA_DIM, dev_ik + p * LSA_WINDOW * LSA_DIM,
+                              (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, (hipStream_t)stream) == hipSuccess;
+      any_copied = any_copied || copied;
+    }
+  }
+  else
+  {
+    copied = hipMemcpyAsync(s->ik, dev_ik, (uint64_t)k * LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost,
+                            (hipStream_t)stream) == hipSuccess;
+    any_copied = copied;
+  }
   if (!copied || hipEventRecord(s->copied, (hipStream_t)stream) != hipSuccess)
   {
-    if (copied)
+    if (any_copied)
       (void)hipStreamSynchronize((hipStream_t)stream);
     pthread_mutex_lock(&c->mu);
     c->free_slot[i] = true;

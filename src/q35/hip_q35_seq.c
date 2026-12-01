@@ -32,6 +32,7 @@ Q35SeqBytes q35_seq_bytes(const Q35Geometry *g)
 static bool reset(Q35Seq *s)
 {
   (void)lsa_closer_join(s->f->closer);
+  kv_pool_release(s->f->kv_pool, &s->kv);
   const Q35Geometry *g = &s->f->w->geo;
   const Q35SeqBytes sb = q35_seq_bytes(g);
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
@@ -55,14 +56,11 @@ Q35Seq *q35_seq_create(Q35Forward *f, char err[OSMOS_ERR])
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f, s->bufs.ledger = f->ledger;
   const Q35SeqBytes sb = q35_seq_bytes(g);
-  const uint64_t blocks = f->max_ctx / LSA_WINDOW + 1;
-  bool ok = true;
+  const uint32_t max_pages = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS);
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, max_pages ? max_pages : 1u);
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = g->recurrent[l] ? q35_alloc(&s->bufs, &s->ssm[l], Q35_SLOTS * sb.ssm) && q35_alloc(&s->bufs, &s->conv[l], Q35_SLOTS * sb.conv)
-                         : q35_alloc(&s->bufs, &s->kc[l], f->max_ctx * sb.kv_row) && q35_alloc(&s->bufs, &s->vc[l], f->max_ctx * sb.kv_row) &&
-                               (!f->lsa || (q35_alloc(&s->bufs, &s->ik[l], (uint64_t)f->max_ctx * LSA_DIM * F) &&
-                                            q35_alloc(&s->bufs, &s->cent[l], blocks * LSA_BUCKETS * LSA_DIM * F) &&
-                                            q35_alloc(&s->bufs, &s->mem[l], blocks * LSA_BUCKETS * LSA_CAP * 4)));
+    if (g->recurrent[l])
+      ok = q35_alloc(&s->bufs, &s->ssm[l], Q35_SLOTS * sb.ssm) && q35_alloc(&s->bufs, &s->conv[l], Q35_SLOTS * sb.conv);
   if (!ok || !reset(s))
     return q35_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
@@ -73,11 +71,13 @@ void q35_seq_destroy(Q35Seq *s)
   if (!s)
     return;
   (void)lsa_closer_join(s->f->closer);
+  kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
   gpu_bufs_free(&s->bufs); /* every GPU buffer it made: from its record */
   free(s);
 }
 
 int32_t q35_seq_position(const Q35Seq *s) { return s ? s->pos : -1; }
+uint32_t q35_seq_pages(const Q35Seq *s) { return s ? s->kv.n_pages : 0; }
 
 bool q35_seq_prompt(Q35Seq *s, uint32_t end)
 {
@@ -116,6 +116,8 @@ bool q35_seq_rollback(Q35Seq *s, uint32_t n)
   if (!s || s->broken || n > q35_seq_reach(s))
     return false;
   s->pos -= (int32_t)n, s->back -= n;
+  /* rollback never crosses a closed LSA block (q35_seq_reach), so trimmed pages are never owned by closer jobs */
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   s->cur = (s->cur + Q35_SLOTS - n) % Q35_SLOTS;
   return true;
 }
@@ -145,7 +147,8 @@ uint64_t q35_identity(const Q35Forward *f)
    pos, its closed blocks' centroids and buckets. mark: the DeltaNets' alone (the rest only grows below the position) */
 static int parts(const Q35Seq *s, int32_t pos, uint32_t closed, bool mark, StatePart *p)
 {
-  const Q35Geometry *g = &s->f->w->geo;
+  const Q35Forward *f = s->f;
+  const Q35Geometry *g = &f->w->geo;
   const Q35SeqBytes sb = q35_seq_bytes(g);
   int n = 0;
   for (int l = 0; l < g->n_layers; l++)
@@ -154,11 +157,15 @@ static int parts(const Q35Seq *s, int32_t pos, uint32_t closed, bool mark, State
       p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else if (!mark)
     {
-      p[n++] = state_part(s->kc[l], (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->vc[l], (uint64_t)pos * sb.kv_row);
-      if (s->f->lsa)
-        p[n++] = state_part(s->ik[l], (uint64_t)pos * LSA_DIM * F),
-        p[n++] = state_part(s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F),
-        p[n++] = state_part(s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4);
+      p[n++] = state_part_paged(f->kc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, KV_PAGE_TOKENS * sb.kv_row);
+      p[n++] = state_part_paged(f->vc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, KV_PAGE_TOKENS * sb.kv_row);
+      if (f->lsa)
+        p[n++] = state_part_paged(f->ik_pool[l], (uint64_t)pos * LSA_DIM * F, s->kv.h_pages,
+                                  (uint64_t)LSA_WINDOW * LSA_DIM * F),
+        p[n++] = state_part_paged(f->cent_pool[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F, s->kv.h_pages,
+                                  (uint64_t)LSA_BUCKETS * LSA_DIM * F),
+        p[n++] = state_part_paged(f->mem_pool[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4, s->kv.h_pages,
+                                  (uint64_t)LSA_BUCKETS * LSA_CAP * 4);
     }
   return n;
 }
@@ -224,6 +231,10 @@ bool q35_seq_load_from(Q35Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const int n = parts(s, h.pos, h.closed, false, p);
   if (bytes != state_parts_bytes(sizeof h, p, n))
     return refuse(s, err, "a state not its position's size");
+  s->f->kv_full = false;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &s->f->kv_full, err))
+    return (void)reset(s), false;
   const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
   if (why) /* the parts part written: the reset makes the sequence empty */
     return refuse(s, err, why);
@@ -281,6 +292,7 @@ bool q35_seq_mark_load(Q35Seq *s, const void *in, uint64_t bytes, char err[OSMOS
     reset(s);
     return osmos_fail(err, "a GPU copy failed (the mark's load): the sequence emptied");
   }
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   settle(s, &h);
   return true;
 }

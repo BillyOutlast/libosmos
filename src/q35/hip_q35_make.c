@@ -19,6 +19,31 @@
 
 #define READ_PIECE (64ull << 20)
 
+_Static_assert(LSA_WINDOW == KV_PAGE_TOKENS, "LSA blocks align 1:1 with KV pages");
+
+static bool q35_kv_pool_make(Q35Forward *f, uint32_t kv_tokens, char *err)
+{
+  const Q35Geometry *g = &f->w->geo;
+  const uint32_t tok = kv_tokens ? kv_tokens : f->max_ctx;
+  const uint32_t pages = kv_pages_for(tok, KV_PAGE_TOKENS);
+  if (!(f->kv_pool = kv_pool_create(pages ? pages : 1u, KV_PAGE_TOKENS, err)))
+    return false;
+  const uint64_t np = kv_pool_total(f->kv_pool);
+  const Q35SeqBytes sb = q35_seq_bytes(g);
+  const uint64_t kv_slab = np * KV_PAGE_TOKENS * sb.kv_row;
+  uint64_t bytes = 0;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    if (g->recurrent[l])
+      continue;
+    if (!q35_alloc(&f->bufs, &f->kc_pool[l], kv_slab) || !q35_alloc(&f->bufs, &f->vc_pool[l], kv_slab))
+      return osmos_fail(err, "GPU memory refused (the KV cache pool)");
+    bytes += 2 * kv_slab;
+  }
+  f->kv_bytes = bytes;
+  return true;
+}
+
 void q35_forward_tap(Q35Forward *f, q35_tap_fn fn, void *arg) { f->tap = fn, f->tap_arg = arg; }
 
 static bool past_layers(const GgufTensor *t, void *arg) /* the MTP head's layers: not this forward's */
@@ -38,6 +63,7 @@ void q35_forward_destroy(Q35Forward *f)
   lsa_closer_destroy(f->closer);
   gpu_free_table(f->ledger, f->w->model, f->dev, NULL);
   attn_core_destroy(f->attn);
+  kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer the forward made - the step's, LSA's maps and read, the
                               pins: from the record */
   free(f->slot);
@@ -58,7 +84,7 @@ static bool q35_yarn_rope(const Q35Geometry *g, float yarn, Q4xRope *out, char *
          osmos_fail(err, "the YaRN rotation refused");
 }
 
-static void q35_lsa_rollback(Q35Forward *f, uint32_t bufs_was, uint64_t bytes_was)
+static void q35_lsa_rollback(Q35Forward *f, uint32_t bufs_was, uint64_t bytes_was, uint64_t kv_bytes_was)
 {
   lsa_closer_destroy(f->closer), f->closer = NULL;
   lsa_scratch_destroy(f->lsa_s), f->lsa_s = NULL;
@@ -71,7 +97,7 @@ static void q35_lsa_rollback(Q35Forward *f, uint32_t bufs_was, uint64_t bytes_wa
       f->bufs.slot[i].host ? ledger_host_free(f->bufs.ledger, *p) : ledger_free(f->bufs.ledger, *p);
     *p = NULL;
   }
-  f->bufs.n = bufs_was, f->bufs.bytes = bytes_was;
+  f->bufs.n = bufs_was, f->bufs.bytes = bytes_was, f->kv_bytes = kv_bytes_was;
   f->close_max = 0;
 }
 
@@ -97,6 +123,7 @@ bool q35_forward_lsa(Q35Forward *f, const char *maps, float yarn, char err[OSMOS
   }
   const uint32_t bufs_was = f->bufs.n;
   const uint64_t bytes_was = f->bufs.bytes;
+  const uint64_t kv_bytes_was = f->kv_bytes;
   const size_t m = (size_t)LSA_IN * LSA_DIM;
   float *buf = malloc(2 * m * F);
   bool ok = buf != NULL;
@@ -115,12 +142,25 @@ bool q35_forward_lsa(Q35Forward *f, const char *maps, float yarn, char err[OSMOS
   for (int l = 0; ok && l < g->n_layers; l++)
     ok = g->recurrent[l] || f->wq[l] || (osmos_fail(err, "an attention layer without its maps"), false);
   if (!ok)
-    return q35_lsa_rollback(f, bufs_was, bytes_was), err && !*err ? osmos_fail(err, "the maps not loaded") : false;
+    return q35_lsa_rollback(f, bufs_was, bytes_was, kv_bytes_was),
+           err && !*err ? osmos_fail(err, "the maps not loaded") : false;
   uint32_t attn_layers = 0;
-  for (int l = 0; l < g->n_layers; l++)
-    attn_layers += !g->recurrent[l];
+  const uint64_t np = kv_pool_total(f->kv_pool);
+  const uint64_t ik_slab = np * LSA_WINDOW * LSA_DIM * F;
+  const uint64_t cent_slab = np * LSA_BUCKETS * LSA_DIM * F;
+  const uint64_t mem_slab = np * LSA_BUCKETS * LSA_CAP * 4;
+  for (int l = 0; ok && l < g->n_layers; l++)
+  {
+    if (g->recurrent[l])
+      continue;
+    attn_layers++;
+    ok = q35_alloc(&f->bufs, &f->ik_pool[l], ik_slab) && q35_alloc(&f->bufs, &f->cent_pool[l], cent_slab) &&
+         q35_alloc(&f->bufs, &f->mem_pool[l], mem_slab);
+    if (ok)
+      f->kv_bytes += ik_slab + cent_slab + mem_slab;
+  }
   f->close_max = f->max_tokens / LSA_WINDOW + 2;
-  ok = (f->lsa_s = lsa_scratch_create(f->ledger, f->max_ctx / LSA_WINDOW * LSA_BUCKETS + 1)) &&
+  ok = ok && (f->lsa_s = lsa_scratch_create(f->ledger, f->max_ctx / LSA_WINDOW * LSA_BUCKETS + 1)) &&
        (f->closer = lsa_closer_create(f->ledger, attn_layers ? attn_layers : 1, f->close_max)) &&
        q35_alloc(&f->bufs, &f->iq, LSA_DIM * F) && q35_alloc(&f->bufs, &f->list, LSA_READ_MAX * 4) &&
        q35_alloc(&f->bufs, &f->list_n, 4) &&
@@ -128,7 +168,7 @@ bool q35_forward_lsa(Q35Forward *f, const char *maps, float yarn, char err[OSMOS
        (f->h_cent = malloc((uint64_t)f->close_max * LSA_BUCKETS * LSA_DIM * F)) &&
        (f->h_mem = malloc((uint64_t)f->close_max * LSA_BUCKETS * LSA_CAP * 4));
   if (!ok)
-    return q35_lsa_rollback(f, bufs_was, bytes_was), osmos_fail(err, "out of memory (the read's scratch)");
+    return q35_lsa_rollback(f, bufs_was, bytes_was, kv_bytes_was), osmos_fail(err, "out of memory (the read's scratch)");
   f->rope = new_rope;
   f->lsa = seen > 0;
   return true;
@@ -153,7 +193,7 @@ static bool head_q8(Q35Forward *f, char *err)
 
 Q35Forward *q35_forward_create(const Q35Weights *w, uint32_t max_tokens, uint32_t max_ctx, char err[OSMOS_ERR])
 {
-  const Q35Options o = {max_tokens, max_ctx, 0, NULL};
+  const Q35Options o = {.max_tokens = max_tokens, .max_ctx = max_ctx};
   return q35_forward_create_with(w, &o, err);
 }
 
@@ -191,7 +231,8 @@ Q35Forward *q35_forward_create_with(const Q35Weights *w, const Q35Options *o, ch
                            .unit = 128,
                            .apart = true,
                            .max_tokens = max_tokens,
-                           .max_keys = max_ctx};
+                           .max_keys = max_ctx,
+                           .page_size = KV_PAGE_TOKENS};
   const uint64_t scratch = attn_core_scratch(&ad);
   const GpuWant want[] = {
       {&f->h, n * D * F},       {&f->xn, n * D * F},  {&f->out, n * D * F},     {&f->qkv, n * ch * F},
@@ -207,6 +248,7 @@ Q35Forward *q35_forward_create_with(const Q35Weights *w, const Q35Options *o, ch
   bool ok = q4x_rope((uint32_t)g->rope_dim, (uint32_t)g->rope_dim / 2, g->rope_base, g->native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope) && upload(f, err);
   ok = ok && (gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
               osmos_fail(err, "GPU memory refused (a step's buffers)"));
+  ok = ok && q35_kv_pool_make(f, o->kv_tokens, err);
   ok = ok && (f->attn = attn_core_create(&ad, f->fa, scratch, err)) != NULL;
   f->head_type = w->output->type;
   ok = ok && head_q8(f, err) && q35_pinned(&f->bufs, &f->pin_overflow, 4) && !(*f->pin_overflow = 0) &&
@@ -216,4 +258,14 @@ Q35Forward *q35_forward_create_with(const Q35Weights *w, const Q35Options *o, ch
   if (!ok)
     return q35_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   return f;
+}
+
+uint64_t q35_forward_kv_bytes(const Q35Forward *f) { return f ? f->kv_bytes : 0; }
+uint32_t q35_forward_kv_pages(const Q35Forward *f) { return f && f->kv_pool ? kv_pool_total(f->kv_pool) : 0; }
+uint32_t q35_forward_kv_used(const Q35Forward *f) { return f && f->kv_pool ? kv_pool_used(f->kv_pool) : 0; }
+bool q35_forward_kv_full(const Q35Forward *f) { return f ? f->kv_full : false; }
+void q35_forward_kv_shuffle(Q35Forward *f, uint64_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, seed);
 }
