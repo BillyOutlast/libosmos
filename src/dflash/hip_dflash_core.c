@@ -188,7 +188,7 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
     const int32_t *ids = d->pin_idx + (uint64_t)kept * K;
     const float *val = d->pin_val + (uint64_t)kept * K;
     if (d->pin_path[kept] < 0)
-      return osmos_fail(err, "the selector's pick not one of its candidates"), -1;
+      break; /* selector saw NaN or no valid candidate: drop this suffix (0 drafts if kept == 0) */
     uint32_t c = 0;
     while (c < K && ids[c] != d->pin_path[kept])
       c++;

@@ -237,6 +237,24 @@ static bool view(Npu* n, const void* w, uint64_t bytes, xrt::bo& out) {
   return dev_view(n, w, bytes, out);
 }
 
+// best-effort bounded drain after an error: skip runs already in a terminal state, never re-wait a run that already
+// threw, and cap total wait so a wedged NPU context cannot hang npu_submit / npu_wait forever
+static void drain_runs(Npu* n, size_t from) {
+  const double deadline = now_us() + 1e6;  // 1 s total budget (healthy NPU parts finish in < 1 ms each)
+  for (size_t i = from; i < n->runs.size(); i++) {
+    try {
+      const ert_cmd_state st = n->runs[i].state();
+      if (st != ERT_CMD_STATE_NEW && st != ERT_CMD_STATE_QUEUED && st != ERT_CMD_STATE_SUBMITTED &&
+          st != ERT_CMD_STATE_RUNNING)
+        continue;
+      const double left_ms = (deadline - now_us()) * 1e-3;
+      if (left_ms < 1.0) break;
+      if (n->runs[i].wait((unsigned int) left_ms) == ERT_CMD_STATE_TIMEOUT) break;
+    } catch (...) {
+    }
+  }
+}
+
 extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, const void* const* w0,
                            const void* const* w1, uint64_t w_bytes, void* const* c0, void* const* c1,
                            char err[OSMOS_ERR]) {
@@ -268,12 +286,7 @@ extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts,
     n->inflight_parts = parts;
     n->inflight_t0 = t0;
   } catch (const std::exception& e) {
-    for (xrt::run& r : n->runs) {
-      try {
-        (void) r.wait();
-      } catch (...) {
-      }
-    }
+    drain_runs(n, 0);
     n->runs.clear(), n->prep.clear();
     return say(err, "a launch", e.what()), false;
   }
@@ -283,16 +296,17 @@ extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts,
 extern "C" bool npu_wait(Npu* n, char err[OSMOS_ERR]) {
   if (!n || !n->inflight) return true;
   bool ok = true;
+  size_t i = 0;
   try {
-    for (xrt::run& r : n->runs)
-      if (r.wait() != ERT_CMD_STATE_COMPLETED) ok = false;
-  } catch (const std::exception& e) {
-    for (xrt::run& r : n->runs) {
-      try {
-        (void) r.wait();
-      } catch (...) {
+    for (; i < n->runs.size(); i++) {
+      if (n->runs[i].wait() != ERT_CMD_STATE_COMPLETED) {
+        ok = false;
+        drain_runs(n, i + 1);
+        break;
       }
     }
+  } catch (const std::exception& e) {
+    drain_runs(n, i + 1);
     n->runs.clear(), n->prep.clear(), n->inflight = false;
     return say(err, "wait", e.what()), false;
   }

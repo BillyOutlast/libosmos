@@ -7752,7 +7752,7 @@ Five workstreams with zero output-bit regressions: (1) 13 correctness & `SCOPE.m
 
 #### Part 1: Correctness & `SCOPE.md` hardening (13 fixes)
 1. **DS4 NPU reverse-order teardown (`src/ds4/hip_ds4_make.c`):** moved `fwd_npu_destroy(f)` ahead of `host_slots_destroy(f->hs)` / `f->hs_stream` so registered host/GPU buffers outlive XRT handles per `SCOPE.md`.
-2. **XRT exception drain (`src/npu/npu_xrt.cpp`):** guarded `say()` against `NULL` `err` and drained remaining in-flight `xrt::run` handles inside `npu_wait()`'s catch block before clearing `n->runs` / `n->prep`.
+2. **XRT error drain (`src/npu/npu_xrt.cpp`):** guarded `say()` against `NULL` `err` and added a bounded 1 s `drain_runs()` helper (skipping terminal runs and stopping on `ERT_CMD_STATE_TIMEOUT`) for remaining in-flight `xrt::run` handles on `npu_wait()` / `npu_submit()` errors so a wedged NPU context cannot hang teardown.
 3. **Safetensors underflow & LFM3 LSA loading (`src/model/safetensors.c`, `src/lfm3/hip_lfm3_make.c`):** guarded `g->sizes[0] < 8` before `g->sizes[0] - 8`, made `err` clearing NULL-safe, and replaced `lsa_load()`'s hand-rolled safetensors JSON reader with `st_create()` (`tests/test_safetensors.c`, `tests/gpu/test_lfm3_forward_gpu.hip`).
 4. **NULL-safe `err` in text parsers (`src/text/json.c`, `src/text/chat_ink2.c`):** guarded `osmos_clear(err)` and `(err && err[0])` (`tests/test_json.c`).
 5. **Q4x & Q35 token bounds (`src/q4x/hip_q4x_step.c`, `src/q35/hip_q35_step.c`):** validated every token in `[0, n_vocab)` before GPU embedding gather.
