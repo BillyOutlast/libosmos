@@ -75,6 +75,7 @@ struct Npu {
   std::vector<Prepared> prep;             // kept alive across async submit .. wait
   std::vector<xrt::run> runs;
   bool inflight = false;
+  bool wedged = false;  // a run outlived the error drain: its buffers kept (never freed) and no submit after
   uint32_t inflight_parts = 0;
   double inflight_t0 = 0.0;
   NpuStats st{};
@@ -167,10 +168,13 @@ extern "C" bool npu_has(const Npu* n, NpuKind kind, uint32_t qtype) { return n &
 
 extern "C" void npu_close(Npu* n) {
   if (!n) return;
+  // a wedged context's runs may still DMA into the arena, the imported GPU buffers and the weights' pages: leak it
+  // all (the dma-bufs held open keep the pages from reuse) rather than free memory the NPU could still write
   if (n->inflight) {
     char ignore[OSMOS_ERR] = "";
     (void) npu_wait(n, ignore);
   }
+  if (n->wedged) return;
   n->runs.clear(), n->prep.clear();
   for (int k = 0; k < NPU_KINDS; k++) n->a_sub[k].clear();
   n->regions.clear(), n->kern.clear();
@@ -237,28 +241,42 @@ static bool view(Npu* n, const void* w, uint64_t bytes, xrt::bo& out) {
   return dev_view(n, w, bytes, out);
 }
 
-// best-effort bounded drain after an error: skip runs already in a terminal state, never re-wait a run that already
-// threw, and cap total wait so a wedged NPU context cannot hang npu_submit / npu_wait forever
-static void drain_runs(Npu* n, size_t from) {
+// bounded drain after an error: skip runs already in a terminal state and cap the total wait so a wedged NPU context
+// cannot hang npu_submit / npu_wait forever. false: a run may still be in flight (its state unknown or not terminal)
+static bool drain_runs(Npu* n, size_t from) {
   const double deadline = now_us() + 1e6;  // 1 s total budget (healthy NPU parts finish in < 1 ms each)
   for (size_t i = from; i < n->runs.size(); i++) {
     try {
       const ert_cmd_state st = n->runs[i].state();
-      if (st != ERT_CMD_STATE_NEW && st != ERT_CMD_STATE_QUEUED && st != ERT_CMD_STATE_SUBMITTED &&
-          st != ERT_CMD_STATE_RUNNING)
-        continue;
+      if (st != ERT_CMD_STATE_QUEUED && st != ERT_CMD_STATE_SUBMITTED && st != ERT_CMD_STATE_RUNNING)
+        continue;  // (terminal, or NEW: never submitted, so nothing of it can still write)
       const double left_ms = (deadline - now_us()) * 1e-3;
-      if (left_ms < 1.0) break;
-      if (n->runs[i].wait((unsigned int) left_ms) == ERT_CMD_STATE_TIMEOUT) break;
+      if (left_ms < 1.0) return false;
+      const ert_cmd_state end = n->runs[i].wait((unsigned int) left_ms);
+      if (end == ERT_CMD_STATE_TIMEOUT || end == ERT_CMD_STATE_QUEUED || end == ERT_CMD_STATE_SUBMITTED ||
+          end == ERT_CMD_STATE_RUNNING)
+        return false;
     } catch (...) {
+      return false;
     }
   }
+  return true;
+}
+
+// after an error: drained, the runs and their buffers released; not, the context wedged (all of it kept for good)
+static void end_runs(Npu* n, size_t from) {
+  if (drain_runs(n, from))
+    n->runs.clear(), n->prep.clear();
+  else
+    n->wedged = true;
+  n->inflight = false;
 }
 
 extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts, const void* const* w0,
                            const void* const* w1, uint64_t w_bytes, void* const* c0, void* const* c1,
                            char err[OSMOS_ERR]) {
   if (!n) return say(err, "no handle", nullptr), false;
+  if (n->wedged) return say(err, "a run outlived its error drain (the NPU context wedged)", nullptr), false;
   if (n->inflight) return say(err, "already in flight (call npu_wait first)", nullptr), false;
   if (parts > n->max_parts) return say(err, "more parts than its buffers", nullptr), false;
   Kern* kn = kern(n, kind, qtype);
@@ -286,8 +304,7 @@ extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts,
     n->inflight_parts = parts;
     n->inflight_t0 = t0;
   } catch (const std::exception& e) {
-    drain_runs(n, 0);
-    n->runs.clear(), n->prep.clear();
+    end_runs(n, 0);
     return say(err, "a launch", e.what()), false;
   }
   return true;
@@ -301,19 +318,20 @@ extern "C" bool npu_wait(Npu* n, char err[OSMOS_ERR]) {
     for (; i < n->runs.size(); i++) {
       if (n->runs[i].wait() != ERT_CMD_STATE_COMPLETED) {
         ok = false;
-        drain_runs(n, i + 1);
         break;
       }
     }
   } catch (const std::exception& e) {
-    drain_runs(n, i + 1);
-    n->runs.clear(), n->prep.clear(), n->inflight = false;
+    end_runs(n, i);  // (the run that threw included: its state() says whether it is still going)
     return say(err, "wait", e.what()), false;
+  }
+  if (!ok) {
+    end_runs(n, i);
+    return say(err, "a launch did not complete", nullptr), false;
   }
   const uint32_t parts = n->inflight_parts;
   const double dt = now_us() - n->inflight_t0;
   n->runs.clear(), n->prep.clear(), n->inflight = false;
-  if (!ok) return say(err, "a launch did not complete", nullptr), false;
   n->st.calls++, n->st.parts += parts, n->st.wait_us += dt;
   return true;
 }

@@ -77,7 +77,9 @@ void *npu_a(const Npu *n); /* the parts' A streams (device memory; npu_pack_a's 
 /* parts launches of the kind's qtype kernel - part p's weights w0[p] (gate, or the down) and w1[p] (up; unread by the
    down), w_bytes each, in a region; its A the p-th of the kind's size; its rows (NPU_TOKENS of them, row-major, FF wide
    for gate and up, D for the down) written at c0[p] (gate's, or the down's) and c1[p] (up's; the down: unread), each
-   in an output. npu_submit starts them without waiting; npu_wait blocks until all complete; npu_run is submit + wait */
+   in an output. npu_submit starts them without waiting; npu_wait blocks until all complete; npu_run is submit + wait.
+   a failed launch or wait drains the rest for at most 1 s; a run still going after that wedges the context: every
+   later submit refused, and npu_close then leaks its buffers (the NPU may still write them) rather than free them */
 bool npu_submit(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
                 uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR]);
 bool npu_wait(Npu *n, char err[OSMOS_ERR]);
