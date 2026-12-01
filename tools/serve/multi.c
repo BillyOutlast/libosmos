@@ -31,18 +31,34 @@ static void queue_turn(Multi *m)
     context_destroy(ctx);
 }
 
+void lane_tok(const Multi *m, const Lane *ln, int32_t tok)
+{
+  if (m->framed)
+    out("T %lld %d\n", ln->g.rid, tok);
+  else
+    out("T %d\n", tok);
+}
+
 void lane_finish(Multi *m, Lane *ln, const char *why)
 {
-  out("DONE %lld %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->g.rid, ln->produced, ln->g.n, ln->t1 - ln->t0,
-      ln->st == ANSWERING ? now_ms() - ln->t1 : 0.0, why, ln->accepted, ln->drafted, ln->reused);
+  const double prompt_ms = ln->st == ANSWERING ? ln->t1 - ln->t0 : now_ms() - ln->t0;
+  const double decode_ms = ln->st == ANSWERING ? now_ms() - ln->t1 : 0.0;
+  if (m->framed)
+    out("DONE %lld %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->g.rid, ln->produced, ln->g.n, prompt_ms, decode_ms,
+        why, ln->accepted, ln->drafted, ln->reused);
+  else
+    out("DONE %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->produced, ln->g.n, prompt_ms, decode_ms, why,
+        ln->accepted, ln->drafted, ln->reused);
   free(ln->g.ids);
   ln->g.ids = NULL, ln->st = IDLE;
-  (void)m;
 }
 
 void lane_fail(Multi *m, Lane *ln)
 {
-  out("ERR %lld %s\n", ln->g.rid, ln->c.err);
+  if (m->framed)
+    out("ERR %lld %s\n", ln->g.rid, ln->c.err);
+  else
+    out("ERR %s\n", ln->c.err);
   free(ln->g.ids);
   ln->g.ids = NULL, ln->st = IDLE;
   conv_failed(&ln->c, m->sv);
@@ -118,8 +134,8 @@ static bool waiting_rid(const Multi *m, long long rid)
 }
 
 /* STOP: a reading lane's state is not kept (its prompt's end past it: back to its furthest point, conv_cancel_read),
-   an answering one's is (to its last fed) */
-static void stop(Multi *m, bool all, long long rid)
+   an answering one's is (to its last fed); drop_wait also cancels queued waiting requests */
+static void stop(Multi *m, bool all, long long rid, bool drop_wait)
 {
   for (int i = 0; i < m->n; i++)
   {
@@ -130,10 +146,13 @@ static void stop(Multi *m, bool all, long long rid)
       conv_cancel_read(&ln->c, m->sv);
     lane_finish(m, ln, "cancel");
   }
-  for (int k = 0; k < m->nwait;)
+  for (int k = 0; drop_wait && k < m->nwait;)
     if (all || m->wait[k].rid == rid)
     {
-      out("DONE %lld 0 %u 0.0 0.0 cancel 0 0 0 0 0\n", m->wait[k].rid, m->wait[k].n);
+      if (m->framed)
+        out("DONE %lld 0 %u 0.0 0.0 cancel 0 0 0 0 0\n", m->wait[k].rid, m->wait[k].n);
+      else
+        out("DONE 0 %u 0.0 0.0 cancel 0 0 0 0 0\n", m->wait[k].n);
       free(m->wait[k].ids);
       memmove(m->wait + k, m->wait + k + 1, (size_t)(--m->nwait - k) * sizeof *m->wait);
     }
@@ -150,14 +169,17 @@ static void gen(Multi *m, char *line)
     out("ERR %s\n", why);
     return;
   }
-  const char *bad = !g.has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
+  const char *bad = m->framed && !g.has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
                     : g.spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
                     : g.n >= m->sv->max_ctx ? "a prompt past the context"
-                    : lane_of(m, g.rid) || waiting_rid(m, g.rid) ? "a rid already running"
-                                        : NULL;
+                    : m->framed && (lane_of(m, g.rid) || waiting_rid(m, g.rid)) ? "a rid already running"
+                                                                                 : NULL;
   if (bad)
   {
-    out("ERR %lld %s\n", g.rid, bad);
+    if (m->framed)
+      out("ERR %lld %s\n", g.rid, bad);
+    else
+      out("ERR %s\n", bad);
     free(g.ids);
     return;
   }
@@ -165,11 +187,25 @@ static void gen(Multi *m, char *line)
   const int i = pick_lane(m, &g);
   if (i >= 0)
     admit(m, i, &g);
-  else if (m->nwait < m->capwait || (m->wait = realloc(m->wait, (size_t)(m->capwait = m->capwait ? 2 * m->capwait : 16) *
-                                                                    sizeof *m->wait)))
-    m->wait[m->nwait++] = g;
   else
-    out("ERR %lld out of memory\n", g.rid), free(g.ids);
+  {
+    if (m->nwait == m->capwait)
+    {
+      const int ncap = m->capwait ? 2 * m->capwait : 16;
+      Gen *nw = realloc(m->wait, (size_t)ncap * sizeof *m->wait);
+      if (!nw)
+      {
+        if (m->framed)
+          out("ERR %lld out of memory\n", g.rid);
+        else
+          out("ERR out of memory\n");
+        free(g.ids);
+        return;
+      }
+      m->wait = nw, m->capwait = ncap;
+    }
+    m->wait[m->nwait++] = g;
+  }
 }
 
 static void on_line(void *scope)
@@ -180,16 +216,18 @@ static void on_line(void *scope)
   free(ev);
   if (!strcmp(line, "QUIT"))
   {
-    stop(m, true, 0);
+    stop(m, true, 0, true);
     engine_stop(m->evt);
   }
   else if (!strcmp(line, "STOP"))
-    stop(m, true, 0);
+    stop(m, true, 0, m->framed);
   else if (!strncmp(line, "STOP ", 5))
   {
     long long rid = 0;
-    if (gen_rid(line + 5, &rid)) /* (whole: "STOP 7x" refused, not 7) */
-      stop(m, false, rid);
+    if (!m->framed)
+      stop(m, true, 0, false);
+    else if (gen_rid(line + 5, &rid)) /* (whole: "STOP 7x" refused, not 7) */
+      stop(m, false, rid, true);
     else
       out("ERR STOP's rid not a whole number (%.24s)\n", line + 5);
   }
@@ -224,8 +262,12 @@ static void piece(Multi *m)
     return;
   }
   const double ms = now_ms() - ln->t0;
-  out("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c.held.n, n, ms, (ln->c.held.n - ln->reused) / (ms / 1e3),
-      ln->reused, ln->c.via ? ln->c.via : "none");
+  if (m->framed)
+    out("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c.held.n, n, ms, (ln->c.held.n - ln->reused) / (ms / 1e3),
+        ln->reused, ln->c.via ? ln->c.via : "none");
+  else
+    out("PP %u %u %.1f %.1f %u %s\n", ln->c.held.n, n, ms, (ln->c.held.n - ln->reused) / (ms / 1e3), ln->reused,
+        ln->c.via ? ln->c.via : "none");
   if (ln->c.held.n < n)
     return;
   if (!server_picks(sv, &ln->g.samp, row, 1, (uint64_t)ln->c.held.n, &ln->t, ln->c.err) ||
@@ -295,18 +337,27 @@ static void *reader(void *arg)
   return NULL;
 }
 
-int serve_multi(Server *sv, Conv *lanes, int n)
+int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
 {
-  Multi m = {sv, calloc((size_t)n, sizeof(Lane)), n, engine_create(NULL, NULL, 0), NULL, 0, 0, false, false, 0, 0};
+  Multi m = {sv, calloc((size_t)n, sizeof(Lane)), n, framed, engine_create(NULL, NULL, 0), NULL, 0, 0, false, false, 0, 0};
   if (!m.lane || !m.evt || (uint32_t)n > sv->round_tokens)
+  {
+    engine_destroy(m.evt), free(m.lane);
     return fprintf(stderr, "osmos-serve: the lanes could not be made (at most %u: a round's tokens)\n",
                    sv->round_tokens), 2;
+  }
   for (int i = 0; i < n; i++)
     m.lane[i].c = lanes[i];
-  out("READY %u stop multi=%d\n", sv->max_ctx, n);
+  if (framed)
+    out("READY %u stop multi=%d\n", sv->max_ctx, n);
+  else
+    out("READY %u stop\n", sv->max_ctx);
   pthread_t th;
   if (pthread_create(&th, NULL, reader, &m) != 0)
+  {
+    engine_destroy(m.evt), free(m.lane);
     return fprintf(stderr, "osmos-serve: the reader could not start\n"), 2;
+  }
   engine_run(m.evt);
   pthread_join(th, NULL); /* (it ends after the QUIT it read, or stdin's end it posted as one) */
   for (int i = 0; i < n; i++)

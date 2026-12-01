@@ -217,7 +217,7 @@ bool q35_seq_load_from(Q35Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, q35_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
     return refuse(s, err, bad);
-  if ((uint64_t)h.closed * LSA_WINDOW > (uint64_t)h.pos) /* (checked before its parts are sized from it) */
+  if ((!s->f->lsa && h.closed) || (uint64_t)h.closed * LSA_WINDOW > (uint64_t)h.pos) /* (checked before its parts are sized from it) */
     return refuse(s, err, "a state whose closed blocks are past its position");
   StatePart p[MAX_PARTS];
   s->cur = 0; /* the parts' DeltaNet slots: 0 */

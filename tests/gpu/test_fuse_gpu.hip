@@ -445,8 +445,7 @@ static void ink2_fused() {
           hipMalloc(&xb, xl * 2) == hipSuccess && hipMalloc(&oa, 4) == hipSuccess && hipMalloc(&ob, 4) == hipSuccess);
     CHECK(hipMemset(xa, 0xA5, xl * 2) == hipSuccess && hipMemset(xb, 0x5A, xl * 2) == hipSuccess &&
           hipMemset(oa, 0, 4) == hipSuccess && hipMemset(ob, 0, 4) == hipSuccess);
-    Ink2LoopCtrlPart lc[kP];
-    OpsCtrl oc[kP];
+    OpsCtrl lc[kP], oc[kP];
     OpsRmsPart pa[kP], pb[kP];
     for (uint32_t p = 0; p < kP; p++) {
       const size_t off = (size_t) p * n * kC, xoff = (size_t) p * n16 * kC;

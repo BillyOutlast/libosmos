@@ -33,3 +33,6 @@ bool meta_ints(GgufMeta *m, const char *key, size_t min, size_t cap, int64_t *ou
 /* a list of layers, each below n_layers and once, as flags (count: how many, or NULL) */
 bool meta_layers(GgufMeta *m, const char *key, int n_layers, bool *set, int *count);
 bool meta_flags(GgufMeta *m, const char *key, size_t n, bool *out); /* an array of exactly n bools */
+/* verify tensor dims (exact, or >= at min_dim_idx), qtype/path, and byte size; false with err on mismatch */
+bool gguf_check_tensor(const GgufTensor *t, const char *name, const uint64_t *want_dims, int n_dims, int min_dim_idx,
+                       const char *min_dim_err, uint32_t path, uint64_t types_mask, char *err);

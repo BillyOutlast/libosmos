@@ -186,10 +186,10 @@ bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const 
   *ok = *ok && mm_batch(ink2_type(gf[0]), G, pg, 6, n, f->st);
   if (out)
   {
-    Ink2LoopCtrlPart lc[3];
+    OpsCtrl lc[3];
     for (int c = 0; c < 3; c++)
-      lc[c] = (Ink2LoopCtrlPart){x[c], m + c * nC, f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C,
-                                 f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C, out + c * nC};
+      lc[c] = (OpsCtrl){x[c], m + c * nC, f->cgain3 + (uint64_t)c * MM_BATCH_TOKENS * C,
+                        f->cforget3 + (uint64_t)c * MM_BATCH_TOKENS * C, out + c * nC};
     *ok = *ok && ink2_loop_ctrl_many(lc, 3, nC, f->st);
   }
   return true;

@@ -254,6 +254,9 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
   if (kept > f->logit_rows)
     return osmos_fail(err, "a step's kept rows past the logits' (Q35Options' logit_rows)");
   const Q35Geometry *g = &f->w->geo;
+  for (uint32_t i = 0; i < n; i++)
+    if (tokens[i] < 0 || tokens[i] >= g->n_vocab)
+      return osmos_fail(err, "a token outside the vocabulary");
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
   bool ok = hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&

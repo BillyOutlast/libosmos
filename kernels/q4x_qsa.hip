@@ -51,11 +51,10 @@ __global__ __launch_bounds__(kDim) void ix_q_kernel(const float* x, uint32_t hea
   q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) blockIdx.y), rope);
 }
 
-// a block a pooled block j0 + blockIdx.x: its members summed in order, times 1 / ratio, normed and rotated at its first
-__global__ __launch_bounds__(kDim) void ix_pool_kernel(const float* raw, int32_t pos0, uint32_t ratio,
-                                                       const float* ring, uint32_t ring_rows, uint32_t j0,
-                                                       Q4xRope rope, const float* w, float eps, float* pooled) {
-  const uint32_t j = j0 + blockIdx.x, d = threadIdx.x;
+// a block a pooled block j: its members summed in order, times 1 / ratio, normed and rotated at its first
+__device__ inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0, uint32_t ratio, const float* ring,
+                                    uint32_t ring_rows, const Q4xRope& rope, const float* w, float eps, float* pooled) {
+  const uint32_t d = threadIdx.x;
   float sum = 0.0f;
   for (uint32_t m = 0; m < ratio; m++) {
     const int32_t p = (int32_t) (ratio * j + m);
@@ -63,6 +62,12 @@ __global__ __launch_bounds__(kDim) void ix_pool_kernel(const float* raw, int32_t
   }
   const float mean = sum * (1.0f / (float) ratio);
   pooled[(uint64_t) j * kDim + d] = norm_rope(mean, w, eps, (float) (ratio * j), rope);
+}
+
+__global__ __launch_bounds__(kDim) void ix_pool_kernel(const float* raw, int32_t pos0, uint32_t ratio,
+                                                       const float* ring, uint32_t ring_rows, uint32_t j0,
+                                                       Q4xRope rope, const float* w, float eps, float* pooled) {
+  ix_pool_body(j0 + blockIdx.x, raw, pos0, ratio, ring, ring_rows, rope, w, eps, pooled);
 }
 
 // a block a step's token t0 + blockIdx.x: its raw key into the ring
@@ -109,15 +114,7 @@ __global__ __launch_bounds__(kDim) void ix_pool_runs_kernel(IxPoolBatch<N> b, ui
   const uint32_t j0 = (uint32_t) run.pos0 / ratio, j1 = ((uint32_t) run.pos0 + run.n_tok) / ratio;
   const uint32_t j = j0 + blockIdx.x;
   if (j >= j1) return;
-  const uint32_t d = threadIdx.x;
-  float sum = 0.0f;
-  for (uint32_t m = 0; m < ratio; m++) {
-    const int32_t p = (int32_t) (ratio * j + m);
-    sum += p < run.pos0 ? run.ring[(uint64_t) (p % ring_rows) * kDim + d]
-                        : run.raw[(uint64_t) (p - run.pos0) * kDim + d];
-  }
-  const float mean = sum * (1.0f / (float) ratio);
-  run.pooled[(uint64_t) j * kDim + d] = norm_rope(mean, w, eps, (float) (ratio * j), rope);
+  ix_pool_body(j, run.raw, run.pos0, ratio, run.ring, ring_rows, rope, w, eps, run.pooled);
 }
 
 template <uint32_t N>
@@ -226,11 +223,10 @@ bool g_score_naive = false;  // (tests, qxbench: ix_score_kernel itself - q4x_ix
 // a (token, key) folding the heads in order, s += relu(dot) / sqrt(kDim): ix_score_kernel's bits, all 256 threads busy
 // (that tile's at one token 16 of them)
 constexpr uint32_t kOneTok = 8, kOB = 256 / kMaxHeads;
-__global__ __launch_bounds__(256) void ix_score_small_kernel(const float* q, const float* pooled, uint32_t m,
-                                                             uint32_t heads, int32_t p0, uint32_t ratio,
-                                                             uint32_t stride, float* score) {
+__device__ inline void ix_score_small_body(const float* q, const float* pooled, uint32_t m, uint32_t heads, int32_t p0,
+                                           uint32_t ratio, uint32_t nv_last, uint32_t stride, float* score) {
   __shared__ float qs[kOneTok * kMaxHeads * kDim], ks[kOB][kDim + 1], dd[kOneTok][kMaxHeads][kOB];
-  const uint32_t tb = blockIdx.x * kOB, nv_last = (uint32_t) (p0 + (int32_t) m) / ratio;
+  const uint32_t tb = blockIdx.x * kOB;
   if (tb >= nv_last) return;
   const uint32_t qw = heads * kDim;
   for (uint32_t i = threadIdx.x; i < m * qw; i += 256) qs[i] = q[i];
@@ -257,12 +253,18 @@ __global__ __launch_bounds__(256) void ix_score_small_kernel(const float* q, con
   }
 }
 
+__global__ __launch_bounds__(256) void ix_score_small_kernel(const float* q, const float* pooled, uint32_t m,
+                                                             uint32_t heads, int32_t p0, uint32_t ratio,
+                                                             uint32_t stride, float* score) {
+  const uint32_t nv_last = (uint32_t) (p0 + (int32_t) m) / ratio;
+  ix_score_small_body(q, pooled, m, heads, p0, ratio, nv_last, stride, score);
+}
+
 // a block a token: with more visible blocks than `blocks`, its top `blocks` by score (non-negative floats ordered as
 // their bits; the lower block among equals) written in block order - sel::select_core, DeepSeek's selection
-__global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_kernel(const float* score, int32_t p0, uint32_t ratio,
-                                                                      uint32_t blocks, uint32_t stride, int32_t* out,
-                                                                      int32_t* npick) {
-  const uint32_t t = blockIdx.x, nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
+__device__ inline void ix_pick_body(const float* score, int32_t p0, uint32_t ratio, uint32_t blocks, uint32_t stride,
+                                    uint32_t t, int32_t* out, int32_t* npick) {
+  const uint32_t nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
   if (nv <= blocks) {
     if (threadIdx.x == 0) npick[t] = (int32_t) nv;
     return;
@@ -271,6 +273,12 @@ __global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_kernel(const floa
   int32_t* row = out + (uint64_t) t * blocks;
   sel::select_core(nv, blocks, [&](uint32_t j) { return key[j]; }, [&](uint32_t j, uint32_t slot) { row[slot] = (int32_t) j; });
   if (threadIdx.x == 0) npick[t] = (int32_t) blocks;
+}
+
+__global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_kernel(const float* score, int32_t p0, uint32_t ratio,
+                                                                      uint32_t blocks, uint32_t stride, int32_t* out,
+                                                                      int32_t* npick) {
+  ix_pick_body(score, p0, ratio, blocks, stride, blockIdx.x, out, npick);
 }
 
 // a small step's pick on many blocks: each of sel::kChunks chunks' top `blocks` (ix_chunk_kernel), then the
@@ -312,52 +320,19 @@ __global__ __launch_bounds__(sel::kSelectThreads) void ix_merge_kernel(int32_t p
 template <uint32_t N>
 __global__ __launch_bounds__(256) void ix_score_small_runs_kernel(IxPickBatch<N> b, uint32_t heads, uint32_t ratio,
                                                                   uint32_t blocks, float* scratch) {
-  __shared__ float qs[kOneTok * kMaxHeads * kDim], ks[kOB][kDim + 1], dd[kOneTok][kMaxHeads][kOB];
   const IxPickItem& item = b.r[blockIdx.y];
-  const uint32_t m = item.r.n_tok, nv_last = item.nv_last, tb = blockIdx.x * kOB;
-  if (nv_last <= blocks || tb >= nv_last) return;
-  const uint32_t qw = heads * kDim;
-  for (uint32_t i = threadIdx.x; i < m * qw; i += 256) qs[i] = item.r.q[i];
-  for (uint32_t i = threadIdx.x; i < kOB * kDim; i += 256) {
-    const uint32_t r = i / kDim, d = i % kDim;
-    ks[r][d] = tb + r < nv_last ? item.r.pooled[(uint64_t) (tb + r) * kDim + d] : 0.0f;
-  }
-  __syncthreads();
-  const uint32_t jl = threadIdx.x % kOB, h = threadIdx.x / kOB;
-  if (h < heads)
-    for (uint32_t t = 0; t < m; t++) {
-      float dot = 0.0f;
-      for (int d = 0; d < kDim; d++) dot += qs[t * qw + h * kDim + d] * ks[jl][d];
-      dd[t][h][jl] = dot;
-    }
-  __syncthreads();
-  const float scale = 1.0f / sqrtf((float) kDim);
-  float* score = scratch + item.score_off;
-  for (uint32_t i = threadIdx.x; i < m * kOB; i += 256) {
-    const uint32_t t = i / kOB, l = i % kOB, j = tb + l;
-    if (j >= (uint32_t) (item.r.pos0 + (int32_t) t + 1) / ratio) continue;
-    float s = 0.0f;
-    for (uint32_t x = 0; x < heads; x++) s += fmaxf(dd[t][x][l], 0.0f) * scale;
-    score[(uint64_t) t * nv_last + j] = s;
-  }
+  if (item.nv_last <= blocks) return;
+  ix_score_small_body(item.r.q, item.r.pooled, item.r.n_tok, heads, item.r.pos0, ratio, item.nv_last, item.nv_last,
+                      scratch + item.score_off);
 }
 
 template <uint32_t N>
 __global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_runs_kernel(IxPickBatch<N> b, uint32_t ratio,
                                                                            uint32_t blocks, const float* scratch) {
   const IxPickItem& item = b.r[blockIdx.y];
-  const uint32_t t = blockIdx.x;
-  if (t >= item.r.n_tok) return;
-  const uint32_t nv = (uint32_t) (item.r.pos0 + (int32_t) t + 1) / ratio;
-  if (nv <= blocks) {
-    if (threadIdx.x == 0) item.r.npick[t] = (int32_t) nv;
-    return;
-  }
-  const uint32_t* key = (const uint32_t*) (scratch + item.score_off + (uint64_t) t * item.nv_last);
-  int32_t* row = item.r.sel + (uint64_t) t * blocks;
-  sel::select_core(nv, blocks, [&](uint32_t j) { return key[j]; },
-                   [&](uint32_t j, uint32_t slot) { row[slot] = (int32_t) j; });
-  if (threadIdx.x == 0) item.r.npick[t] = (int32_t) blocks;
+  if (blockIdx.x >= item.r.n_tok) return;
+  ix_pick_body(scratch + item.score_off, item.r.pos0, ratio, blocks, item.nv_last, blockIdx.x, item.r.sel,
+               item.r.npick);
 }
 
 template <uint32_t N>

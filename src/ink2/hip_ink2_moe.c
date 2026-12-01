@@ -10,24 +10,21 @@
 #include <time.h>
 #include <unistd.h>
 #include "ink2_impl.h"
-#include "osmos/gpu/mv.h"
-#include "osmos/gpu/q8.h"
-#include "osmos/gpu/route.h"
-#include "osmos/model/tensor.h"
+#include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
-#include "osmos/gpu/mm.h"
-#include "osmos/gpu/route.h"
-#include "osmos/gpu/q8.h"
-#include "osmos/mem/experts.h"
-#include "osmos/model/moe_route.h"
-#include "osmos/gpu/mv.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/q8.h"
 #include "osmos/gpu/quant.h"
-#include "osmos/run/gpu.h"
+#include "osmos/gpu/route.h"
 #include "osmos/mem/arena.h"
-#include "osmos/err.h"
+#include "osmos/mem/experts.h"
+#include "osmos/model/moe_route.h"
+#include "osmos/model/tensor.h"
+#include "osmos/run/gpu.h"
 
 uint32_t ink2_type(const GgufTensor *t) { return t->type == QUANT_Q5_K ? QUANT_Q5_KR : t->type; }
 
@@ -76,25 +73,6 @@ bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const flo
   *ready = n <= f->x16_rows && ink2_mm_takes(f, ink2_type(t), (uint32_t)t->dims[1], (uint32_t)t->dims[0]);
   return *ready ? ops_rms_x16(x, C, C, w, eps, n, y, C, f->x16, f->overflow, f->st)
                 : ops_rms(x, C, C, w, eps, n, y, C, f->st);
-}
-
-/* one role's experts (their entries in ascending count): a launch a run of the same column tiles (mm_col_tiles), so
-   a one-tile expert is not run in a hot one's many-tile kernel (hip_ds4_ffn.c's group). each expert's rows its own: the
-   launches' order changes no bit */
-static bool group(uint32_t type, const void *const *dtab, const int32_t *cnt, const int32_t *dcnt, uint32_t ne,
-                  uint32_t rows, uint32_t cols, const void *x16, const uint32_t *dxo, float *y, const uint32_t *dyo,
-                  uint32_t ys, void *st)
-{
-  bool ok = true;
-  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
-  {
-    const uint32_t ct = mm_col_tiles(type, (uint32_t)cnt[a]);
-    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)cnt[z]) == ct;)
-      z++;
-    ok = mm_group(type, dtab + a, dcnt + a, z - a, (uint32_t)cnt[z - 1], rows, cols, x16, dxo + a, cols, y, dyo + a,
-                  ys, st);
-  }
-  return ok;
 }
 
 /* the routed experts of layer l for the run's n tokens: each distinct pick held (its read begun), then read once for
@@ -164,15 +142,8 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
     if (k == 2)
       ok = ink2_swiglu_x16(f->eg, f->eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, f->t_hidx, bd.slots,
                            f->xe16, f->overflow, f->st);
-    /* run r's experts more than MM_TILE << (r - 1) tokens each (its bound the pairs'): none in a step of fewer
-       tokens (a token picks an expert once): not launched empty */
-    for (int r = 0; ok && r < Q4X_TILE_RUNS; r++)
-      if (bd.count[r] && (r == 0 || n > (uint32_t)MM_TILE << (r - 1)))
-      {
-        const uint32_t at = bd.first[r];
-        ok = mm_group(t[k]->type, et.ptr[k] + at, f->t_cnt + at, bd.count[r], MM_TILE << r, rows[k], cols[k],
-                      f->xe16, xo[k] + at, cols[k], y[k], yo[k] + at, rows[k], f->st);
-      }
+    ok = ok && mm_group_tile_runs(t[k]->type, et.ptr[k], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, rows[k],
+                                  cols[k], f->xe16, xo[k], y[k], yo[k], f->st);
   }
   f->m_a = f->t_a, f->m_row = f->t_where;
   return ok || osmos_fail(err, "a GPU call failed (the experts, their tables on the GPU)");
@@ -394,11 +365,11 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
   const bool ok =
       hipMemcpyAsync(f->m_dev, f->m_host, st.used, hipMemcpyHostToDevice, f->st) == hipSuccess &&
       mm_x16_rows(f->xn, C, dgidx, slots, C, f->xe16, f->overflow, f->st) &&
-      group(L->exp_gate->type, dg, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eg, dyg, F, f->st) &&
-      group(L->exp_up->type, du, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eu, dyg, F, f->st) &&
+      mm_group_runs(L->exp_gate->type, dg, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eg, dyg, F, f->st) &&
+      mm_group_runs(L->exp_up->type, du, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eu, dyg, F, f->st) &&
       ink2_swiglu_x16(f->eg, f->eu, dsg, dsu, F, g->gate_softcap, g->up_softcap, dhidx, slots, f->xe16,
                       f->overflow, f->st) &&
-      group(L->exp_down->type, dd, cnt, dcnt, ne, C, F, f->xe16, dxd, f->ed, dyd, C, f->st);
+      mm_group_runs(L->exp_down->type, dd, cnt, dcnt, ne, C, F, f->xe16, dxd, f->ed, dyd, C, f->st);
   f->m_a = da, f->m_row = drow;
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the experts)");

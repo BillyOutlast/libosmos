@@ -6,6 +6,7 @@
 #include "osmos/ink2/weights.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/qtype.h"
+#include "../model/gguf_meta.h"
 #include "osmos/err.h"
 
 /* a role's types: a mask of the table's ids (qtype.h), or any type its path reads */
@@ -222,23 +223,12 @@ static const GgufTensor *claim(const Gguf *model, bool *taken, const Ink2Geometr
   if (!t)
     return osmos_fail(err, "%s: %s", name, "missing"), NULL;
   const Dim *dims = r->as[g->keys].dims;
+  uint64_t want[GGUF_MAX_DIMS];
   int n = 0;
-  while (n < GGUF_MAX_DIMS && dims[n] != D_NONE)
-    n++;
-  if (t->n_dims != (uint32_t)n)
-    return osmos_fail(err, "%s: %s", name, "of another number of dims"), NULL;
-  uint64_t values = 1;
-  for (int i = 0; i < n; i++)
-  {
-    if (t->dims[i] != dim(g, dims[i]))
-      return osmos_fail(err, "%s: %s", name, "of another shape"), NULL;
-    values *= t->dims[i];
-  }
-  const uint32_t paths = qtype_paths(t->type);
-  if (r->path == RAW ? !(t->type < 32 && (r->types >> t->type & 1)) : (paths & r->path) != r->path)
-    return osmos_fail(err, "%s: %s", name, "a type its reader does not take"), NULL;
-  if (t->bytes != gguf_bytes(t->type, values))
-    return osmos_fail(err, "%s: %s", name, "its bytes not its type's for its shape"), NULL;
+  for (; n < GGUF_MAX_DIMS && dims[n] != D_NONE; n++)
+    want[n] = dim(g, dims[n]);
+  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, r->types, err))
+    return NULL;
   taken[t - model->tensors] = true;
   return t;
 }

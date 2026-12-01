@@ -24,7 +24,11 @@ static bool build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const 
     return false;
   for (int i = 0; i < lanes; i++)
     if (!conv_create(&conv[i], sv))
-      return osmos_fail(err, "%s", conv[i].err), false;
+    {
+      osmos_fail(err, "%s", conv[i].err);
+      serve_unbuild(sv, conv, lanes);
+      return false;
+    }
   return true;
 }
 

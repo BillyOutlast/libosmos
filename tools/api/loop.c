@@ -124,7 +124,10 @@ static void text_turn(const Json *ms, size_t i, TextTurn *t)
   }
 }
 
-static bool buf_same(const JsonBuf *a, const JsonBuf *b) { return a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n)); }
+static bool buf_same(const JsonBuf *a, const JsonBuf *b)
+{
+  return !a->oom && !b->oom && a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n));
+}
 static bool turn_oom(const TextTurn *t) { return t->text.oom || t->calls.oom || t->results.oom; }
 static void turn_free(TextTurn *t) { free(t->text.p), free(t->calls.p), free(t->results.p); }
 
@@ -226,8 +229,7 @@ static unsigned unchanged_run(const Json *ms)
         want = id, wres = res, run = 1;
         continue;
       }
-      const bool same = r && id.n == want.n && !memcmp(id.p, want.p, id.n) && res.n == wres.n &&
-                        !memcmp(res.p, wres.p, res.n);
+      const bool same = r && buf_same(&id, &want) && buf_same(&res, &wres);
       free(id.p), free(res.p);
       if (same)
         run++;
@@ -278,9 +280,11 @@ void loop_read(const Json *ms, Loop *l)
   }
   for (unsigned a = 0; a < k; a++)
   {
+    if (id[a].oom)
+      continue;
     unsigned same = 0;
     for (unsigned b = 0; b < k; b++)
-      same += id[a].n == id[b].n && !memcmp(id[a].p, id[b].p, id[a].n);
+      same += buf_same(&id[a], &id[b]);
     if (same > l->repeat_count)
       l->repeat_count = same, snprintf(l->repeat_name, sizeof l->repeat_name, "%s", names[a] ? names[a] : "");
   }

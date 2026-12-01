@@ -121,7 +121,7 @@ static void test_npu_driver_and_kernels(const char* dir) {
   // Allocate weights in 2 MiB THP HostSlots (same path as real expert cache)
   const uint64_t hs_bytes = 8ull << 20;
   HostSlots* hs = host_slots_create(l, hs_bytes, true, err);
-  CHECK(hs && npu_region(n, host_slots_base(hs), host_slots_bytes(hs), err));
+  CHECK(hs);
   uint8_t* hbase = (uint8_t*) host_slots_base(hs);
   uint8_t* w_g = hbase;
   uint8_t* w_u = hbase + ((w_gu_bytes + 4095) & ~4095ull);
@@ -143,6 +143,9 @@ static void test_npu_driver_and_kernels(const char* dir) {
     std::memcpy(w_d + off, &d16, 2);
     for (uint32_t j = 2; j < qi_dn->bytes; j++) w_d[off + j] = (uint8_t) (nxt() >> 24);
   }
+  // Register host region after CPU weight writes so npu_region flushes dirty CPU cachelines
+  // (production HostSlots are populated via O_DIRECT DMA, which bypasses CPU caches)
+  CHECK(npu_region(n, host_slots_base(hs), host_slots_bytes(hs), err));
 
   // Device buffers for inputs and outputs
   float *dx_gu = nullptr, *dx_dn = nullptr, *dc0 = nullptr, *dc1 = nullptr, *d_ref = nullptr;

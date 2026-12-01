@@ -8,8 +8,9 @@
 #include <string.h>
 
 #include "ds4_impl.h"
-#include "osmos/model/qtype.h"
 #include "osmos/err.h"
+#include "osmos/mem/npu_chunk.h"
+#include "osmos/model/qtype.h"
 
 #define DS4_NPU_MAX_BATCH 192u
 #define DS4_NPU_MAX_TAILS 64u
@@ -20,7 +21,9 @@ static void npu_free(Forward *f)
   if (f->npu_packed)
     hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
   if (f->npu_gpu_done)
-    hipEventDestroy(f->npu_gpu_done), hipEventDestroy(f->npu_resumed), f->npu_gpu_done = f->npu_resumed = NULL;
+    hipEventDestroy(f->npu_gpu_done), f->npu_gpu_done = NULL;
+  if (f->npu_resumed)
+    hipEventDestroy(f->npu_resumed), f->npu_resumed = NULL;
   if (f->npu_tok)
     ledger_host_free(f->ledger, f->npu_tok);
   if (f->npu_tails)
@@ -139,18 +142,7 @@ uint32_t fwd_npu_pick(const Forward *f, const uint32_t *expert, const int32_t *c
 /* how many parts starting at `off` fit into one NPU launch chunk (bounded by npu_max and npu_tail_cap) */
 static uint32_t ds4_chunk_len(const Forward *f, uint32_t off, uint32_t parts)
 {
-  uint32_t n = 0, tails = 0;
-  while (off + n < parts && n < f->npu_max)
-  {
-    if (f->npu_valid[off + n] < NPU_TOKENS)
-    {
-      if (tails >= f->npu_tail_cap)
-        break;
-      tails++;
-    }
-    n++;
-  }
-  return n;
+  return npu_chunk_from_valid(f->npu_valid, off, parts, f->npu_max, f->npu_tail_cap);
 }
 
 static bool pack_chunk(Forward *f, NpuKind kind, uint32_t off, uint32_t n)
@@ -226,19 +218,8 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
       float *dst0 = gu ? f->b.ga + (uint64_t)f->npu_row[idx] * g->expert_ff
                        : f->b.ye + (uint64_t)f->npu_row[idx] * g->n_embd;
       float *dst1 = gu ? f->b.upr + (uint64_t)f->npu_row[idx] * g->expert_ff : NULL;
-      if (valid == NPU_TOKENS)
-      {
-        f->npu_c0[p] = dst0;
-        f->npu_c1[p] = gu ? dst1 : dst0;
-      }
-      else
-      {
-        float *s0 = f->npu_tail_c0 + (uint64_t)n_tails * NPU_TOKENS * cols;
-        float *s1 = gu ? f->npu_tail_c1 + (uint64_t)n_tails * NPU_TOKENS * cols : NULL;
-        f->npu_c0[p] = s0;
-        f->npu_c1[p] = gu ? s1 : s0;
-        f->npu_tails[n_tails++] = (NpuTailCopy){s0, s1, dst0, dst1, valid};
-      }
+      npu_stage_output(gu, valid, cols, dst0, dst1, f->npu_tail_c0, f->npu_tail_c1, f->npu_tails, &n_tails,
+                       &f->npu_c0[p], &f->npu_c1[p]);
     }
     if (!npu_run(f->npu, kind, qt, chunk, f->npu_wg + off, f->npu_wu + off, w_bytes, f->npu_c0, f->npu_c1, nerr))
       return osmos_fail(err, "%s", nerr);

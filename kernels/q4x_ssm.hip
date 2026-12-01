@@ -21,10 +21,8 @@ constexpr uint32_t kMaxHist = (kMaxTaps - 1) * kMaxTaps; /* a conv state's rows 
 
 
 // x' = hist (h = (taps - 1) dil rows) then x: token t's taps x'[t + k dil], the oldest first
-__global__ void conv_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t dil, const float* w,
-                            const float* hist, float* y) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  if (i >= (uint64_t) n_tok * ch) return;
+__device__ inline void conv_elem(uint64_t i, const float* x, uint32_t ch, uint32_t taps, uint32_t dil, const float* w,
+                                 const float* hist, float* y) {
   const uint32_t c = (uint32_t) (i % ch), t = (uint32_t) (i / ch), h = (taps - 1) * dil;
   float sum = 0;
   for (uint32_t k = 0; k < taps; k++) {
@@ -35,15 +33,20 @@ __global__ void conv_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_
   y[i] = silu(sum);
 }
 
+__global__ void conv_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t dil, const float* w,
+                            const float* hist, float* y) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) n_tok * ch) return;
+  conv_elem(i, x, ch, taps, dil, w, hist, y);
+}
+
 // conv_kernel's for TAPS taps, dilation 1 (DeltaNet's): a thread a channel over kConvRun consecutive tokens, x' read
 // once into a window of registers (not taps loads a token) and the channel's weights once - each token's sum the
 // same products in the same order, so conv_kernel's bits
 constexpr uint32_t kConvRun = 8;
 template <int TAPS>
-__global__ void conv_run_kernel(const float* x, uint32_t n_tok, uint32_t ch, const float* w, const float* hist,
-                                float* y) {
-  const uint32_t c = blockIdx.x * kThreads + threadIdx.x, t0 = blockIdx.y * kConvRun;
-  if (c >= ch) return;
+__device__ inline void conv_run_body(uint32_t c, uint32_t t0, const float* x, uint32_t n_tok, uint32_t ch,
+                                     const float* w, const float* hist, float* y) {
   constexpr uint32_t h = TAPS - 1;
   float wk[TAPS], win[kConvRun + h];
 #pragma unroll
@@ -63,12 +66,18 @@ __global__ void conv_run_kernel(const float* x, uint32_t n_tok, uint32_t ch, con
   }
 }
 
+template <int TAPS>
+__global__ void conv_run_kernel(const float* x, uint32_t n_tok, uint32_t ch, const float* w, const float* hist,
+                                float* y) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x, t0 = blockIdx.y * kConvRun;
+  if (c >= ch) return;
+  conv_run_body<TAPS>(c, t0, x, n_tok, ch, w, hist, y);
+}
+
 // after each of the step's last `keep` tokens, the last h of x' up to it into its ring slot, a channel a thread: the
 // slot read (cur) first, whole, into registers - a later token's slot may be it
-__global__ void conv_hist_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t h, float* ring, uint32_t slots,
-                                 uint32_t cur, uint32_t keep) {
-  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
-  if (c >= ch) return;
+__device__ inline void conv_hist_body(uint32_t c, const float* x, uint32_t n_tok, uint32_t ch, uint32_t h, float* ring,
+                                      uint32_t slots, uint32_t cur, uint32_t keep) {
   const uint64_t slot = (uint64_t) h * ch;
   float old[kMaxHist];
   for (uint32_t k = 0; k < h; k++) old[k] = ring[cur * slot + (uint64_t) k * ch + c];
@@ -77,6 +86,13 @@ __global__ void conv_hist_kernel(const float* x, uint32_t n_tok, uint32_t ch, ui
       const uint32_t at = t + 1 + k;  // in x', the token's last h
       ring[(cur + 1 + t) % slots * slot + (uint64_t) k * ch + c] = at < h ? old[at] : x[(uint64_t) (at - h) * ch + c];
     }
+}
+
+__global__ void conv_hist_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t h, float* ring, uint32_t slots,
+                                 uint32_t cur, uint32_t keep) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= ch) return;
+  conv_hist_body(c, x, n_tok, ch, h, ring, slots, cur, keep);
 }
 
 template <uint32_t N>
@@ -113,23 +129,7 @@ __global__ void conv_run_runs_kernel(ConvBatch<N> b, uint32_t ch, const float* w
   const Q4xConvRun& run = b.r[blockIdx.z];
   if (c >= ch || t0 >= run.n_tok) return;
   constexpr uint32_t h = TAPS - 1;
-  const float* hist = run.ring + (uint64_t) run.cur * h * ch;
-  float wk[TAPS], win[kConvRun + h];
-#pragma unroll
-  for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) c * TAPS + k];
-#pragma unroll
-  for (uint32_t i = 0; i < kConvRun + h; i++) {
-    const uint32_t at = t0 + i;
-    win[i] = at < h ? hist[(uint64_t) at * ch + c] : at - h < run.n_tok ? run.x[(uint64_t) (at - h) * ch + c] : 0.0f;
-  }
-#pragma unroll
-  for (uint32_t r = 0; r < kConvRun; r++) {
-    if (t0 + r >= run.n_tok) break;
-    float sum = 0;
-#pragma unroll
-    for (int k = 0; k < TAPS; k++) sum += win[r + k] * wk[k];
-    run.y[(uint64_t) (t0 + r) * ch + c] = silu(sum);
-  }
+  conv_run_body<TAPS>(c, t0, run.x, run.n_tok, ch, w, run.ring + (uint64_t) run.cur * h * ch, run.y);
 }
 
 template <uint32_t N>
@@ -137,15 +137,8 @@ __global__ void conv_runs_kernel(ConvBatch<N> b, uint32_t ch, uint32_t taps, uin
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   const Q4xConvRun& run = b.r[blockIdx.y];
   if (i >= (uint64_t) run.n_tok * ch) return;
-  const uint32_t c = (uint32_t) (i % ch), t = (uint32_t) (i / ch), h = (taps - 1) * dil;
-  const float* hist = run.ring + (uint64_t) run.cur * h * ch;
-  float sum = 0;
-  for (uint32_t k = 0; k < taps; k++) {
-    const uint32_t at = t + k * dil;
-    const float v = at < h ? hist[(uint64_t) at * ch + c] : run.x[(uint64_t) (at - h) * ch + c];
-    sum += v * w[(uint64_t) c * taps + k];
-  }
-  run.y[i] = silu(sum);
+  const uint32_t h = (taps - 1) * dil;
+  conv_elem(i, run.x, ch, taps, dil, w, run.ring + (uint64_t) run.cur * h * ch, run.y);
 }
 
 template <uint32_t N>
@@ -154,15 +147,7 @@ __global__ void conv_hist_runs_kernel(ConvBatch<N> b, uint32_t ch, uint32_t h, u
   if (c >= ch) return;
   const Q4xConvRun& run = b.r[blockIdx.y];
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  const uint64_t slot = (uint64_t) h * ch;
-  float old[kMaxHist];
-  for (uint32_t k = 0; k < h; k++) old[k] = run.ring[run.cur * slot + (uint64_t) k * ch + c];
-  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
-    for (uint32_t k = 0; k < h; k++) {
-      const uint32_t at = t + 1 + k;
-      run.ring[(run.cur + 1 + t) % slots * slot + (uint64_t) k * ch + c] =
-          at < h ? old[at] : run.x[(uint64_t) (at - h) * ch + c];
-    }
+  conv_hist_body(c, run.x, run.n_tok, ch, h, run.ring, slots, run.cur, keep);
 }
 
 __global__ void gates_kernel(const float* alpha, const float* beta, const float* dt, const float* a, uint32_t n_tok,
@@ -177,14 +162,18 @@ __global__ void gates_kernel(const float* alpha, const float* beta, const float*
 
 // a block a (q or k head, token): its l2 norm (block_sum's tree), then x r / sqrt(dim) into qk - the expressions the
 // delta rule used inline, in their order: the same bits, out of its serial loop
-__global__ __launch_bounds__(kHead) void qk_norm_kernel(const float* qkv, uint32_t k_heads, uint32_t v_heads, float eps,
-                                                        float* qk) {
+__device__ inline void qk_norm_body(const float* qkv, uint32_t k_heads, uint32_t v_heads, float eps, float* qk) {
   __shared__ float lds[kHead];
   const uint32_t hh = blockIdx.x, t = blockIdx.y, j = threadIdx.x;  // hh: q heads 0 .. k_heads - 1, then k heads
   const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead;
   const float x = qkv[t * ch + (uint64_t) hh * kHead + j];
   const float r = 1.0f / sqrtf(block_sum<kHead>(x * x, lds) / (float) kHead + eps / (float) kHead);
   qk[((uint64_t) t * 2 * k_heads + hh) * kHead + j] = x * r * (1.0f / sqrtf((float) kHead));
+}
+
+__global__ __launch_bounds__(kHead) void qk_norm_kernel(const float* qkv, uint32_t k_heads, uint32_t v_heads, float eps,
+                                                        float* qk) {
+  qk_norm_body(qkv, k_heads, v_heads, eps, qk);
 }
 
 template <uint32_t N>
@@ -195,14 +184,9 @@ struct DeltaBatch {
 template <uint32_t N>
 __global__ __launch_bounds__(kHead) void qk_norm_runs_kernel(DeltaBatch<N> b, uint32_t k_heads, uint32_t v_heads,
                                                              float eps) {
-  __shared__ float lds[kHead];
   const Q4xDeltaRun& run = b.r[blockIdx.z];
-  const uint32_t hh = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
-  if (t >= run.n_tok) return;
-  const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead;
-  const float x = run.qkv[t * ch + (uint64_t) hh * kHead + j];
-  const float r = 1.0f / sqrtf(block_sum<kHead>(x * x, lds) / (float) kHead + eps / (float) kHead);
-  run.qk[((uint64_t) t * 2 * k_heads + hh) * kHead + j] = x * r * (1.0f / sqrtf((float) kHead));
+  if (blockIdx.y >= run.n_tok) return;
+  qk_norm_body(run.qkv, k_heads, v_heads, eps, run.qk);
 }
 
 // value head blockIdx.x, its state's column j two threads, each half its rows (state[h][j][i] = S[i][j], in
@@ -221,10 +205,9 @@ __device__ inline uint32_t qk_at(uint32_t i) { return i + (i >= (uint32_t) kHalf
 // SPLIT blocks a head (blockIdx.y its share of the columns): a column's sums its own, whatever the block - the same
 // bits at any SPLIT; a thread SPLIT of the token's q and k loads into LDS (the block's columns read all its rows)
 template <int SPLIT>
-__global__ __launch_bounds__(2 * kHead / SPLIT) void delta_kernel(const float* qkv, const float* qk, const float* g,
-                                                                  const float* b, uint32_t n_tok, uint32_t k_heads,
-                                                                  uint32_t v_heads, float* ring, uint32_t slots,
-                                                                  uint32_t cur, uint32_t keep, float* out) {
+__device__ inline void delta_body(const float* qkv, const float* qk, const float* g, const float* b, uint32_t n_tok,
+                                  uint32_t k_heads, uint32_t v_heads, float* ring, uint32_t slots, uint32_t cur,
+                                  uint32_t keep, float* out) {
   constexpr uint32_t kCols = kHead / SPLIT, kThreadsHere = 2 * kCols;
   __shared__ float qs[2][kQkLds], ks[2][kQkLds];
   const uint32_t h = blockIdx.x, j = blockIdx.y * kCols + (threadIdx.x >> 1), half = threadIdx.x & 1, kg = h % k_heads;
@@ -278,61 +261,21 @@ __global__ __launch_bounds__(2 * kHead / SPLIT) void delta_kernel(const float* q
   }
 }
 
+template <int SPLIT>
+__global__ __launch_bounds__(2 * kHead / SPLIT) void delta_kernel(const float* qkv, const float* qk, const float* g,
+                                                                  const float* b, uint32_t n_tok, uint32_t k_heads,
+                                                                  uint32_t v_heads, float* ring, uint32_t slots,
+                                                                  uint32_t cur, uint32_t keep, float* out) {
+  delta_body<SPLIT>(qkv, qk, g, b, n_tok, k_heads, v_heads, ring, slots, cur, keep, out);
+}
+
 // batched delta_kernel across N independent runs (blockIdx.z the run): bit-exact with delta_kernel at any SPLIT
 template <int SPLIT, uint32_t N>
 __global__ __launch_bounds__(2 * kHead / SPLIT) void delta_runs_kernel(DeltaBatch<N> db, uint32_t k_heads,
                                                                        uint32_t v_heads, uint32_t slots) {
-  constexpr uint32_t kCols = kHead / SPLIT, kThreadsHere = 2 * kCols;
-  __shared__ float qs[2][kQkLds], ks[2][kQkLds];
   const Q4xDeltaRun& run = db.r[blockIdx.z];
-  const uint32_t n_tok = run.n_tok, cur = run.cur, keep = n_tok < slots ? n_tok : slots;
-  const uint32_t h = blockIdx.x, j = blockIdx.y * kCols + (threadIdx.x >> 1), half = threadIdx.x & 1, kg = h % k_heads;
-  const uint32_t r0 = half * kHalfRows, l0 = qk_at(r0);
-  const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead, qkr = 2ull * k_heads * kHead;
-  const uint64_t slot = (uint64_t) v_heads * kHead * kHead, col = ((uint64_t) h * kHead + j) * kHead + r0;
-  float s[kHalfRows];
-#pragma unroll
-  for (int i = 0; i < kHalfRows; i++) s[i] = run.ring[cur * slot + col + i];
-  const float scale = 1.0f / sqrtf((float) kHead);
-  auto load = [&](uint32_t t, float* x, float* v, float* gg, float* bb) {
-#pragma unroll
-    for (int i = 0; i < SPLIT; i++) {
-      const uint32_t at = threadIdx.x + i * kThreadsHere, r = at >> 1;
-      x[i] = run.qk[t * qkr + (uint64_t) ((at & 1) ? k_heads + kg : kg) * kHead + r];
-    }
-    *v = run.qkv[t * ch + 2ull * k_heads * kHead + (uint64_t) h * kHead + j];
-    *gg = run.g[(uint64_t) t * v_heads + h], *bb = run.b[(uint64_t) t * v_heads + h];
-  };
-  float nx[SPLIT], nv, ng, nb;
-  load(0, nx, &nv, &ng, &nb);
-  for (uint32_t t = 0; t < n_tok; t++) {
-    const int buf = t & 1;
-#pragma unroll
-    for (int i = 0; i < SPLIT; i++) {
-      const uint32_t at = threadIdx.x + i * kThreadsHere;
-      ((at & 1) ? ks : qs)[buf][qk_at(at >> 1)] = nx[i];
-    }
-    const float v = nv, decay = expf(ng), beta = nb;
-    if (t + 1 < n_tok) load(t + 1, nx, &nv, &ng, &nb);
-    __syncthreads();
-    const float *qb = qs[buf] + l0, *kb = ks[buf] + l0;
-    float part = 0;
-#pragma unroll
-    for (int i = 0; i < kHalfRows; i++) s[i] *= decay, part += s[i] * kb[i];
-    const float other = __shfl_xor(part, 1);
-    const float dot = half ? other + part : part + other;
-    const float delta = (v - dot) * beta;
-    float po = 0;
-#pragma unroll
-    for (int i = 0; i < kHalfRows; i++) s[i] += kb[i] * delta, po += s[i] * qb[i];
-    const float oo = __shfl_xor(po, 1);
-    if (!half) run.out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
-    if (t >= n_tok - keep) {
-      float* to = run.ring + (cur + 1 + t) % slots * slot + col;
-#pragma unroll
-      for (int i = 0; i < kHalfRows; i++) to[i] = s[i];
-    }
-  }
+  const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
+  delta_body<SPLIT>(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep, run.out);
 }
 
 template <uint32_t N>

@@ -176,7 +176,8 @@ int main() {
     x[37] = INFINITY;
     CHECK(hipMemcpy(dx, x.data(), 400, hipMemcpyHostToDevice) == hipSuccess && draw(dx, 100, 1.0f, 1.0f, 0, 0.5f, dout) == -1);
     CHECK(!ops_sample(nullptr, 100, 1, 1, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 0, 1, 1, 0, 0.5f, dout, nullptr) &&
-          !ops_sample(dx, 100, 0, 1, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, 1, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 0, 1, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, INFINITY, 1, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 0, 0, 0.5f, dout, nullptr) &&
           !ops_sample(dx, 100, 1, 1.5f, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, 1, 1, 0, 1.0f, dout, nullptr) &&
           !ops_sample(dx, 100, 1, 1, 0, -0.1f, dout, nullptr));
     CHECK(hipFree(dx) == hipSuccess);
@@ -285,6 +286,7 @@ int main() {
       CHECK(!ops_sample_batch(dx, n, rows, n - 1, 1.0f, 1.0f, 0, u, dbatch, scr, nullptr));
       CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, ubad, dbatch, scr, nullptr));
       CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, u, dbatch, nullptr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, INFINITY, 1.0f, 0, u, dbatch, scr, nullptr));
       CHECK(hipFree(dx) == hipSuccess);
     }
     CHECK(hipFree(scr) == hipSuccess && hipFree(dbatch) == hipSuccess);

@@ -209,23 +209,8 @@ bool ink2_upload(Ink2Forward *f)
   return ok && up_loop(f);
 }
 
-static bool copy_host(void *dst, const void *src, uint64_t bytes, void *ctx)
-{
-  (void)ctx;
-  memcpy(dst, src, bytes); /* both pools pinned host memory: a promotion is the CPU's copy */
-  return true;
-}
-
 /* the experts as the membrane's units: room's worth warmed, an expert of every layer at a time (expert 0 of each
    layer, then 1, ...); room 0 (or a budget short of the rest) the least: a layer's */
-static const uint64_t *g_rank; /* by_picks's counts (qsort takes no context) */
-static int by_picks(const void *a, const void *b)
-{
-  const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-  const uint64_t px = g_rank[x], py = g_rank[y];
-  return px != py ? (px < py) - (px > py) : (x > y) - (x < y);
-}
-
 bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t *picks, char *err)
 {
   const Ink2Weights *w = f->w;
@@ -235,7 +220,7 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   if (!n)
     return osmos_fail(err, "the experts' tensors not n_experts equal slices");
   PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *warm = malloc(n * sizeof *warm);
+  uint32_t *warm = experts_order(L, E, picks, false);
   bool ok = units && warm && (f->fds = malloc((size_t)m->n_files * sizeof *f->fds));
   for (int i = 0; ok && i < m->n_files; i++)
     f->fds[i] = -1;
@@ -244,15 +229,6 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   if (!ok)
     return free(units), free(warm), osmos_fail(err, "out of memory, or a model file not opened O_DIRECT");
   ok = ink2_weights_experts(w, f->fds, units, n) == n;
-  /* the warm set, the most wanted first: by picks counted on calibration text (most first, then the lower unit), else
-     an expert of every layer at a time (expert 0 of each layer, then 1, ...) */
-  for (size_t u = 0; u < n; u++)
-    warm[u] = picks ? (uint32_t)u : (uint32_t)((u % L) * E + u / L);
-  if (picks)
-  {
-    g_rank = picks;
-    qsort(warm, n, sizeof *warm, by_picks);
-  }
   /* the room, stream and warm set for the budget (experts_plan: the build's whole budget, the rest taken first - its
      fixed bytes, the stream, the slack), then the slots and membrane over them (experts_create) */
   ExpertsPlan plan;
@@ -260,8 +236,8 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   char merr[OSMOS_ERR] = "";
   if (ok && !experts_plan(units, L, E, warm, room, budget, f->fixed_bytes, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, INK2_EXPERT_READERS, copy_host, NULL, 0, true, &ex,
-                            merr))
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, INK2_EXPERT_READERS, experts_host_copy,
+                            NULL, 0, true, &ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)
   {
@@ -287,17 +263,12 @@ bool ink2_whole_tables(Ink2Forward *f, char *err)
   const uint64_t DK = (uint64_t)f->max_tokens * g->n_used; /* a decode's picks at most (the int8 experts' tables) */
   Q4xExpertBounds bd;
   q4x_expert_bounds((uint32_t)P, (uint32_t)E, &bd);
-  const void **tab = malloc(L * 3 * E * sizeof *tab);
+  const void **tab = experts_ready_tab(f->mem, (uint32_t)L, (uint32_t)E, 3);
   float *sc = malloc(L * 3 * E * sizeof *sc);
   bool ok = tab && sc;
   for (uint64_t u = 0; ok && u < L * E; u++)
-  {
-    const void *dev[POOL_PARTS];
-    ok = membrane_ready(f->mem, (uint32_t)u, dev);
-    for (int k = 0; ok && k < 3; k++)
-      tab[((u / E) * 3 + (uint64_t)k) * E + u % E] = dev[k], sc[((u / E) * 3 + (uint64_t)k) * E + u % E] =
-                                                                 f->L[u / E].scale[k][u % E];
-  }
+    for (int k = 0; k < 3; k++)
+      sc[((u / E) * 3 + (uint64_t)k) * E + u % E] = f->L[u / E].scale[k][u % E];
   f->t_entries = bd.entries;
   struct
   {

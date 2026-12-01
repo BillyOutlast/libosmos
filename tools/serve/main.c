@@ -17,7 +17,7 @@
         ERR [<rid>] <reason> / NOTE <text> (before READY, `NOTE reads apart: ...` where the family's prompt and decode
         are two maths: a next turn then reuses its prompt's point, its earlier answer read again)
 
-   one conversation (single.c), or --parallel N at once (multi.c: GEN then needs rid=, every line carries it).
+   one conversation or --parallel N at once (multi.c, round.c: --parallel GEN needs rid=, every line carries it).
    with --dspark a GEN drafts unless it says spec=0 (maya's default: as the engine was started).
    --budget auto (the default) sizes to this machine in whole builds, its first step the last start's budget for the
    same flags, model and version (a hint beside the model, .osmos-fit-<hash>: build.c); --no-fit-hint sizes from cold.
@@ -234,18 +234,29 @@ int main(int argc, char **argv)
     return die(err);
   const OsmosFiles files = {model, opt(argc, argv, "--engram", NULL), opt(argc, argv, "--overlay", NULL),
                             opt(argc, argv, "--lsa", NULL)};
+  int rc = 2;
+  Conv *conv = NULL;
   OsmosModel *m = osmos_open(&files, err);
   if (!m)
-    return die(err);
+  {
+    rc = die(err);
+    goto cleanup;
+  }
   const OsmosFacts fx = osmos_facts(m);
   sv.round_tokens = fx.round_tokens;
   sv.window = fx.seed_window;
   const char *share_arg = opt(argc, argv, "--npu-share", NULL);
   const float npu_share = share_arg ? (float)atof(share_arg) : 0;
   if (share_arg && !(npu_share > 0 && npu_share < 1))
-    return die("--npu-share takes a share between 0 and 1");
+  {
+    rc = die("--npu-share takes a share between 0 and 1");
+    goto cleanup;
+  }
   if (share_arg && !opt(argc, argv, "--npu", NULL))
-    return die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
+  {
+    rc = die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
+    goto cleanup;
+  }
   const OsmosOptions o = {sv.max_ctx,     sv.max_tokens,     (uint64_t)(budget * (double)(1ull << 30)),
                           opt(argc, argv, "--picks", NULL), has(argc, argv, "--no-guess"),
                           opt(argc, argv, "--dspark", NULL), true, sv.ram_kept, has(argc, argv, "--stream-ngram"),
@@ -254,18 +265,27 @@ int main(int argc, char **argv)
                           has(argc, argv, "--no-int8")};
   if (!has(argc, argv, "--no-fit-hint"))
     fit_hint_path(&sv, model, argc, argv);
-  Conv *conv = calloc((size_t)lanes, sizeof *conv);
+  conv = calloc((size_t)lanes, sizeof *conv);
   if (!conv)
-    return die("out of memory");
+  {
+    rc = die("out of memory");
+    goto cleanup;
+  }
   if (!serve_build(&sv, conv, lanes, m, o, err))
-    return die(err);
+  {
+    rc = die(err);
+    goto cleanup;
+  }
   sv.whole = osmos_whole(sv.e);
   sv.round_tokens = osmos_round_tokens(sv.e);
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   if (!has(argc, argv, "--no-slots") && !open_slots(&sv, model, &sf, err))
-    return die(err);
-  const int rc = par ? serve_multi(&sv, conv, lanes) : serve_single(&sv, conv);
+  {
+    rc = die(err);
+    goto cleanup;
+  }
+  rc = serve_multi(&sv, conv, lanes, par != NULL);
   if (sv.slots) /* the end: every conversation set aside, RAM's written to the folder */
   {
     char serr[OSMOS_ERR] = "";
@@ -284,8 +304,9 @@ int main(int argc, char **argv)
             (unsigned long long)st.waits[0], st.wait_ns[0] / 1e6, (unsigned long long)st.waits[1], st.wait_ns[1] / 1e6,
             (unsigned long long)st.streamed, (unsigned long long)st.guessed, (unsigned long long)st.guess_read);
   }
-  serve_unbuild(&sv, conv, lanes);
-  free(conv);
+cleanup:
+  if (conv)
+    serve_unbuild(&sv, conv, lanes), free(conv);
   osmos_close(m);
   answer_rule_destroy(&sv.answer);
   return rc;

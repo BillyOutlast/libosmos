@@ -45,7 +45,7 @@ static bool uint_of(const Json *j, uint64_t *v)
 
 Gguf *st_create(const char *path, char err[OSMOS_ERR])
 {
-  err[0] = 0;
+  osmos_clear(err);
   Gguf *g = calloc(1, sizeof *g);
   if (!g || !(g->paths = calloc(1, sizeof *g->paths)) || !(g->sizes = calloc(1, sizeof *g->sizes)) ||
       !(g->paths[0] = strdup(path)))
@@ -65,7 +65,7 @@ Gguf *st_create(const char *path, char err[OSMOS_ERR])
   }
   for (int i = 7; i >= 0; i--)
     hn = hn << 8 | len8[i];
-  if (hn == 0 || hn > ST_MAX_HEADER || hn > g->sizes[0] - 8)
+  if (g->sizes[0] < 8 || hn == 0 || hn > ST_MAX_HEADER || hn > g->sizes[0] - 8)
   {
     fclose(f);
     return fail(g, err, path, "a header length out of range");

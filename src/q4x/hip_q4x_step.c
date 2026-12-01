@@ -261,6 +261,9 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   if (!n || (uint64_t)row0 + n > f->max_tokens)
     return osmos_fail(err, "a run of no tokens, a sequence twice, of another forward or past its context, or the rows "
                          "past the forward's max_tokens");
+  for (uint32_t i = 0; i < n; i++)
+    if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
+      return osmos_fail(err, "a token outside the vocabulary");
   f->steps++;
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;

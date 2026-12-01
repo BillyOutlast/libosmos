@@ -347,7 +347,7 @@ void api_chat(Api *a, Http *h)
     { /* the turn ended out of the format (a calls block, a special token's text, no </think>): an error, never its
          text as the answer. cut by max_tokens ("length"), its text goes as it is */
       const bool called = s.shape.p && memmem(s.shape.p, s.shape.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
-      snprintf(err, sizeof err, "the model's %s did not parse (%s)", called ? "tool call" : "answer", perr);
+      snprintf(err, sizeof err, "the model's %s did not parse (%.200s)", called ? "tool call" : "answer", perr);
       reply_fail(h, rq.stream, err, &s.text, a->d->eos);
     }
     else if (!m)

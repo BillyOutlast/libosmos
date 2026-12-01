@@ -293,6 +293,7 @@ void forward_destroy(Forward *f)
   fwd_drafter_destroy(f->drafter); /* first: it borrows the forward (its taps, its head) */
   attn_core_destroy(f->latent);
   membrane_destroy(f->mem);
+  fwd_npu_destroy(f); /* before host_slots_destroy: NPU holds registered host/GPU buffers */
   host_slots_destroy(f->hs), host_slots_destroy(f->hs_stream); /* after the membrane: no unit still in them */
   resident_destroy(f->res);
   hip_slots_destroy(f->gpu_slots); /* after the resident set: its memory released through it */
@@ -305,7 +306,6 @@ void forward_destroy(Forward *f)
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
   free(f->picks), free(f->units);
   fwd_cpu_destroy(f);
-  fwd_npu_destroy(f);
   if (f->sub[0].h) /* the first sub-batch's buffers back where they came from: the record frees them */
   {
     const Sub *s = &f->sub[0];

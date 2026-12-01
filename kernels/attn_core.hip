@@ -125,6 +125,30 @@ bool launch(const AttnCore& c, const AttnStep& s, const KV* k, const KV* v, hipS
   // for twice the rows; the tiles a query's keys are cut into are the same in any block, so R changes no bit
   const uint32_t R = G == 3 ? 8u : kFaRowTiles;
   const dim3 grid_fa((n_tok + kFaTile * R - 1) / (kFaTile * R), d.kv_heads);
+  // full-attention long-context prefill: split keys [0, end_keys) (strictly before causal bound and rel-pos extent,
+  // ending on a kFaUnit absolute boundary) into the zero-spill interior pass + tail pass via c.part (0-ULP identical)
+  if constexpr (sizeof(KV) <= 2) {
+    const uint32_t base = n_keys - n_tok;
+    if (!d.window && (G == 3 || G == 6) && base > d.extent) {
+      const uint32_t lim = base - d.extent;
+      const uint64_t abs_end = ((uint64_t) pos0 + lim) / kFaUnit * kFaUnit;
+      const uint32_t end_keys = abs_end > pos0 ? (uint32_t) (abs_end - pos0) : 0;
+      const uint64_t need_gml = (uint64_t) n_tok * d.heads * 2 * sizeof(float);
+      if (end_keys >= kFaUnit && c.part && need_gml <= c.scratch_bytes) {
+#define FA2(g, r)                                                                                                  \
+  if (G == g && R == r) {                                                                                          \
+    fa_interior_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, sink, n_tok, k, v, pos0, end_keys, out, \
+                                                                     c.part);                                      \
+    if (hipGetLastError() != hipSuccess) return false;                                                             \
+    fa_tail_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, gate, n_tok, k, v, n_keys, pos0,       \
+                                                                 end_keys, rel_proj, out, c.part);                 \
+    return hipGetLastError() == hipSuccess;                                                                        \
+  }
+        FA2(3, 8) FA2(6, 4)
+#undef FA2
+      }
+    }
+  }
 #define FA(g, r)                                                                                                 \
   if (G == g && R == r) {                                                                                        \
     fa_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0,    \

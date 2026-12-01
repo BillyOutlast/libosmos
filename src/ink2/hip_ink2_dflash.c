@@ -217,8 +217,7 @@ bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
   if (*f->df_pin_overflow)
     return overflow_reset(&f->df_ovf, NULL), osmos_fail(err, "the drafter's context past f16's range");
-  s->df_lo = from > s->df_pos ? from : from < s->df_lo ? from : s->df_lo;
-  s->df_pos = to;
+  df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
   return true;
 }
 
@@ -236,12 +235,11 @@ int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float con
     return osmos_fail(err, "a token not of the vocabulary"), -1;
   if (s->df_pos != s->pos)
     return osmos_fail(err, "the drafter's context not seeded to the sequence's position"), -1;
-  const int32_t pos0 = s->pos, room = (int32_t)f->max_ctx - 1 - pos0;
-  uint32_t n = (uint32_t)g->block - 1 < max ? (uint32_t)g->block - 1 : max;
-  n = room <= 0 ? 0 : (uint32_t)room < n ? (uint32_t)room : n;
+  const int32_t pos0 = s->pos;
+  const uint32_t n = df_draft_count((uint32_t)g->block, f->max_ctx, pos0, max, UINT32_MAX);
   if (!n)
     return 0;
-  const int32_t lo = pos0 - (int32_t)g->window, ctx_from = lo > s->df_lo ? lo : s->df_lo;
+  const int32_t ctx_from = df_ctx_from(pos0, (uint32_t)g->window, s->df_lo);
   DfCtx ctx = {f, false};
   const DfHost h = make_host(&ctx);
   const DfRings r = make_rings(f, s);

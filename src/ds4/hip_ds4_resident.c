@@ -67,40 +67,6 @@ static bool direct_units(Forward *f, PoolUnit *all)
   return true;
 }
 
-static int rank_cmp(const void *a, const void *b, void *ctx) /* (qsort_r's: a layer's picks its context) */
-{
-  const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-  const uint64_t *picks = ctx, px = picks[x], py = picks[y];
-  return px != py ? (px < py) - (px > py) : (x > y) - (x < y); /* more picks first, then the lower id */
-}
-
-/* the resident experts: a rank at a time, each layer's expert of that rank while the budget holds it - by the
-   picks counted on calibration text (forward_create_ranked's, most first), else by id. so each layer's share is
-   about equal and its most-picked first */
-/* every expert unit, the most wanted first: rank by rank, a layer's at each (its most-picked first with picks: about
-   an equal share of each layer's), the shared plan's order (experts_plan) - NULL, out of memory */
-static uint32_t *expert_order(const Forward *f, const uint64_t *picks)
-{
-  const uint32_t E = (uint32_t)f->g->n_experts, L = (uint32_t)f->n_layers;
-  uint32_t *rank = malloc((size_t)L * E * sizeof *rank), *order = malloc((size_t)L * E * sizeof *order);
-  if (!rank || !order)
-    return free(rank), free(order), NULL;
-  for (uint32_t l = 0; l < L; l++)
-  {
-    uint32_t *o = rank + (size_t)l * E;
-    for (uint32_t e = 0; e < E; e++)
-      o[e] = e;
-    if (picks)
-      qsort_r(o, E, sizeof *o, rank_cmp, (void *)(picks + (size_t)l * E));
-  }
-  size_t n = 0;
-  for (uint32_t r = 0; r < E; r++)
-    for (uint32_t l = 0; l < L; l++)
-      order[n++] = l * E + rank[(size_t)l * E + r];
-  free(rank);
-  return order;
-}
-
 /* a resident Q5_K matrix the matmuls read (all but the embedding's rows, which ops_embed reads a token at a time):
    repacked at load (quant_repack_q5k), its unit the file's bytes and room after them for the larger layout */
 static bool repacks(const Weights *w, const GgufTensor *t, uint32_t *rows, uint32_t *cols)
@@ -226,7 +192,7 @@ static uint64_t built(const Forward *f) { return f->bufs.bytes + resident_bytes(
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
-  uint32_t *order = expert_order(f, picks);
+  uint32_t *order = experts_order((uint32_t)f->n_layers, E, picks, true);
   ExpertsPlan plan = {0};
   const uint64_t fixed = built(f);
   bool ok = order || osmos_fail(err, "out of memory (the experts' order)");

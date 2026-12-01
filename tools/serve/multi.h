@@ -24,6 +24,7 @@ typedef struct Multi
   Server *sv;
   Lane *lane;
   int n;
+  bool framed; /* --parallel N: every GEN needs rid=, every T/PP/DONE/ERR carries it; false: single unframed */
   Engine *evt;
   Gen *wait; /* requests no idle lane could take, in arrival order */
   int nwait, capwait;
@@ -32,6 +33,7 @@ typedef struct Multi
   uint64_t clock;
 } Multi;
 
+void lane_tok(const Multi *m, const Lane *ln, int32_t tok);
 void lane_finish(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
 void round_all(Multi *m);

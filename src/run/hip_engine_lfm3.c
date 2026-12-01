@@ -28,8 +28,7 @@ typedef struct Model
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
-  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   Lfm3Forward *f;
   Gguf *dg;      /* the drafter's file, or NULL */
   Q4xDflash *df; /* its DFlash2, or NULL */
@@ -81,7 +80,6 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
   if (o->drafter)
   {
     if (!(e->dg = gguf_create(o->drafter, err)))

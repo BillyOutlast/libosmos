@@ -15,13 +15,13 @@
 #include "osmos/lfm3/forward.h"
 #include "osmos/npu/npu.h"
 #include "osmos/q4x/dflash.h"
-#include "../q4x/dflash_core.h"
+#include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/overflow.h"
 
 #define F 4ull               /* a float's bytes */
 #define LFM3_CONV_SLOTS (LFM3_MAX_BACK + 1) /* a convolution's states a sequence keeps: the current, and a rollback's */
 
-typedef DfBuf Lfm3DfBuf; /* the drafter's buffers: the DFlash2 core's (src/q4x/dflash_core.h) */
+typedef DfBuf Lfm3DfBuf; /* the drafter's buffers: the DFlash2 core's (osmos/dflash/dflash_core.h) */
 
 struct Lfm3Forward
 {

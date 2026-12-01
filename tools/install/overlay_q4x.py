@@ -11,13 +11,14 @@ import os
 import re
 import struct
 
+from gguf_scan import DEFAULT_ALIGN, GgufScanError, STRING, scan_header
+
 MODES = {0: ("ssm_out", "ffn_down_shexp"), 1: ("ssm_out", "attn_output"), 2: ("ssm_out", "attn_output", "ffn_down_shexp")}
 ARCH = "qwen4exp"
-_ALIGN = 32           # GGUF's default alignment (general.alignment absent)
+_ALIGN = DEFAULT_ALIGN
 _HEAD = 1 << 26       # a header read at most: the patch's 276 tensor infos, a shard's tokenizer (~6 MB)
 _CHUNK = 64 << 20     # a tensor's bytes decoded this many at a time
-_STRING, _ARRAY, _UINT32 = 8, 9, 4
-_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_STRING = STRING
 
 
 class OverlayError(Exception):
@@ -25,63 +26,20 @@ class OverlayError(Exception):
 
 
 def _header(path):
-    """({key: text} of its string values, alignment, data start, {name: (dims, type, offset)}) of a GGUF v3""" 
-    with open(path, "rb") as f:
-        b = f.read(_HEAD)
-    o = 0
+    """({key: text} of its string values, alignment, data start, {name: (dims, type, offset)}) of a GGUF v3"""
+    texts = {}
 
-    def take(fmt):
-        nonlocal o
-        if o + struct.calcsize(fmt) > len(b):
-            raise OverlayError(f"{path}: a header past what this reads, or truncated")
-        v = struct.unpack_from(fmt, b, o)
-        o += struct.calcsize(fmt)
-        return v[0]
+    def on_kv(k, ty, off, b):
+        if ty == _STRING and off + 8 <= len(b):
+            n = struct.unpack_from("<Q", b, off)[0]
+            if off + 8 + n <= len(b):
+                texts[k] = b[off + 8:off + 8 + n].decode("utf-8", "replace")
 
-    def text():
-        nonlocal o
-        n = take("<Q")
-        if o + n > len(b):
-            raise OverlayError(f"{path}: a string past the header")
-        t = b[o:o + n].decode("utf-8", "replace")
-        o += n
-        return t
-
-    def skip(ty):
-        nonlocal o
-        if ty == _STRING:
-            text()
-        elif ty == _ARRAY:
-            sub, n = take("<I"), take("<Q")
-            if sub in _FIXED:
-                o += _FIXED[sub] * n
-            else:
-                for _ in range(n):
-                    skip(sub)
-        elif ty in _FIXED:
-            o += _FIXED[ty]
-        else:
-            raise OverlayError(f"{path}: a value of type {ty}")
-
-    if b[:4] != b"GGUF" or struct.unpack_from("<I", b, 4)[0] != 3:
-        raise OverlayError(f"{path}: not a GGUF v3")
-    o = 8
-    n_t, n_kv = take("<Q"), take("<Q")
-    texts, align = {}, _ALIGN
-    for _ in range(n_kv):
-        k, ty = text(), take("<I")
-        if ty == _STRING:
-            texts[k] = text()
-        elif k == "general.alignment" and ty == _UINT32:
-            align = take("<I")
-        else:
-            skip(ty)
-    tensors = {}
-    for _ in range(n_t):
-        name, nd = text(), take("<I")
-        dims = [take("<Q") for _ in range(nd)]
-        tensors[name] = (dims, take("<I"), take("<Q"))
-    return texts, align, o + (-o % align), tensors
+    try:
+        align, data_start, tensors = scan_header(path, max_head=_HEAD, need_tensors=True, on_kv=on_kv)
+    except GgufScanError as e:
+        raise OverlayError(str(e)) from None
+    return texts, align, data_start, tensors
 
 
 def _sizes(tensors, start, path):

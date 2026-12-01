@@ -15,6 +15,7 @@
 #include "../../tools/bench/attn_core_call.h"
 
 extern "C" {
+#include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 }
 
@@ -199,11 +200,11 @@ static void softcap() {
   std::vector<float> want(n);
   for (uint32_t i = 0; i < n; i++) want[i] = cap * std::tanh(x[i] / cap);
   float* dx = dev_of(x);
-  CHECK(q4x_df_softcap(dx, n, cap, nullptr));
+  CHECK(ops_softcap(dx, n, cap, nullptr));
   const std::vector<float> got = host_of(dx, n);
   const double e = max_rel(got, want);
   CHECK(e < 1e-6);
-  CHECK(!q4x_df_softcap(dx, n, 0.0f, nullptr) && !q4x_df_softcap(dx, n, -1.0f, nullptr));
+  CHECK(!ops_softcap(dx, n, 0.0f, nullptr) && !ops_softcap(dx, n, -1.0f, nullptr));
   std::printf("  softcap: %u values cap=%.1f max rel error %.2e; non-positive refused\n", n, cap, e);
   hipFree(dx);
 }
@@ -240,17 +241,17 @@ static void select() {
   float *dv = dev_of(val), *dh = dev_of(hp);
   int32_t *di = dev_of(idx), *dpath;
   CHECK(hipMalloc(&dpath, rows * 4) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
   const std::vector<int32_t> got = host_of(dpath, rows);
   CHECK(std::memcmp(got.data(), want.data(), rows * 4) == 0);
-  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 30.0f, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, anchor, 30.0f, dpath, nullptr));
   const std::vector<int32_t> got_cap = host_of(dpath, rows);
   CHECK(std::memcmp(got_cap.data(), want_cap.data(), rows * 4) == 0);
   // the score's val counted: candidate 5 lifted past every rank sum, its token each row's pick
   std::vector<float> lift = val;
   for (uint32_t j = 0; j < rows; j++) lift[j * k + 5] += 1000.0f;
   CHECK(hipMemcpy(dv, lift.data(), lift.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
   const std::vector<int32_t> lifted = host_of(dpath, rows);
   for (uint32_t j = 0; j < rows; j++) CHECK(lifted[j] == idx[j * k + 5]);
   // a tie: candidates 3 and 9 of row 0 the same val and the same successor row (so the same score), both lifted
@@ -260,10 +261,29 @@ static void select() {
   lift = val, lift[3] = lift[9] = 1000.0f;
   CHECK(hipMemcpy(dv, lift.data(), lift.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
         hipMemcpy(dsc, tied.data(), tied.size(), hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(q4x_df_select(dv, di, 1, k, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
+  CHECK(q4x_df_select(dv, di, 1, k, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
   CHECK(host_of(dpath, 1)[0] == idx[3]);
-  CHECK(!q4x_df_select(dv, di, rows, Q4X_DF_TOPK + 1, dh, rank, dpd, dsc, anchor, 0.0f, dpath, nullptr));
-  CHECK(!q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, anchor, -1.0f, dpath, nullptr));
+  // out-of-range ids (e.g. INT32_MAX from an all-NaN topk row) and NaN scores never index pred/succ OOB: skipped, or -1
+  std::vector<int32_t> bad_idx(rows * k, INT32_MAX);
+  bad_idx[0] = -5, bad_idx[2] = idx[2];
+  std::vector<float> bad_val(rows * k, 1.0f);
+  bad_val[2] = 5.0f;
+  CHECK(hipMemcpy(di, bad_idx.data(), bad_idx.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dv, bad_val.data(), bad_val.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(q4x_df_select(dv, di, 2, k, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
+  const std::vector<int32_t> bad_got = host_of(dpath, 2);
+  CHECK(bad_got[0] == idx[2] && bad_got[1] == -1);
+  // NaN val on all candidates of row 0: emits -1 across the chain
+  std::fill(bad_val.begin(), bad_val.end(), NAN);
+  CHECK(hipMemcpy(di, idx.data(), idx.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dv, bad_val.data(), bad_val.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(q4x_df_select(dv, di, 2, k, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
+  const std::vector<int32_t> nan_got = host_of(dpath, 2);
+  CHECK(nan_got[0] == -1 && nan_got[1] == -1);
+  CHECK(!q4x_df_select(dv, di, rows, Q4X_DF_TOPK + 1, dh, rank, dpd, dsc, vocab, anchor, 0.0f, dpath, nullptr));
+  CHECK(!q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, anchor, -1.0f, dpath, nullptr));
+  CHECK(!q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, 0, anchor, 0.0f, dpath, nullptr));
+  CHECK(!q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, (int32_t) vocab, 0.0f, dpath, nullptr));
   std::printf("  select: the greedy path through %u rows of %u candidates the reference's (%d %d %d ..; post_softcap 30 ok); its val"
               " counted; a tie the lower candidate\n", rows, k, got[0], got[1], got[2]);
   hipFree(dpd), hipFree(dsc), hipFree(dv), hipFree(dh), hipFree(di), hipFree(dpath);

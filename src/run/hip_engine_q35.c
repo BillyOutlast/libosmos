@@ -25,7 +25,6 @@ typedef struct Model
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
   Q35Forward *f;
 } Eng;
 
@@ -72,7 +71,6 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
   const uint32_t steps = osmos_step_tokens(o, Q35_STEP_TOKENS);
   const Q35Options qo = {steps, o->max_ctx, Q35_LOGIT_ROWS, ledger};
   if (!(e->f = q35_forward_create_with(m->w, &qo, err)))

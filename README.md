@@ -5,7 +5,7 @@ An inference engine for five mixture-of-experts models and one small long-contex
 
 - **DeepSeek-V4.1-Flash** (~768B, ~250 GB quantized): experts streamed from the SSD as it runs, 1M context.
 - **Qwen3.8-Flash-Next** (~177B, 512 experts): resident in GPU memory on 128 GB (or streamed on less), 512K context.
-- **Inkling-2-Small** (Thinking Machines; 384 experts/layer, 158 GB): ~84 GB resident beside SSD-streamed experts, 256K context.
+- **Inkling-2-Small** (Thinking Machines; 384 experts/layer, 158 GB): ~84 GB resident beside SSD-streamed experts, 512K context.
 - **Hy4-flash** (Tencent; 220B, ~11B active, AngelSlim Q3_K): backbone resident, 63 GB Engram on SSD, DFly2 drafter, 1M context.
 - **Inkling-2-Mini** (Thinking Machines; 26B, middle layers looped 3×): NVFP4 / MXFP8 / BF16 (19.6 GB resident), 1M context.
 - **osmos1.7b** (LFM3-1.7B, 1.85 GB Q8_0): latent sparse attention (~4,600 keys/token at any length), 256K context.
@@ -50,7 +50,7 @@ fills orphaned tool calls). Override context with `--ctx` (`512k`, `1m`, ...).
 | `osmos-evo-1017` | 147 GB (UD-IQ1_M + 34 GB delta + 23 GB patch) + 203 GB Engram | 1M | **default DeepSeek**: halfway from IQ1_M to IQ2_XXS quality, faster than either |
 | `ud-iq1_s` / `ud-iq1_m` / `ud-iq2_xxs` | 122 / 140 / 165 GB + 203 GB Engram | 1M | stock unsloth DeepSeek quants (speed -> closest to BF16) |
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen, fully resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
-| `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 256K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head) |
+| `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 512K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head, Q8 KV) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
 | `inkling-2-mini` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | Inkling-2-Mini as released: fast prompts, 1M context, most room to spare |
 | `inkling-2-mini-liberated` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`), native NVFP4 / MXFP8 weights, 1M context |
@@ -153,6 +153,19 @@ produce **0 hash diffs**.
 | `qwen38-ud-iq3_xxs` | static Bresenham `share=0.06` | 938 tok/s | **947 tok/s (+1.0%)** | identical greedy tokens; 0 differing bits across splits & `S=2` |
 | `osmos1.7b` | static dense `Q8_0` cols `[0, 1024)` | 7,038 tok/s | **7,118 tok/s** (peak **7,164**, +1.1–2.7%) | `KL 0.000122`, `dPPL +0.026%`, 64/64 greedy match, 0 differing bits across splits, `S=2`, `max=128` |
 
+### Inkling-2 long-context prefill (0.21.2)
+
+- **What it does:** Two-pass full-attention prefill (`fa_interior_kernel` + `fa_tail_kernel` in `kernels/attn_core_kernel.h`) eliminates 127 VGPR spills -> **0 spills** on interior tiles (23.0 TFLOPs on Mini / 22.4 TFLOPs on Small, 1.80–1.93× kernel throughput at 512K `q8/q8`) with **0-ULP bit-exact** outputs (34/34 microbench hashes and 5/5 real-model `ink2_engine` logit dumps identical via `cmp`).
+- **Measured end-to-end (`ink2_engine`, `KVQ8=1`, 4,096-token steps, `performance` profile, `0.21.1 → 0.21.2`):**
+
+| Pack | Context | `0.21.1` wall / tok/s | `0.21.2` wall / tok/s | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `inkling-2-mini` | 128K | 138.8 s (944.0 tok/s) | **125.3 s (1,046.4 tok/s)** | **+10.8%** |
+| `inkling-2-mini` | 256K | 398.7 s (657.5 tok/s) | **337.8 s (776.1 tok/s)** | **+18.0%** |
+| `inkling-2-mini` | 512K | 1,247.1 s (420.4 tok/s) | **1,002.6 s (522.9 tok/s)** | **+24.4%** (−4.1 min) |
+| `osmos-evo-inkling` | 128K | 555.7 s (235.9 tok/s) | **503.8 s (260.2 tok/s)** | **+10.3%** (−51.9 s) |
+| `osmos-evo-inkling` | 256K | 1,160.0 s (226.0 tok/s) | **1,111.8 s (235.8 tok/s)** | **+4.3%** (−48.2 s) |
+
 ### The machine
 
 | | |
@@ -168,6 +181,38 @@ code, the same tokens). Under sustained load in open air the GPU still runs 95-1
 The `low-power` profile costs decode little (memory-bound; Mini plain 28.1 vs 28.8 tok/s) and prompts more.
 
 ## Quality and long-context measurements
+
+### Objective task evaluation (0.21.2, shipped defaults)
+
+All 6 core packs evaluated end-to-end through `osmos-api` at their shipped sampling, KV, drafter, and reasoning-effort defaults (`max_tokens=4096`, `ctx=16384`; full **HumanEval-164** executed in sandboxed Python, **GSM8K-100** exact numeric match, **Agent-Tool-20** multi-turn tool calling & recovery; **0 HTTP/engine errors and 0 tool-parse errors across all 1,704 items**):
+
+| Pack | Parallel / Effort | HumanEval-164 | GSM8K-100 | Agent-Tool-20 | Agg. tok/s (HE / GSM) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `osmos-evo-inkling` | P=4 / `high` | **154/164 (93.9%)** | **97/100 (97.0%)** | **19/20 (95.0%)** | 34.2 / 35.6 |
+| `hy4-flash` | P=4 / `high` | **153/164 (93.3%)**\* | **98/100 (98.0%)** | **19/20 (95.0%)** | 49.7 / 48.9 |
+| `inkling-2-mini` | P=8 / `high` | **151/164 (92.1%)** | **96/100 (96.0%)** | **16/20 (80.0%)** | 148.9 / 140.7 |
+| `osmos-evo-1017` | P=4 / `max` | **149/164 (90.9%)**\* | **99/100 (99.0%)** | **17/20 (85.0%)** | 47.6 / 45.2 |
+| `qwen38-ud-iq3_xxs` | P=4 / `xhigh` | **148/164 (90.2%)**\* | **97/100 (97.0%)** | **17/20 (85.0%)** | 110.9 / 104.3 |
+| `osmos1.7b` | P=8 / `high` | **110/164 (67.1%)** | **94/100 (94.0%)** | **14/20 (70.0%)** | **508.2 / 481.0** |
+
+\*Every HumanEval miss on `hy4-flash` (11), `osmos-evo-1017` (15), and `qwen38-ud-iq3_xxs` (16) was a `max_tokens=4096` reasoning cutoff — **100% of finished solutions passed** (153/153, 149/149, 148/148).
+
+### Uniform max-context multi-needle recall (0.21.2)
+
+End-to-end `osmos-api` chat evaluation with 10 distinct vault codes planted uniformly across each pack's shipped max context plus 1 unplanted negative control (`NOT_FOUND`), queried in shuffled order with KV prefix reuse (`performance` profile), followed by a 192-token sustained decode at full depth:
+
+| Pack | Shipped context | Planted | Unplanted | Prefill tok/s | Sustained decode | Min free RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hy4-flash` | 1M (1,014K doc) | **10/10** | **1/1** | 406.6 tok/s | 21.45 tok/s | 10.0 GiB |
+| `inkling-2-mini` | 1M (1,014K doc) | **10/10** | **1/1** | 251.7 tok/s\* | 10.68 tok/s | 75.9 GiB |
+| `osmos-evo-1017` | 1M (1,013K doc) | 7/10\*\* | **1/1** | 285.4 tok/s | 20.80 tok/s | 7.2 GiB |
+| `qwen38-ud-iq3_xxs` | 512K (508K doc) | **10/10** | **1/1** | 639.4 tok/s | 36.45 tok/s | 19.8 GiB |
+| `osmos-evo-inkling` | 512K (511K doc) | **10/10** | **1/1** | 170.1 tok/s\* | 12.61 tok/s | 8.2 GiB |
+| `osmos1.7b` | 256K (250K doc) | **9/10**\*\*\* | **1/1** | **3,775.7 tok/s** | **83.70 tok/s** | 113.9 GiB |
+
+\*Measured prior to 0.21.2's `fa_interior_kernel` optimization (see long-context prefill table above for post-optimization speeds).
+\*\*Evaluated at `effort=high` (budget 75); passed the 6 deepest needles (962K–456K) + 256K. Controlled diagnostics confirmed zero engine/KV/drafter bugs: `osmos-evo-1017` hit **10/10** at 14.6K and 59.8K under shipped `effort=max` (budget 100), **40/40** on `LIST_ALL`, **4/4** on pushback across 14.6K–124.7K, and **11/11** teacher-forced at 1.04M below; `ud-iq2_xxs` hit **10/10** at 14.6K and 59.8K on identical code.
+\*\*\*`osmos1.7b`'s single miss (`amber` @ 212K) recalled the exact code verbatim inside its reasoning trace before hitting the `max_tokens=1024` reply cap.
 
 ### DeepSeek (`osmos-evo-1017`)
 
@@ -194,18 +239,11 @@ Q5_K, and layers 10-19 expert gate/up to IQ2_XXS (`tools/evo`), shipped as a ref
 
 ### Other packs at long context
 
-- **`osmos-evo-inkling` (256K):** prompts 355 / 302 / 185 tok/s at 8K / 64K / 248K; decode after 64K / 248K drafted
-  **18.1 / 22.0** (plain 9.2 / 7.3); KL 0.197 vs BF16 (top-1 85.8%).
-- **`inkling-2-mini` (1M):** prompts 1,045 / 775 tok/s at 37K / 131K; decode after 131K **24.2** drafted / 17.0 plain;
-  Q8 KV cache is 17 KiB/token (17 GiB at 1M); needle recalled at 900K inside a 1,000,652-token prompt (212 tok/s); KL
-  1.1e-3 vs llama.cpp.
-- **`hy4-flash` (1M):** prompts 448 / 414 tok/s at 32K / 128K; DFly2 decode at 128K / 913K **18.8 / 17.0 tok/s**
-  (913K book needle recalled in 45 min, ~98 GiB GPU memory at 1M; ~11 KB/token Q8_0 MLA cache, KL 0.033 vs Tencent
-  reference; F32 cache KL 1e-11).
+- **`osmos-evo-inkling` (512K, `q8/q8` KV):** upgraded from 256K `q8/q5` to 512K `q8/q8` in `0.21.2` (**10/10** planted + 1/1 unplanted at 511K vs 8/10 at 256K `q8/q5`, auto-sized `98.0 GiB` resident budget, `8.2 GiB` min free RAM); `ink2_engine` prefill 260 / 236 tok/s at 128K / 256K; sustained decode 12.61 tok/s at 512K; KL **0.1959** vs BF16 (top-1 85.5%).
+- **`inkling-2-mini` (1M):** `ink2_engine` prefill **1,046 / 776 / 523 tok/s** at 128K / 256K / 512K; 10/10 planted + 1/1 unplanted at 1,014K (16.3–20.0 tok/s needle replies, 10.68 tok/s prose); Q8 KV cache is 17 KiB/token (17 GiB at 1M); KL **1.11e-3** vs `llama.cpp` (64/64 top-1); `liberated-s` vs `liberated` KL 0.0634 (median 0.0246, 90.4% top-1).
+- **`hy4-flash` (1M):** 10/10 planted + 1/1 unplanted at 1,014K (406.6 tok/s prefill, **21.45 tok/s** sustained DFly2 decode, 10.0 GiB min free RAM); ~11 KB/token Q8_0 MLA cache (Q3_K vs BF16 KL 0.0556, 59/64 top-1; Q8_0 vs F32 MLA median KL 0.0120, 90.2% top-1; F32 cache KL 1e-11 vs Tencent reference).
 - **`osmos1.7b` (256K):** [LFM3-1.7B](https://huggingface.co/mrsirg97-rgb/osmos1.7b) fine-tune with LSA maps (~4,600
-  keys/token past 4,612); prompts 5,419 / 3,718-3,955 / 3,489-3,653 / 3,332-3,443 tok/s at 3K / 32K / 128K / 256K;
-  decode 87-100 tok/s at 32K-128K, 84-90 at 256K; 9/9 needle recall across 32K/128K/256K; KL 0.00038 vs BF16 (99.0%
-  top-1).
+  keys/token past 4,612); prefill **3,776 tok/s** at 250K, sustained decode **83.7 tok/s** at 251K (`6.3 GiB` GPU peak); Q8_0 vs BF16 KL **0.00034** (99.0% top-1), LSA vs dense KL 0.0163 / 0.0492 at 16K / 32K.
 
 ## How it works
 

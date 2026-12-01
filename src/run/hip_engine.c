@@ -280,8 +280,8 @@ bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (!e || !id)
-    return osmos_fail(err, "no engine");
+  if (!e || !id || (n && !except))
+    return osmos_fail(err, "no engine, or no exceptions list");
   const float *dev = row_of(e, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
@@ -369,14 +369,16 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!osmos_sampled(s))
     return osmos_greedy_except(e, row, except, n, id, err);
-  if (!e || !id)
-    return osmos_fail(err, "no engine");
+  if (!e || !id || (n && !except))
+    return osmos_fail(err, "no engine, or no exceptions list");
+  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1))
+    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1]");
   const KeptView k = kept_of(e);
   const float *dev = kept_row(&k, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
   const size_t bytes = (size_t)e->vocab * sizeof *e->drow;
-  const float ninf = -__builtin_inff();
+  static const float ninf = -__builtin_inff();
   const hipStream_t st = (hipStream_t)k.stream;
   if (hipMemcpyAsync(e->drow, dev, bytes, hipMemcpyDeviceToDevice, st) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's copy)");

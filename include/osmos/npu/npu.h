@@ -65,11 +65,14 @@ bool npu_has(const Npu *n, NpuKind kind, uint32_t qtype); /* a kernel for a GGUF
 void npu_close(Npu *n);
 
 /* a host region the weights are read from, registered with HIP (its device address its own); every expert an
-   npu_run names must lie in one of these or an npu_device */
+   npu_run names must lie in one of these or an npu_device. CPU caches are flushed once at registration: CPU-written
+   weights must be populated before npu_region, or read into the region via O_DIRECT DMA after (XDNA 2 does not snoop
+   dirty CPU caches) */
 bool npu_region(Npu *n, void *base, uint64_t bytes, char err[OSMOS_ERR]);
 
-/* GPU memory the kernels read their weights from or write their rows into (a whole hipMalloc: its dma-buf imported);
-   every output an npu_run names must lie in one */
+/* GPU memory the kernels read their weights from or write their rows into (a whole hipMalloc: its dma-buf imported
+   and CPU-cache-flushed once so kernel-zeroed fresh pages cannot clobber non-coherent NPU writes); every output an
+   npu_run names must lie in one */
 bool npu_device(Npu *n, void *dev, uint64_t bytes, char err[OSMOS_ERR]);
 
 void *npu_a(const Npu *n); /* the parts' A streams (device memory; npu_pack_a's dst: K D or FF by the kind) */
@@ -77,7 +80,9 @@ void *npu_a(const Npu *n); /* the parts' A streams (device memory; npu_pack_a's 
 /* parts launches of the kind's qtype kernel - part p's weights w0[p] (gate, or the down) and w1[p] (up; unread by the
    down), w_bytes each, in a region; its A the p-th of the kind's size; its rows (NPU_TOKENS of them, row-major, FF wide
    for gate and up, D for the down) written at c0[p] (gate's, or the down's) and c1[p] (up's; the down: unread), each
-   in an output. npu_submit starts them without waiting; npu_wait blocks until all complete; npu_run is submit + wait */
+   in an output. npu_submit starts them without waiting; npu_wait blocks until all complete; npu_run is submit + wait.
+   a failed launch or wait drains the rest for at most 1 s; a run still going after that wedges the context: every
+   later submit refused, and npu_close then leaks its buffers (the NPU may still write them) rather than free them */
 bool npu_submit(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *const *w0, const void *const *w1,
                 uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR]);
 bool npu_wait(Npu *n, char err[OSMOS_ERR]);

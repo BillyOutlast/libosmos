@@ -1,10 +1,10 @@
-#ifndef OSMOS_Q4X_DFLASH_CORE_H
-#define OSMOS_Q4X_DFLASH_CORE_H
+#ifndef OSMOS_DFLASH_CORE_H
+#define OSMOS_DFLASH_CORE_H
 
-/* DFlash2's drafter for any target (hip_dflash_core.c: z-lab's DFlash2DraftModel on the q4x_df_* kernels): its
-   buffers, its context's seed and its block's draft - the math one, the target's own calls (its matrices, its
-   embedding and head, its stream, its checks) through a DfHost: q4x's (src/q4x/hip_q4x_draft_dflash.c), LFM3's
-   (src/lfm3/hip_lfm3_draft.c) */
+/* DFlash2's drafter for any target (src/dflash/hip_dflash_core.c: z-lab's DFlash2DraftModel on the q4x_df_* kernels):
+   its buffers, its context's seed and its block's draft - the math one, the target's own calls (its matrices, its
+   embedding and head, its stream, its checks) through a DfHost: q4x's (src/q4x/hip_q4x_draft_dflash.c), Ink2's
+   (src/ink2/hip_ink2_dflash.c), and LFM3's (src/lfm3/hip_lfm3_draft.c) */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -65,6 +65,30 @@ bool df_seed(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, c
              uint32_t n);
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err);
+
+/* advance a sequence's drafter cursor after seeding [from, to): a gap resets df_lo to from */
+static inline void df_cursor_advance(int32_t *df_lo, int32_t *df_pos, int32_t from, int32_t to)
+{
+  *df_lo = from > *df_pos ? from : from < *df_lo ? from : *df_lo;
+  *df_pos = to;
+}
+
+/* drafts a round can propose at pos0 within block, max_ctx, caller max, and an optional extra reach cap */
+static inline uint32_t df_draft_count(uint32_t block, uint32_t max_ctx, int32_t pos0, uint32_t max_req,
+                                      uint32_t extra_cap)
+{
+  const int32_t room = (int32_t)max_ctx - 1 - pos0; /* a draft's position below max_ctx */
+  uint32_t n = block - 1 < max_req ? block - 1 : max_req;
+  n = room <= 0 ? 0 : (uint32_t)room < n ? (uint32_t)room : n;
+  return extra_cap < n ? extra_cap : n;
+}
+
+/* earliest ring position visible to a block starting at pos0 */
+static inline int32_t df_ctx_from(int32_t pos0, uint32_t window, int32_t df_lo)
+{
+  const int32_t lo = pos0 - (int32_t)window;
+  return lo > df_lo ? lo : df_lo;
+}
 
 #endif
 

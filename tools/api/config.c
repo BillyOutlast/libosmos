@@ -66,7 +66,20 @@ static bool slots(Config *c, const Json *v, char *err)
     if (!at)
       return fail(err, "a key slots does not take (keep, dir, cap, gb, ram_gb, min, days)", name);
     const bool count = !strcmp(k, "cap") || !strcmp(k, "min");
-    if ((count && x->type != JSON_INT) || !num(x, &d, name, err) || d > 1e7)
+    const bool zero_ok = !strcmp(k, "ram_gb") || !strcmp(k, "days");
+    if (zero_ok)
+    {
+      if (x->type != JSON_INT && x->type != JSON_FLOAT)
+        return fail(err, "a number, 0 or more", name);
+      d = x->type == JSON_INT ? atof(x->s) : x->f;
+      if (!(d >= 0) || d > 1e7)
+        return fail(err, "a number, 0 or more", name);
+      if (!strcmp(k, "ram_gb"))
+        c->slot_ram_gb_set = true;
+      else
+        c->slot_days_set = true;
+    }
+    else if ((count && x->type != JSON_INT) || !num(x, &d, name, err) || d > 1e7)
       return fail(err, count ? "a whole count above 0" : "a number above 0", name);
     *at = d;
   }
@@ -239,10 +252,14 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
   {
     const char *flag;
     double v;
-  } slot_nums[] = {{"--slot-cap", c->slot_cap}, {"--slot-gb", c->slot_gb}, {"--slot-ram-gb", c->slot_ram_gb},
-                   {"--slot-min", c->slot_min}, {"--slot-days", c->slot_days}};
+    bool set;
+  } slot_nums[] = {{"--slot-cap", c->slot_cap, c->slot_cap > 0},
+                   {"--slot-gb", c->slot_gb, c->slot_gb > 0},
+                   {"--slot-ram-gb", c->slot_ram_gb, c->slot_ram_gb_set || c->slot_ram_gb > 0},
+                   {"--slot-min", c->slot_min, c->slot_min > 0},
+                   {"--slot-days", c->slot_days, c->slot_days_set || c->slot_days > 0}};
   for (size_t i = 0; i < sizeof slot_nums / sizeof *slot_nums; i++)
-    if (slot_nums[i].v > 0)
+    if (slot_nums[i].set)
     {
       snprintf(c->num[7 + i], sizeof c->num[7 + i], "%g", slot_nums[i].v);
       argv[n++] = (char *)slot_nums[i].flag, argv[n++] = c->num[7 + i];

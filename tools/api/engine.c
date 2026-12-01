@@ -207,9 +207,16 @@ static void *reader(void *arg)
 
 bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
 {
-  int in[2], out[2];
+  int in[2] = {-1, -1}, out[2] = {-1, -1};
   if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC))
-    return osmos_fail(err, "pipes: %s", strerror(errno)), false;
+  {
+    const int se = errno;
+    if (in[0] >= 0)
+      close(in[0]), close(in[1]);
+    if (out[0] >= 0)
+      close(out[0]), close(out[1]);
+    return osmos_fail(err, "pipes: %s", strerror(se)), false;
+  }
   pthread_mutex_init(&e->mu, NULL);
   pthread_mutex_init(&e->wmu, NULL);
   pthread_cond_init(&e->ready_cv, NULL);
@@ -217,7 +224,12 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
   e->spec = spec, e->next_rid = 1, e->in_fd = -1, e->out_fd = -1;
   e->pid = fork();
   if (e->pid < 0)
-    return osmos_fail(err, "fork: %s", strerror(errno)), false;
+  {
+    const int se = errno;
+    close(in[0]), close(in[1]), close(out[0]), close(out[1]);
+    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
+    return osmos_fail(err, "fork: %s", strerror(se)), false;
+  }
   if (e->pid == 0)
   {
     prctl(PR_SET_PDEATHSIG, SIGTERM); /* this server gone (rig's stop): the engine with it */
@@ -230,7 +242,15 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
   e->in_fd = in[1], e->out_fd = out[0];
   signal(SIGPIPE, SIG_IGN); /* a write to a closed connection or a dead child: an error, not the end */
   if (pthread_create(&e->reader, NULL, reader, e))
+  {
+    close(e->in_fd), close(e->out_fd), e->in_fd = e->out_fd = -1;
+    kill(e->pid, SIGTERM);
+    while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
+      ;
+    e->pid = 0;
+    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
     return osmos_fail(err, "the engine's reader did not start"), false;
+  }
   return true;
 }
 
@@ -313,7 +333,10 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
   ok = ok && e->in_fd >= 0;
   for (size_t at = 0; ok && at < w;)
   {
-    const ssize_t k = write(e->in_fd, msg + at, w - at);
+    ssize_t k;
+    do
+      k = write(e->in_fd, msg + at, w - at);
+    while (k < 0 && errno == EINTR);
     ok = k > 0, at += k > 0 ? (size_t)k : 0;
   }
   pthread_mutex_unlock(&e->wmu);
@@ -331,8 +354,23 @@ void engine_stop(Engine *e, Run *r)
   const bool dead = e->dead;
   pthread_mutex_unlock(&e->mu);
   pthread_mutex_lock(&e->wmu);
-  if (!dead && e->in_fd >= 0 && write(e->in_fd, msg, (size_t)n) != n)
-    fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
+  if (!dead && e->in_fd >= 0)
+  {
+    size_t at = 0;
+    while (at < (size_t)n)
+    {
+      ssize_t k;
+      do
+        k = write(e->in_fd, msg + at, (size_t)n - at);
+      while (k < 0 && errno == EINTR);
+      if (k <= 0)
+      {
+        fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
+        break;
+      }
+      at += (size_t)k;
+    }
+  }
   pthread_mutex_unlock(&e->wmu);
 }
 

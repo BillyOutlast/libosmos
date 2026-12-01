@@ -14,7 +14,7 @@
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/model/moe_route.h"
-#include "dflash_core.h"
+#include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/overflow.h"
 
 /* a step's buffers, for max_tokens tokens */

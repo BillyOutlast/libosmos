@@ -7,11 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "osmos/err.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/mem/host_slots.h"
+#include "osmos/mem/npu_chunk.h"
 #include "osmos/model/qtype.h"
 #include "q4x_impl.h"
-#include "osmos/err.h"
 
 /* the NPU's part is the tables' 128-token run (npu_pack.h, q4x_ops.h's runs, q4x_moe.hip's kPart) */
 _Static_assert(NPU_TOKENS == (unsigned)MM_TILE << (Q4X_TILE_RUNS - 1), "the NPU's part not the tables' last run");
@@ -156,18 +157,7 @@ int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBo
 
 static uint32_t q4x_chunk_len(const Q4xForward *f, uint32_t off, uint32_t parts, uint32_t max_n)
 {
-  uint32_t n = 0, tails = 0;
-  while (off + n < parts && n < max_n)
-  {
-    if (f->npu_sel[off + n].valid < NPU_TOKENS)
-    {
-      if (tails >= f->npu_tail_cap)
-        break;
-      tails++;
-    }
-    n++;
-  }
-  return n;
+  return npu_chunk_from_parts(f->npu_sel, off, parts, max_n, f->npu_tail_cap);
 }
 
 /* launch the NPU over all selected parts (chunk 0 already packed on NULL stream and overlapping GPU experts(); any
@@ -219,19 +209,8 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
         f->npu_w0[p] = s->gate, f->npu_w1[p] = s->up;
       else
         f->npu_w0[p] = f->npu_w1[p] = s->down;
-      if (s->valid == NPU_TOKENS)
-      {
-        f->npu_c0[p] = dst0;
-        f->npu_c1[p] = gu ? dst1 : dst0;
-      }
-      else
-      {
-        float *s0 = f->npu_tail_c0 + (uint64_t)n_tails * NPU_TOKENS * cols;
-        float *s1 = gu ? f->npu_tail_c1 + (uint64_t)n_tails * NPU_TOKENS * cols : NULL;
-        f->npu_c0[p] = s0;
-        f->npu_c1[p] = gu ? s1 : s0;
-        f->npu_tails[n_tails++] = (NpuTailCopy){s0, s1, dst0, dst1, s->valid};
-      }
+      npu_stage_output(gu, s->valid, cols, dst0, dst1, f->npu_tail_c0, f->npu_tail_c1, f->npu_tails, &n_tails,
+                       &f->npu_c0[p], &f->npu_c1[p]);
     }
     if (!npu_run(f->npu, kind, t->type, chunk, f->npu_w0, f->npu_w1, w_bytes, f->npu_c0, f->npu_c1, nerr))
       return fprintf(stderr, "q4x: the NPU: %s\n", nerr), false;

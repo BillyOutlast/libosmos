@@ -37,6 +37,13 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
                   uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p);
 uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t experts, const bool *warm,
                              uint64_t grain);
+/* every unit (layers * experts) in warm-set preference order: picks NULL interleaves expert r across layers;
+   picks non-NULL ranks descending (per_layer: within each layer then interleaved; else globally across all units). */
+uint32_t *experts_order(uint32_t layers, uint32_t experts, const uint64_t *picks, bool per_layer);
+/* promotion callback for host-pinned pools (memcpy dst <- src) */
+bool experts_host_copy(void *dst, const void *src, uint64_t bytes, void *ctx);
+/* whole-membrane [layers][parts][experts] device-pointer table populated via membrane_ready; NULL on OOM/unready */
+const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t experts, uint32_t parts);
 
 /* the built store: its membrane and the pinned host memory its pool and stream are carved from */
 typedef struct Experts

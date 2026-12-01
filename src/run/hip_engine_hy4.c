@@ -31,8 +31,7 @@ typedef struct Model
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
-  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   Hy4Forward *f;
   uint32_t drafts; /* a round's drafts (DFly2's), 0 without a drafter */
 } Eng;
@@ -88,7 +87,6 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Hy4Options' 0,
      every expert resident) */

@@ -175,25 +175,16 @@ static const GgufTensor *claim(const Claim *c, const Q4xGeometry *g, const Role 
   if (ot)
     c->taken[mt - c->model->tensors] = true; /* shadowed: the overlay's is read */
   const GgufTensor *t = ot ? ot : mt;
-  int n = 0;
-  while (n < GGUF_MAX_DIMS && r->dims[n] != D_NONE)
-    n++;
-  if (t->n_dims != (uint32_t)n)
-    return osmos_fail(err, "%s: %s", name, "of another number of dims"), NULL;
-  uint64_t values = 1;
-  for (int i = 0; i < n; i++)
+  uint64_t want[GGUF_MAX_DIMS];
+  int n = 0, min_idx = -1;
+  for (; n < GGUF_MAX_DIMS && r->dims[n] != D_NONE; n++)
   {
-    const uint64_t want = dim(g, r->dims[i]);
-    if (r->dims[i] == D_PLE_ROWS ? t->dims[i] < want : t->dims[i] != want)
-      return osmos_fail(err, "%s: %s", name, r->dims[i] == D_PLE_ROWS ? "fewer rows than the n-gram heads reach" : "of another shape"),
-             NULL;
-    values *= t->dims[i];
+    want[n] = dim(g, r->dims[n]);
+    if (r->dims[n] == D_PLE_ROWS)
+      min_idx = n;
   }
-  const uint32_t paths = qtype_paths(t->type);
-  if (r->path == RAW ? !(t->type < 32 && (r->types >> t->type & 1)) : (paths & r->path) != r->path)
-    return osmos_fail(err, "%s: %s", name, "a type its reader does not take"), NULL;
-  if (t->bytes != gguf_bytes(t->type, values))
-    return osmos_fail(err, "%s: %s", name, "its bytes not its type's for its shape"), NULL;
+  if (!gguf_check_tensor(t, name, want, n, min_idx, "fewer rows than the n-gram heads reach", r->path, r->types, err))
+    return NULL;
   if (ot)
     c->taken_ov[ot - c->overlay->tensors] = true;
   else

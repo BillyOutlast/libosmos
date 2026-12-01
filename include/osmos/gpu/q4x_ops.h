@@ -245,9 +245,9 @@ bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, c
                  uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);
 bool q4x_df_topk(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx, void *stream);
-bool q4x_df_softcap(float *x, uint64_t n, float cap, void *stream);
 bool q4x_df_select(const float *val, const int32_t *idx, uint32_t rows, uint32_t k, const float *hp, uint32_t rank,
-                   const void *pred, const void *succ, int32_t anchor, float post_softcap, int32_t *path, void *stream);
+                   const void *pred, const void *succ, uint32_t vocab, int32_t anchor, float post_softcap,
+                   int32_t *path, void *stream);
 
 #endif
 

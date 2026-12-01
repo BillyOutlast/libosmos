@@ -19,7 +19,7 @@ typedef struct Entry
 /* a greedy lane's token printed and its end judged before it is fed: false when the lane is done */
 static bool greedy_goes_on(Multi *m, Lane *ln)
 {
-  out("T %lld %d\n", ln->g.rid, ln->t), ln->produced++;
+  lane_tok(m, ln, ln->t), ln->produced++;
   if (server_eos(m->sv, ln->t))
     return lane_finish(m, ln, "stop"), false;
   if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c.s) + 1 >= m->sv->max_ctx)
@@ -56,10 +56,12 @@ static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t 
   for (int i = 0; i <= acc && !end; i++, printed++)
   {
     const int32_t x = toks[e->off + i];
-    out("T %lld %d\n", ln->g.rid, x), ln->produced++;
+    lane_tok(m, ln, x), ln->produced++;
     end = server_eos(m->sv, x) ? "stop" : ln->produced >= ln->limit ? "length" : NULL;
   }
-  const int keep = end ? printed - 1 : acc + 1;
+  int keep = end ? printed - 1 : acc + 1;
+  if (end && e->k + 1 - keep == 1 && !oseq_reach(ln->c.s)) /* a round ending at a block's close: kept fed, not refused */
+    keep++;
   bool ok = oseq_rollback(ln->c.s, (uint32_t)(e->k + 1 - keep));
   if (!ok)
     osmos_fail(ln->c.err, "rollback failed");
@@ -79,7 +81,7 @@ static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t 
                                                                       not fed - a greedy lane's last (a drafted answer
                                                                       never a token short of the plain one) */
   {
-    out("T %lld %d\n", ln->g.rid, ln->t), ln->produced++;
+    lane_tok(m, ln, ln->t), ln->produced++;
     lane_finish(m, ln, server_eos(m->sv, ln->t) ? "stop" : "length");
   }
 }

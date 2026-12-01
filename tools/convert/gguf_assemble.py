@@ -141,6 +141,42 @@ def s(x):
     return struct.pack("<Q", len(b)) + b
 
 
+def write_cloned_gguf(path, ver, nkv, kv_bytes, align, entries):
+    """Write a GGUF v3 file at path with block-aligned FICLONERANGE clones.
+
+    entries: sequence of (name, dims, ty, src_path, src_off, nbytes).
+    Returns (total_bytes, cloned_bytes). Always closes opened source FDs.
+    """
+    hd = b"GGUF" + struct.pack("<IQQ", ver, len(entries), nkv) + kv_bytes
+    info_len = sum(len(s(n)) + 4 + 8 * len(d) + 12 for n, d, _, _, _, _ in entries)
+    data0 = (len(hd) + info_len + align - 1) // align * align
+    rel, cur = [], 0
+    for _, _, _, _, off, nb in entries:
+        r = (cur + align - 1) // align * align
+        r += ((off - data0) % BLOCK - r) % BLOCK
+        rel.append(r)
+        cur = r + nb
+    info = b"".join(s(n) + struct.pack("<I", len(d)) + struct.pack(f"<{len(d)}Q", *d) + struct.pack("<IQ", t, r)
+                    for (n, d, t, _, _, _), r in zip(entries, rel))
+    head = hd + info + b"\0" * (data0 - len(hd) - len(info))
+    fds, total, cloned = {}, 0, 0
+    try:
+        with open(path, "wb") as w:
+            w.write(head)
+            w.truncate(data0 + cur)
+            w.flush()
+            dst = w.fileno()
+            for (_, _, _, p, off, nb), r in zip(entries, rel):
+                if p not in fds:
+                    fds[p] = os.open(p, os.O_RDONLY)
+                cloned += clone_or_copy(fds[p], off, dst, data0 + r, nb)
+                total += nb
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+    return total, cloned
+
+
 def main():
     a = sys.argv[1:]
     if len(a) < 3:
@@ -186,32 +222,9 @@ def assemble(shards, outs, repl_paths, log=print):
                 new.append((name, dims, rty, rp, roff, rnb)); used.add(name)
             else:
                 new.append((name, dims, ty, sp, off, nb))
-        hd = b"GGUF" + struct.pack("<IQQ", ver, len(new), nkv) + kv
-        info = b"".join(s(n) + struct.pack("<I", len(d)) + struct.pack(f"<{len(d)}Q", *d) + struct.pack("<IQ", t, 0)
-                        for n, d, t, _, _, _ in new)
-        data0 = (len(hd) + len(info) + align - 1) // align * align
-        rel, cur = [], 0
-        for n, d, t, p, off, nb in new:
-            r = (cur + align - 1) // align * align
-            r += ((off - data0) % BLOCK - r) % BLOCK  # its source's offset modulo a block (the base's or the
-            # replacement's), so its whole blocks are cloned from there
-            rel.append(r); cur = r + nb
-        info = b"".join(s(n) + struct.pack("<I", len(d)) + struct.pack(f"<{len(d)}Q", *d) + struct.pack("<IQ", t, r)
-                        for (n, d, t, _, _, _), r in zip(new, rel))
-        head = hd + info + b"\0" * (data0 - len(hd) - len(info))
-        fds = {}
-        with open(out + ".part", "wb") as w:
-            w.write(head)
-            w.truncate(data0 + cur)
-            w.flush()
-            dst = w.fileno()
-            for (n, d, t, p, off, nb), r in zip(new, rel):
-                if p not in fds:
-                    fds[p] = os.open(p, os.O_RDONLY)
-                total_clone += clone_or_copy(fds[p], off, dst, data0 + r, nb)
-                total += nb
-        for fd in fds.values():
-            os.close(fd)
+        shard_total, shard_clone = write_cloned_gguf(out + ".part", ver, nkv, kv, align, new)
+        total += shard_total
+        total_clone += shard_clone
         # checked: every tensor's bytes its source's
         _, _, _, _, got = read_shard(out + ".part")
         with open(out + ".part", "rb") as g:
