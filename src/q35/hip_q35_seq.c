@@ -150,15 +150,15 @@ static int parts(const Q35Seq *s, int32_t pos, uint32_t closed, bool mark, State
   int n = 0;
   for (int l = 0; l < g->n_layers; l++)
     if (g->recurrent[l])
-      p[n++] = (StatePart){(uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm},
-      p[n++] = (StatePart){(uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv};
+      p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else if (!mark)
     {
-      p[n++] = (StatePart){s->kc[l], (uint64_t)pos * sb.kv_row}, p[n++] = (StatePart){s->vc[l], (uint64_t)pos * sb.kv_row};
+      p[n++] = state_part(s->kc[l], (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->vc[l], (uint64_t)pos * sb.kv_row);
       if (s->f->lsa)
-        p[n++] = (StatePart){s->ik[l], (uint64_t)pos * LSA_DIM * F},
-        p[n++] = (StatePart){s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F},
-        p[n++] = (StatePart){s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4};
+        p[n++] = state_part(s->ik[l], (uint64_t)pos * LSA_DIM * F),
+        p[n++] = state_part(s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F),
+        p[n++] = state_part(s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4);
     }
   return n;
 }

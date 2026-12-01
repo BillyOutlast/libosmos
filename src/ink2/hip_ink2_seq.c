@@ -232,18 +232,18 @@ static int parts(const Ink2Seq *s, int32_t pos, bool mark, bool load, Part *p)
     {
       const Ink2Tail *t = &s->conv[l][c];
       /* a save the last cn rows; a load into the front (held then cn) */
-      p[n++] = (Part){load ? t->d : (void *)ink2_tail_last(t, cn), (uint64_t)cn * t->row * t->esize};
+      p[n++] = state_part(load ? t->d : (void *)ink2_tail_last(t, cn), (uint64_t)cn * t->row * t->esize);
     }
     const Ink2Tail *k = &s->kw[l], *v = &s->vw[l];
     if (ink2_slot_sliding(g, l))
     {
-      p[n++] = (Part){load ? k->d : (void *)ink2_tail_last(k, wn), (uint64_t)wn * k->row * k->esize};
-      p[n++] = (Part){load ? v->d : (void *)ink2_tail_last(v, wn), (uint64_t)wn * v->row * v->esize};
+      p[n++] = state_part(load ? k->d : (void *)ink2_tail_last(k, wn), (uint64_t)wn * k->row * k->esize);
+      p[n++] = state_part(load ? v->d : (void *)ink2_tail_last(v, wn), (uint64_t)wn * v->row * v->esize);
     }
     else if (!mark)
     {
-      p[n++] = (Part){k->d, (uint64_t)pos * k->row * k->esize};
-      p[n++] = (Part){v->d, (uint64_t)pos * v->row * v->esize};
+      p[n++] = state_part(k->d, (uint64_t)pos * k->row * k->esize);
+      p[n++] = state_part(v->d, (uint64_t)pos * v->row * v->esize);
     }
   }
   return n;

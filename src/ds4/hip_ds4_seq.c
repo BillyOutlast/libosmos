@@ -74,14 +74,14 @@ static void add_part(StatePart *p, int *n, uint8_t *dev, uint64_t row, uint64_t 
     return;
   if (!cap)
   {
-    p[(*n)++] = (StatePart){dev + from * row, cnt * row};
+    p[(*n)++] = state_part(dev + from * row, cnt * row);
     return;
   }
   const uint64_t at = from % cap;
   const uint64_t first = cnt <= cap - at ? cnt : cap - at;
-  p[(*n)++] = (StatePart){dev + at * row, first * row};
+  p[(*n)++] = state_part(dev + at * row, first * row);
   if (first < cnt)
-    p[(*n)++] = (StatePart){dev, (cnt - first) * row};
+    p[(*n)++] = state_part(dev, (cnt - first) * row);
 }
 
 /* the state's parts for s at its position (at most 2 parts per ring + 1 per contiguous buffer) */

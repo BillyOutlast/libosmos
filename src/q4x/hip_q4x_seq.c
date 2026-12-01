@@ -34,21 +34,21 @@ static int parts(const Q4xSeq *s, int32_t pos, Part *p)
   const Q4xGeometry *g = &s->f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   int n = 0;
-  p[n++] = (Part){(uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple};
+  p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
   for (int l = 0; l < g->n_layers; l++)
     if (g->recurrent[l])
-      p[n++] = (Part){(uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm},
-      p[n++] = (Part){(uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv};
+      p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = (Part){s->kc[l], (uint64_t)pos * sb.kv_row}, p[n++] = (Part){s->vc[l], (uint64_t)pos * sb.kv_row},
-      p[n++] = (Part){s->ixk[l], (uint64_t)(pos / g->ix_ratio) * sb.ix_block}, p[n++] = (Part){s->ixr[l], sb.ix_ring};
+      p[n++] = state_part(s->kc[l], (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->vc[l], (uint64_t)pos * sb.kv_row),
+      p[n++] = state_part(s->ixk[l], (uint64_t)(pos / g->ix_ratio) * sb.ix_block), p[n++] = state_part(s->ixr[l], sb.ix_ring);
   /* the MTP head's: its cache, indexer and pending h - a state taken back drafts as the conversation never set aside
      did. without them the head's attention reads the rows another conversation's seeding left (it has no lower bound:
      every position from 0) */
   if (s->mkc)
-    p[n++] = (Part){s->mkc, (uint64_t)pos * sb.kv_row}, p[n++] = (Part){s->mvc, (uint64_t)pos * sb.kv_row},
-    p[n++] = (Part){s->mixk, (uint64_t)(pos / g->ix_ratio) * sb.ix_block}, p[n++] = (Part){s->mixr, sb.ix_ring},
-    p[n++] = (Part){s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float)};
+    p[n++] = state_part(s->mkc, (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->mvc, (uint64_t)pos * sb.kv_row),
+    p[n++] = state_part(s->mixk, (uint64_t)(pos / g->ix_ratio) * sb.ix_block), p[n++] = state_part(s->mixr, sb.ix_ring),
+    p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
   return n;
 }
 
@@ -210,16 +210,16 @@ static int mark_parts(const Q4xSeq *s, Part *p)
   const Q4xGeometry *g = &s->f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   int n = 0;
-  p[n++] = (Part){(uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple};
+  p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
   for (int l = 0; l < g->n_layers; l++)
     if (g->recurrent[l])
-      p[n++] = (Part){(uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm},
-      p[n++] = (Part){(uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv};
+      p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = (Part){s->ixr[l], sb.ix_ring};
+      p[n++] = state_part(s->ixr[l], sb.ix_ring);
   if (s->mkc) /* the head's raw keys' ring and pending h: later tokens change them (its cache rows below the mark they
                  do not - the same conversation's) */
-    p[n++] = (Part){s->mixr, sb.ix_ring}, p[n++] = (Part){s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float)};
+    p[n++] = state_part(s->mixr, sb.ix_ring), p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
   return n;
 }
 

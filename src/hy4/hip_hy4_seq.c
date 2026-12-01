@@ -99,10 +99,10 @@ static int parts(const Hy4Seq *s, int32_t pos, StatePart *p)
   int n = 0;
   for (int l = 0; l < g->n_layers; l++)
     if (g->sliding[l])
-      p[n++] = (StatePart){s->cache[l], f->ring * row};
+      p[n++] = state_part(s->cache[l], f->ring * row);
     else
-      p[n++] = (StatePart){s->cache[l], (uint64_t)pos * row}, p[n++] = (StatePart){s->keys[l], (uint64_t)f->kring * key},
-      p[n++] = (StatePart){s->groups[l], (uint64_t)(pos / g->ix_pool) * key};
+      p[n++] = state_part(s->cache[l], (uint64_t)pos * row), p[n++] = state_part(s->keys[l], (uint64_t)f->kring * key),
+      p[n++] = state_part(s->groups[l], (uint64_t)(pos / g->ix_pool) * key);
   return n;
 }
 

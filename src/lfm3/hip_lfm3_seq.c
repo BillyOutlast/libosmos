@@ -138,15 +138,15 @@ static int parts(const Lfm3Seq *s, int32_t pos, uint32_t slot, uint32_t closed, 
   int n = 0;
   for (int l = 0; l < g->n_layers; l++)
     if (g->kind[l] == LFM3_CONV)
-      p[n++] = (StatePart){(uint8_t *)s->conv[l] + slot * conv, conv};
+      p[n++] = state_part((uint8_t *)s->conv[l] + slot * conv, conv);
     else
     {
       const uint64_t rows = g->kind[l] == LFM3_SLIDING ? f->ring : (uint64_t)pos;
-      p[n++] = (StatePart){s->kc[l], rows * row}, p[n++] = (StatePart){s->vc[l], rows * row};
+      p[n++] = state_part(s->kc[l], rows * row), p[n++] = state_part(s->vc[l], rows * row);
       if (f->lsa && g->kind[l] == LFM3_FULL)
-        p[n++] = (StatePart){s->ik[l], (uint64_t)pos * LSA_DIM * F},
-        p[n++] = (StatePart){s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F},
-        p[n++] = (StatePart){s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4};
+        p[n++] = state_part(s->ik[l], (uint64_t)pos * LSA_DIM * F),
+        p[n++] = state_part(s->cent[l], (uint64_t)closed * LSA_BUCKETS * LSA_DIM * F),
+        p[n++] = state_part(s->mem[l], (uint64_t)closed * LSA_BUCKETS * LSA_CAP * 4);
     }
   return n;
 }

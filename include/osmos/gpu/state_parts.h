@@ -14,7 +14,21 @@ typedef struct StatePart
 {
   void *dev;
   uint64_t bytes;
+  /* optional paged mode (pages != NULL): dev is a physical pool slab [total_pages][page_bytes];
+     bytes are streamed sequentially across logical pages 0 .. ceil(bytes / page_bytes) - 1 via pages[pg] */
+  const int32_t *pages;
+  uint64_t page_bytes;
 } StatePart;
+
+static inline StatePart state_part(void *dev, uint64_t bytes)
+{
+  return (StatePart){.dev = dev, .bytes = bytes, .pages = NULL, .page_bytes = 0};
+}
+
+static inline StatePart state_part_paged(void *dev, uint64_t bytes, const int32_t *pages, uint64_t page_bytes)
+{
+  return (StatePart){.dev = dev, .bytes = bytes, .pages = pages, .page_bytes = page_bytes};
+}
 
 /* the string's bytes: the header, the parts, the sum */
 uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n);
