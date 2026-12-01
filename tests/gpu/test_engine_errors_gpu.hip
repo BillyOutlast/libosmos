@@ -129,6 +129,32 @@ static bool one(const SmallPack& p) {
   err[0] = 0;
   CHECK(!osmos_batch(e, ss.data(), out, 1, err) && !std::strstr(err, arch));  // the engine's own: no family's
   std::printf("    the engine's own: %s\n", err);
+  // KV pool stats + kv_bytes validation: stats report non-zero pool, oseq_pages tracks s, both kv_tokens+kv_bytes refused
+  {
+    OsmosStats st = {};
+    osmos_stats(e, &st);
+    CHECK(st.kv_pages >= 2 && st.kv_page_tokens == 512 && st.kv_bytes > 0 && st.kv_used == oseq_pages(s) &&
+          oseq_pages(s) == 1 && !osmos_kv_full(e));
+    OsmosOptions both = small_pack_options(m, 1024);
+    both.kv_tokens = 1024, both.kv_bytes = 64ull << 20;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &both, err) && std::strstr(err, "kv_tokens"));
+    OsmosOptions tiny = small_pack_options(m, 1024);
+    tiny.kv_bytes = 1;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &tiny, err) && std::strstr(err, "KV page"));
+    const uint64_t one_page = st.kv_bytes / st.kv_pages;
+    OsmosOptions two_p = small_pack_options(m, 1024);
+    two_p.kv_bytes = 2 * one_page;
+    Osmos* e2 = osmos_create(m, &two_p, err);
+    CHECK(e2);
+    OsmosStats st2 = {};
+    osmos_stats(e2, &st2);
+    CHECK(st2.kv_pages == 2 && st2.kv_bytes == 2 * one_page);
+    osmos_destroy(e2);
+    std::printf("    kv_pool: %u pages (%.2f MiB/page), kv_bytes sizing & refusals ok\n", st.kv_pages,
+                one_page / 1048576.0);
+  }
   oseq_destroy(s);
   osmos_destroy(e);
   osmos_close(m);

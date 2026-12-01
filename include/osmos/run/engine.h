@@ -64,6 +64,7 @@ typedef struct OsmosOptions
   bool no_int8; /* the routed experts' int8 decode off (osmos-serve's --no-int8: a pack's "int8": false, where it
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: auto = max_ctx) */
+  uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
 } OsmosOptions;
 
 /* the NPU's default shares: each model's best measured */
@@ -78,6 +79,10 @@ typedef struct OsmosStats
   uint64_t waits[2], wait_ns[2]; /* reads waited for: [not guessed, guessed] */
   uint64_t held;                 /* the bytes the engine's ledger holds (osmos/mem/ledger.h): its tree's memory */
   uint64_t draft_passes;         /* the drafter's passes: one an oseq_draft_all, whatever its sequences */
+  uint64_t kv_bytes;             /* shared GPU KV cache pool slabs, bytes */
+  uint32_t kv_pages;             /* total physical pages in the shared KV pool */
+  uint32_t kv_used;              /* currently allocated physical pages across all sequences */
+  uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);
@@ -96,6 +101,7 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
 bool osmos_reads_apart(const Osmos *e);
 bool osmos_whole(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);
+bool osmos_kv_full(const Osmos *e);
 const float *osmos_logits(const Osmos *e, uint32_t row);
 bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR]);
@@ -121,6 +127,7 @@ bool oseq_prompt(OsmosSeq *s, uint32_t end);
 bool oseq_rollback(OsmosSeq *s, uint32_t n);
 uint32_t oseq_reach(const OsmosSeq *s);
 int32_t oseq_position(const OsmosSeq *s);
+uint32_t oseq_pages(const OsmosSeq *s);
 uint64_t oseq_state_bytes(const OsmosSeq *s);
 bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool oseq_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);

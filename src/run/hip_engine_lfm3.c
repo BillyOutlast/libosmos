@@ -4,7 +4,9 @@
 #include <string.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/q4x_ops.h"
 #include "osmos/lfm3/forward.h"
+#include "osmos/lsa.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
 
@@ -95,6 +97,21 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->rope_stages && !lfm3_stages_parse(o->rope_stages, stages, &n_stages))
     return osmos_fail(err, "rope_stages: not from:factor,... (at most %d, each a 32-bit integer)", LFM3_MAX_STAGES),
            e_destroy(e), NULL;
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Lfm3Geometry *g = &m->w->geo;
+    const uint64_t kv_slab = (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
+    const uint64_t lsa_slab = m->lsa ? (uint64_t)LSA_WINDOW * LSA_DIM * 4u + (uint64_t)LSA_BUCKETS * LSA_DIM * 4u +
+                                           (uint64_t)LSA_BUCKETS * LSA_CAP * 4u
+                                     : 0;
+    uint64_t page_b = 0;
+    for (int l = 0; l < g->n_layers; l++)
+      if (g->kind[l] == LFM3_FULL)
+        page_b += 2 * kv_slab + lsa_slab;
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   const Lfm3Options ho = {.max_tokens = steps,
                           .max_ctx = o->max_ctx,
                           .logit_rows = LFM3_LOGIT_ROWS,
@@ -106,7 +123,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                           .ledger = ledger,
                           .npu = o->npu,
                           .npu_share = o->npu_share,
-                          .kv_tokens = o->kv_tokens};
+                          .kv_tokens = kv_tokens};
   if (!(e->f = lfm3_forward_create(m->w, &ho, err)))
     return e_destroy(e), NULL;
   return e;
@@ -114,7 +131,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
 
 static uint64_t e_identity(const void *p) { return lfm3_identity(((const Eng *)p)->f); }
 
-static void e_stats(const void *p, OsmosStats *s) { s->draft_passes = ((const Eng *)p)->draft_passes; }
+static void e_stats(const void *p, OsmosStats *s)
+{
+  const Lfm3Forward *f = ((const Eng *)p)->f;
+  s->draft_passes = ((const Eng *)p)->draft_passes;
+  s->kv_bytes = lfm3_forward_kv_bytes(f), s->kv_pages = lfm3_forward_kv_pages(f);
+  s->kv_used = lfm3_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+}
 
 /* the batch's sequences one step (each one's consecutive tokens a run), LFM3_MAX_RUNS at a time */
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -183,6 +206,9 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                            &((Eng *)p)->draft_passes, err);
 }
 
+static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return lfm3_seq_pages(s); }
+
 const OsmosFamily osmos_lfm3 = {
     "lfm3",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
@@ -193,4 +219,6 @@ const OsmosFamily osmos_lfm3 = {
     s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (conv + sliding rings; trims full KV pages) */
     NULL, /* (its reads apart always) */
     NULL, NULL,
+    e_kv_full,
+    s_pages,
 };

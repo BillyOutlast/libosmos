@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include "engine_impl.h"
+#include "osmos/gpu/hy4_ops.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/run/fit.h"
 #include "osmos/model/gguf.h"
@@ -87,11 +88,24 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Hy4Geometry *g = &m->w->geo;
+    const uint64_t cache_slab = (uint64_t)KV_PAGE_TOKENS * hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, true);
+    const uint64_t groups_slab = g->ix_pool ? (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * 4u : 0;
+    uint64_t page_b = 0;
+    for (int l = 0; l < g->n_layers; l++)
+      if (!g->sliding[l])
+        page_b += cache_slab + groups_slab;
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Hy4Options' 0,
      every expert resident) */
   const Hy4Options ho = {steps, o->max_ctx, HY4_LOGIT_ROWS, false, true,
-                         o->budget, ledger, o->drafter, true, o->no_int8, o->kv_tokens}; /* (DFly2 Q8_0: half its reads) */
+                         o->budget, ledger, o->drafter, true, o->no_int8, kv_tokens}; /* (DFly2 Q8_0: half its reads) */
   if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
     return e_destroy(e), NULL;
   e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
@@ -102,7 +116,10 @@ static uint64_t e_identity(const void *p) { return hy4_identity(((const Eng *)p)
 
 static void e_stats(const void *p, OsmosStats *s)
 {
-  s->budget = hy4_forward_bytes(((const Eng *)p)->f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  const Hy4Forward *f = ((const Eng *)p)->f;
+  s->budget = hy4_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  s->kv_bytes = hy4_forward_kv_bytes(f), s->kv_pages = hy4_forward_kv_pages(f);
+  s->kv_used = hy4_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run), HY4_MAX_RUNS at a time */
@@ -197,6 +214,9 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_kv_full(const void *p) { return hy4_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return hy4_seq_pages(s); }
+
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER, /* its options (engine_impl.h) */
@@ -208,4 +228,6 @@ const OsmosFamily osmos_hy4 = {
     NULL, /* (its reads apart always) */
     e_whole,
     NULL,
+    e_kv_full,
+    s_pages,
 };

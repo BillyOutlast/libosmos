@@ -126,6 +126,8 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!m || !o)
     return osmos_fail(err, "no model or options"), NULL;
+  if (o->kv_tokens && o->kv_bytes)
+    return osmos_fail(err, "both kv_tokens and kv_bytes given"), NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
@@ -243,6 +245,11 @@ bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e-
 uint32_t osmos_round_tokens(const Osmos *e)
 {
   return !e ? 0 : e->fam->round_tokens ? e->fam->round_tokens(e->impl) : e->round_tokens;
+}
+
+bool osmos_kv_full(const Osmos *e)
+{
+  return e && e->fam->kv_full && e->fam->kv_full(e->impl);
 }
 
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])

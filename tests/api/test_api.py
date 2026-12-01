@@ -998,6 +998,39 @@ class KvQ8(Served, unittest.TestCase):
         self.assertIn("kv_q8", r.stderr)
 
 
+class KvTokens(Served, unittest.TestCase):
+    """osmos.json's kv_tokens and kv_gb: forwarded as --kv-tokens / --kv-gb; mutually exclusive and range-checked"""
+    settings = {"kv_tokens": 16384}
+
+    def test_0_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertIn("--kv-tokens", args)
+        self.assertEqual(args[args.index("--kv-tokens") + 1], "16384")
+
+    def test_1_refused(self):
+        for bad in ({"kv_tokens": 256}, {"kv_tokens": "4096"}, {"kv_gb": 0}, {"kv_tokens": 4096, "kv_gb": 2}):
+            d = tempfile.mkdtemp()
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
+            self.assertTrue("kv_tokens" in r.stderr or "kv_gb" in r.stderr)
+
+
+class KvGb(Served, unittest.TestCase):
+    """osmos.json's kv_gb: forwarded as --kv-gb"""
+    settings = {"kv_gb": 4.5}
+
+    def test_0_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertIn("--kv-gb", args)
+        self.assertEqual(args[args.index("--kv-gb") + 1], "4.5")
+
+
 
 class Int8(Served, unittest.TestCase):
     """osmos.json's int8: false - osmos-serve's --no-int8 (the routed experts' int8 decode off); a bool alone"""

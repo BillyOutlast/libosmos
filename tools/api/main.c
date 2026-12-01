@@ -220,6 +220,21 @@ static unsigned ctx_of(const char *s)
   return n >= API_CTX_MIN ? (unsigned)n : 0;
 }
 
+static unsigned kv_tok_of(const char *s)
+{
+  if (!s || *s < '0' || *s > '9')
+    return 0;
+  errno = 0;
+  char *end = NULL;
+  const unsigned long long v = strtoull(s, &end, 10);
+  const unsigned long long m = !*end ? 1 : (*end == 'k' || *end == 'K') && !end[1] ? 1024
+                               : (*end == 'm' || *end == 'M') && !end[1] ? 1048576 : 0;
+  if (errno || end == s || !m || v > (64ull * 1048576ull) / m)
+    return 0;
+  const unsigned long long n = v * m;
+  return n >= 512u ? (unsigned)n : 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && !strcmp(argv[1], "--version"))
@@ -249,6 +264,13 @@ int main(int argc, char **argv)
       return die("--ctx takes a length from 4096 to 1048576: N, Nk or Nm (524288, 512k, 1m)");
     fprintf(stderr, "osmos-api: context %u (--ctx; the pack's %u)\n", ctx, c.max_context);
     c.max_context = ctx;
+  }
+  if (opt(argc, argv, "--kv-tokens", NULL))
+  {
+    const unsigned kv = kv_tok_of(opt(argc, argv, "--kv-tokens", NULL));
+    if (!kv)
+      return die("--kv-tokens takes a token count from 512 to 64m: N, Nk or Nm");
+    c.kv_tokens = kv, c.kv_gb = 0;
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */

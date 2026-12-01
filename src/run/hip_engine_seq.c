@@ -46,6 +46,7 @@ bool oseq_prompt(OsmosSeq *s, uint32_t end) { return s && s->e->fam->prompt(s->i
 bool oseq_rollback(OsmosSeq *s, uint32_t n) { return s && s->e->fam->rollback(s->impl, n); }
 uint32_t oseq_reach(const OsmosSeq *s) { return s ? s->e->fam->reach(s->impl) : 0; }
 int32_t oseq_position(const OsmosSeq *s) { return s ? s->e->fam->position(s->impl) : -1; }
+uint32_t oseq_pages(const OsmosSeq *s) { return s && s->e->fam->seq_pages ? s->e->fam->seq_pages(s->impl) : 0; }
 uint64_t oseq_state_bytes(const OsmosSeq *s) { return s ? s->e->fam->state_bytes(s->impl) : 0; }
 
 bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])

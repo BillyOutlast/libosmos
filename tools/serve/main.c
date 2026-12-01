@@ -58,6 +58,7 @@
 #include <sys/stat.h>
 
 #include "serve.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/run/fit.h"
 #include "osmos/model/gguf.h"
 #include "osmos/run/gpu.h"
@@ -113,6 +114,27 @@ static bool fill_of(const char *s, uint64_t *bytes)
     return false;
   const double b = gib * (double)(1ull << 30);
   *bytes = b >= 18e18 ? UINT64_MAX : (uint64_t)b;
+  return true;
+}
+
+/* --kv-tokens: "auto" (0) or N, Nk, Nm (at least one KV page: KV_PAGE_TOKENS) */
+static bool kv_tokens_of(const char *s, uint32_t *out)
+{
+  if (!strcmp(s, "auto"))
+    return *out = 0, true;
+  if (*s < '0' || *s > '9')
+    return false;
+  errno = 0;
+  char *end = NULL;
+  const unsigned long long v = strtoull(s, &end, 10);
+  const unsigned long long m = !*end ? 1 : (*end == 'k' || *end == 'K') && !end[1] ? 1024
+                               : (*end == 'm' || *end == 'M') && !end[1] ? 1048576 : 0;
+  if (errno || end == s || !m || v > UINT32_MAX / m)
+    return false;
+  const unsigned long long n = v * m;
+  if (n < KV_PAGE_TOKENS)
+    return false;
+  *out = (uint32_t)n;
   return true;
 }
 
@@ -191,9 +213,9 @@ int main(int argc, char **argv)
   if (!model)
     return die("usage: osmos-serve --model <first shard> [--engram <gguf>] [--picks <file>] [--dspark <dir>] "
                "[--max-context N] [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] "
-               "[--no-guess] [--stream-ngram] [--kv-q8] [--no-int8] [--npu <dir> [--npu-share F]] "
-               "[--overlay <gguf>] [--lsa <maps>] [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] "
-               "[--draft-max N] [--draft-cum F] [--serve]");
+               "[--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8] "
+               "[--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--profile] "
+               "[--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F] [--serve]");
   SlotFlags sf = {opt(argc, argv, "--slot-dir", NULL), 0, 0, 0, 0, 0}; /* (read first: a bad one refused before a build) */
   if (!flag_num(argc, argv, "--slot-cap", 4, 1, 1e6, &sf.cap) || !flag_num(argc, argv, "--slot-gb", 16, 0.001, 1e6, &sf.gb) ||
       !flag_num(argc, argv, "--slot-ram-gb", -1, 0, 1e6, &sf.ram_gb) ||
@@ -225,6 +247,16 @@ int main(int argc, char **argv)
   const int lanes = par ? atoi(par) : 1;
   if (lanes < 1 || lanes > OSMOS_MAX_LANES) /* (a round's lane arrays hold 64) */
     return die("--parallel takes 1 to 64 (OSMOS_MAX_LANES)");
+  const char *kv_tok_arg = opt(argc, argv, "--kv-tokens", NULL);
+  const char *kv_gb_arg = opt(argc, argv, "--kv-gb", NULL);
+  uint32_t kv_tok = 0;
+  if (kv_tok_arg && !kv_tokens_of(kv_tok_arg, &kv_tok))
+    return die("--kv-tokens takes auto or a token count >= 512 (N, Nk or Nm)");
+  double kv_gb = 0;
+  if (kv_gb_arg && (!flag_num(argc, argv, "--kv-gb", 0, 0, 1e6, &kv_gb) || !(kv_gb > 0)))
+    return die("--kv-gb takes a positive number of GiB");
+  if (kv_tok && kv_gb > 0)
+    return die("--kv-tokens and --kv-gb cannot both be given");
   char *list = strdup(opt(argc, argv, "--eos", "1")), *sv_ = NULL;
   for (char *x = strtok_r(list, ",", &sv_); x && sv.n_eos < SERVE_MAX_EOS; x = strtok_r(NULL, ",", &sv_))
     sv.eos[sv.n_eos++] = (int32_t)atol(x);
@@ -257,6 +289,9 @@ int main(int argc, char **argv)
     rc = die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
     goto cleanup;
   }
+  /* Option A default: shared pool holds max_ctx tokens (at least one page per lane for small --max-context) */
+  const uint64_t min_auto = (uint64_t)lanes * KV_PAGE_TOKENS;
+  const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
                           .budget = (uint64_t)(budget * (double)(1ull << 30)),
@@ -271,7 +306,9 @@ int main(int argc, char **argv)
                           .kv_q8 = has(argc, argv, "--kv-q8"),
                           .profile = has(argc, argv, "--profile"),
                           .rope_stages = opt(argc, argv, "--rope-stages", NULL),
-                          .no_int8 = has(argc, argv, "--no-int8")};
+                          .no_int8 = has(argc, argv, "--no-int8"),
+                          .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
+                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u};
   if (!has(argc, argv, "--no-fit-hint"))
     fit_hint_path(&sv, model, argc, argv);
   conv = calloc((size_t)lanes, sizeof *conv);
@@ -287,6 +324,14 @@ int main(int argc, char **argv)
   }
   sv.whole = osmos_whole(sv.e);
   sv.round_tokens = osmos_round_tokens(sv.e);
+  {
+    OsmosStats kst;
+    osmos_stats(sv.e, &kst);
+    if (kst.kv_pages)
+      out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
+          (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
+          kst.kv_page_tokens);
+  }
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   if (!has(argc, argv, "--no-slots") && !open_slots(&sv, model, &sf, err))
@@ -309,9 +354,10 @@ int main(int argc, char **argv)
     OsmosStats st;
     osmos_stats(sv.e, &st);
     fprintf(stderr, "STATS waited %llu reads not guessed (%.0f ms), %llu guessed (%.0f ms); streamed picks %llu, guessed "
-                    "%llu, the guess read %llu\n",
+                    "%llu, the guess read %llu; kv_pool %u/%u pages (%.2f GiB)\n",
             (unsigned long long)st.waits[0], st.wait_ns[0] / 1e6, (unsigned long long)st.waits[1], st.wait_ns[1] / 1e6,
-            (unsigned long long)st.streamed, (unsigned long long)st.guessed, (unsigned long long)st.guess_read);
+            (unsigned long long)st.streamed, (unsigned long long)st.guessed, (unsigned long long)st.guess_read,
+            st.kv_used, st.kv_pages, (double)st.kv_bytes / (double)(1ull << 30));
   }
 cleanup:
   if (conv)

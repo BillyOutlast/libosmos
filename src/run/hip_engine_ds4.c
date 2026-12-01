@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/kvfmt.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/weights.h"
 #include "osmos/ds4/drafter.h"
@@ -86,6 +87,22 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
     return e_destroy(e), NULL;
   e->rows = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used); /* m_open's round_tokens */
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Geometry *g = &m->w->geo;
+    uint64_t page_b = 0;
+    for (int l = 0; l < g->n_layers; l++)
+      if (g->kv_source[l] && g->compress[l])
+      {
+        const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)g->compress[l];
+        page_b += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)g->head_dim);
+        if (g->ix_source[l])
+          page_b += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim);
+      }
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */
   const ForwardOptions fo = {m->w->geo.n_layers,
                              o->max_ctx,
@@ -105,7 +122,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_DS,
                              o->drafter,
                              o->no_int8,
-                             o->kv_tokens};
+                             kv_tokens};
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
@@ -121,6 +138,8 @@ static void e_stats(const void *p, OsmosStats *s)
   forward_guesses(f, &s->streamed, &s->guessed, &s->guess_read);
   forward_waits(f, s->waits, s->wait_ns);
   s->draft_passes = ((const Eng *)p)->draft_passes;
+  s->kv_bytes = forward_kv_bytes(f), s->kv_pages = forward_kv_pages(f);
+  s->kv_used = forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -205,6 +224,9 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_kv_full(const void *p) { return forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return seq_pages(s); }
+
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
@@ -216,4 +238,6 @@ const OsmosFamily osmos_ds4 = {
     NULL, /* (its reads apart always) */
     e_whole,
     NULL,
+    e_kv_full,
+    s_pages,
 };

@@ -63,6 +63,7 @@ static bool one(const SmallPack& p) {
   CHECK(m);
   const uint32_t V = osmos_facts(m).vocab;
   OsmosOptions o = small_pack_options(m, 1024);
+  o.kv_tokens = 4096;  // three concurrent sequences (fresh, s, r) plus refused-step check
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized to this machine as its engine test
