@@ -31,8 +31,11 @@ typedef StatePart Part;
 /* the parts of a sequence at position pos (its rings' latest slot), in the string's order: their count */
 static int parts(const Q4xSeq *s, int32_t pos, Part *p)
 {
-  const Q4xGeometry *g = &s->f->w->geo;
+  const Q4xForward *f = s->f;
+  const Q4xGeometry *g = &f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
+  const uint64_t kv_pb = KV_PAGE_TOKENS * sb.kv_row;
+  const uint64_t ix_pb = (KV_PAGE_TOKENS / (uint64_t)g->ix_ratio) * sb.ix_block;
   int n = 0;
   p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
   for (int l = 0; l < g->n_layers; l++)
@@ -40,14 +43,18 @@ static int parts(const Q4xSeq *s, int32_t pos, Part *p)
       p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
       p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = state_part(s->kc[l], (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->vc[l], (uint64_t)pos * sb.kv_row),
-      p[n++] = state_part(s->ixk[l], (uint64_t)(pos / g->ix_ratio) * sb.ix_block), p[n++] = state_part(s->ixr[l], sb.ix_ring);
+      p[n++] = state_part_paged(f->kc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(f->vc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(f->ixk_pool[l], (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
+      p[n++] = state_part(s->ixr[l], sb.ix_ring);
   /* the MTP head's: its cache, indexer and pending h - a state taken back drafts as the conversation never set aside
      did. without them the head's attention reads the rows another conversation's seeding left (it has no lower bound:
      every position from 0) */
-  if (s->mkc)
-    p[n++] = state_part(s->mkc, (uint64_t)pos * sb.kv_row), p[n++] = state_part(s->mvc, (uint64_t)pos * sb.kv_row),
-    p[n++] = state_part(s->mixk, (uint64_t)(pos / g->ix_ratio) * sb.ix_block), p[n++] = state_part(s->mixr, sb.ix_ring),
+  if (f->mtp)
+    p[n++] = state_part_paged(f->mkc_pool, (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+    p[n++] = state_part_paged(f->mvc_pool, (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+    p[n++] = state_part_paged(f->mixk_pool, (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
+    p[n++] = state_part(s->mixr, sb.ix_ring),
     p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
   return n;
 }
@@ -93,6 +100,7 @@ bool q4x_seq_reset(Q4xSeq *s)
 {
   const Q4xGeometry *g = &s->f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
+  kv_pool_release(s->f->kv_pool, &s->kv);
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
   bool ok = hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess;
   for (int l = 0; ok && l < g->n_layers; l++)
@@ -118,7 +126,7 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
   memset(&h, 0, sizeof h);
   h.magic = STATE_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.pos = s->pos;
   h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
-  h.pend_pos = s->mkc ? s->pend_pos : -1;
+  h.pend_pos = s->f->mtp ? s->pend_pos : -1;
   memcpy(h.last, s->last, sizeof h.last); /* the latest Q4X_MAX_NGRAM: what the n-gram layer reads */
   Part p[MAX_PARTS];
   const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx);
@@ -154,6 +162,10 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
     return refuse(s, err, "a state whose fields are out of range, or not its position's size");
   if ((bad = state_tokens_check(h.last, h.n_last, (uint32_t)s->f->w->geo.n_vocab))) /* (any loaded) */
     return refuse(s, err, bad);
+  s->f->kv_full = false;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &s->f->kv_full, err))
+    return (void)q4x_seq_reset(s), false;
   Part p[MAX_PARTS];
   s->cur = 0, s->back = 0; /* loaded into slot 0, nothing behind it */
   const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx);
@@ -184,6 +196,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   memmove(s->last, s->last + n, (size_t)(keep - (int)n) * sizeof *s->last);
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
   s->pos -= (int32_t)n, s->back -= n;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
     s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   if (s->pend_pos >= s->pos)
@@ -217,8 +230,8 @@ static int mark_parts(const Q4xSeq *s, Part *p)
       p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
     else
       p[n++] = state_part(s->ixr[l], sb.ix_ring);
-  if (s->mkc) /* the head's raw keys' ring and pending h: later tokens change them (its cache rows below the mark they
-                 do not - the same conversation's) */
+  if (s->f->mtp) /* the head's raw keys' ring and pending h: later tokens change them (its cache rows below the mark they
+                    do not - the same conversation's) */
     p[n++] = state_part(s->mixr, sb.ix_ring), p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
   return n;
 }
@@ -243,7 +256,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
   memset(&h, 0, sizeof h);
   h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.pos = s->pos;
   h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
-  h.pend_pos = s->mkc ? s->pend_pos : -1;
+  h.pend_pos = s->f->mtp ? s->pend_pos : -1;
   memcpy(h.last, s->last, sizeof h.last);
   memcpy(out, &h, sizeof h);
   Part p[MAX_PARTS];
@@ -274,6 +287,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
     q4x_seq_reset(s);
     return osmos_fail(err, "a GPU copy failed (the mark's load): the sequence emptied");
   }
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->n_last = h.n_last, s->prompt_end = 0;
   memcpy(s->last, h.last, sizeof h.last);
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */

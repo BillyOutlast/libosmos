@@ -63,6 +63,7 @@ typedef struct OsmosOptions
                               refuse it; NULL the model's) */
   bool no_int8; /* the routed experts' int8 decode off (osmos-serve's --no-int8: a pack's "int8": false, where it
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
+  uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: auto = max_ctx) */
 } OsmosOptions;
 
 /* the NPU's default shares: each model's best measured */

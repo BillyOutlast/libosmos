@@ -75,7 +75,8 @@ bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[O
   else
     ok = ok && first_h(f, s, from, m->hin) && (n == 1 || copy(m->hin + hd, rows, (n - 1) * hd * F));
   ok = ok && head_in(f, n) && q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, n, false) &&
-       q4x_attention_kv(f, L, &(Q4xCache){s->mkc, s->mvc, s->mixk, s->mixr, from, 0, n}, 1, n) &&
+       q4x_attention_kv(f, L, &(Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s->mixr, s->kv.d_pages, from, 0, n},
+                        1, n) &&
        copy(s->pend, rows + (uint64_t)(to - 1 - s->step_pos0) * hd, hd * F);
   if (!ok) /* its f16 overflow, if any, the next draft's or step's read finds (the flag accumulates) */
     return osmos_fail(err, "a GPU call failed (the MTP head's seeding)");
@@ -97,7 +98,7 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
   const uint32_t dv = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V; /* the draft's shortlist: the vocabulary's first rows */
   Q4xCache c[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < n; i++)
-    c[i] = (Q4xCache){s[i]->mkc, s[i]->mvc, s[i]->mixk, s[i]->mixr, pos[i], i, 1};
+    c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, pos[i], i, 1};
   const bool ok =
       tokens_in(f, tok, n) && head_in(f, n) &&
       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false) &&
@@ -136,21 +137,38 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   }
   const uint64_t hd = (uint64_t)f->w->geo.hc * f->w->geo.n_embd;
   Q4xSeq *as[Q4X_MAX_RUNS];
-  uint32_t who[Q4X_MAX_RUNS], na = 0; /* the sequences still drafting, m.hin's rows in their order */
+  uint32_t who[Q4X_MAX_RUNS], limit[Q4X_MAX_RUNS], na = 0; /* sequences still drafting, m.hin's rows in their order */
   int32_t tok[Q4X_MAX_RUNS], pos[Q4X_MAX_RUNS], id[Q4X_MAX_RUNS];
   float cum[Q4X_MAX_RUNS], p[Q4X_MAX_RUNS];
   bool ok = true;
   for (uint32_t i = 0; i < n; i++)
   {
-    counts[i] = 0;
-    if (max && (uint32_t)s[i]->pos < f->max_ctx)
+    counts[i] = 0, limit[i] = 0;
+    if (!max || (uint32_t)s[i]->pos >= f->max_ctx)
+      continue;
+    /* MTP writes draft rows at pos .. pos + max - 1 into mkc_pool/mvc_pool/mixk_pool: best-effort pre-reserve pages
+       past s[i]->pos (trimmed back on exit). If the pool is full, cap this lane's drafts to its owned page horizon. */
+    uint64_t want = (uint64_t)s[i]->pos + max;
+    if (want > f->max_ctx)
+      want = f->max_ctx;
+    if (want > (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS)
+      (void)kv_pool_reserve_one_gpu(f->kv_pool, &s[i]->kv, want, NULL, NULL, NULL);
+    const uint64_t cap = (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS;
+    const uint32_t avail = cap > (uint64_t)s[i]->pos ? (uint32_t)(cap - (uint64_t)s[i]->pos) : 0;
+    limit[i] = max < avail ? max : avail;
+    if (limit[i] > 0)
       who[na] = i, as[na] = s[i], tok[na] = y[i], cum[na] = 1, pos[na] = s[i]->pos,
       ok = ok && first_h(f, s[i], s[i]->pos, f->m.hin + na * hd), na++;
   }
   while (ok && na)
   {
     if (!step(f, as, tok, pos, na, id, p))
+    {
+      (void)hipDeviceSynchronize();
+      for (uint32_t i = 0; i < n; i++)
+        kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
       return osmos_fail(err, "a GPU call failed (an MTP draft)");
+    }
     uint32_t kept = 0;
     for (uint32_t j = 0; ok && j < na; j++)
     {
@@ -158,7 +176,7 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
       if (!draft_accept(p[j], conf_min, cum_min, &cum[j]))
         continue;
       drafts[(uint64_t)i * stride + counts[i]] = id[j], conf[(uint64_t)i * stride + counts[i]] = p[j], counts[i]++;
-      if ((uint32_t)counts[i] >= max || (uint32_t)(pos[j] + 1) >= f->max_ctx)
+      if ((uint32_t)counts[i] >= limit[i] || (uint32_t)(pos[j] + 1) >= f->max_ctx)
         continue;
       if (kept != j) /* its h down to its new row (rows in order: a row only ever moves up) */
         ok = copy(f->m.hin + kept * hd, f->m.hin + j * hd, hd * F);
@@ -166,6 +184,10 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     }
     na = kept;
   }
+  if (!ok)
+    (void)hipDeviceSynchronize();
+  for (uint32_t i = 0; i < n; i++)
+    kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
   return ok || osmos_fail(err, "a GPU call failed (the MTP head's h)");
 }
 

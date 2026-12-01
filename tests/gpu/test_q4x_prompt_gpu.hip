@@ -83,7 +83,9 @@ int main() {
   for (auto& x : p) r = r * 1664525u + 1013904223u, x = (int32_t) ((r >> 8) % (V - 1000)) + 100;
   Q4xWeights* w = q4x_weights_create(g, nullptr, werr);
   CHECK(w);
-  f = q4x_forward_create(w, nullptr, kCtx, kMaxTokens, err);
+  Q4xOptions qo = {};
+  qo.max_ctx = kCtx, qo.max_tokens = kMaxTokens, qo.budget = FIT_BUDGET_NOW, qo.kv_tokens = 3072;
+  f = q4x_forward_create_with(w, nullptr, &qo, err);
   CHECK(f);
   CHECK(!q4x_kept(f, 0) && !q4x_kept(f, kMaxTokens));  // no step yet; a row past a step's
 

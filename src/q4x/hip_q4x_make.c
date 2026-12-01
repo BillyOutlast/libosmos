@@ -69,8 +69,9 @@ void q4x_forward_destroy(Q4xForward *f)
   if (f->ple_copied)
     (void)hipEventDestroy(f->ple_copied);
   attn_core_destroy(f->attn);
-  gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer the forward made (the step's, the MTP head's, the experts'
-                              table, the n-gram stage): from the record - the readers of the stage stopped above */
+  gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer the forward made (the step's, the KV pool's, the MTP head's,
+                              the experts' table, the n-gram stage): from the record - the readers stopped above */
+  kv_pool_destroy(f->kv_pool);
   free(f->sub_seq);
   free(f);
 }
@@ -78,7 +79,7 @@ void q4x_forward_destroy(Q4xForward *f)
 Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t max_ctx, uint32_t max_tokens,
                                char err[OSMOS_ERR])
 {
-  const Q4xOptions o = {max_ctx, max_tokens, false, NULL, 0, NULL, FIT_BUDGET_NOW, NULL, NULL, 0, false}; /* (fit now) */
+  const Q4xOptions o = {.max_ctx = max_ctx, .max_tokens = max_tokens, .budget = FIT_BUDGET_NOW}; /* (fit now) */
   return q4x_forward_create_with(w, mtp, &o, err);
 }
 
@@ -148,16 +149,18 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   for (size_t k = 0; k < sizeof more / sizeof *more; k++)
     for (size_t i = 0; more[k] && i < more[k]->n_tensors; i++)
       weights += more[k]->tensors[i].bytes;
-  if (!q4x_room_left_past(f, f->exp_units ? weights - experts_bytes : weights, "the forward", err))
+  const uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
+  const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, kv_tokens);
+  if (!q4x_room_left_past(f, (f->exp_units ? weights - experts_bytes : weights) + kv_est, "the forward", err))
     return q4x_forward_destroy(f), NULL;
   if (!q4x_upload(f->ledger, f, w->model, w->overlay, skip, &f->dev, err) ||
       (w->overlay && !q4x_upload(f->ledger, NULL, w->overlay, NULL, NULL, &f->ov_dev, err)) || !q4x_buffers(f, err) ||
-      (f->stream_ngram && !q4x_ple_stream(f, err)) ||
+      !q4x_kv_pool_make(f, kv_tokens, err) || (f->stream_ngram && !q4x_ple_stream(f, err)) ||
       (mtp && (!q4x_upload(f->ledger, NULL, mtp->model, NULL, NULL, &f->mtp_dev, err) || !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))))
     return q4x_forward_destroy(f), NULL;
-  /* the fixed part, counted (experts_plan's): the tables read, the records' buffers - not the GPU's free memory
-     before and after, which anything else moves */
+  /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) - not the GPU's
+     free memory before and after, which anything else moves */
   f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) + gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
                    (mtp ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) + f->bufs.bytes;
@@ -169,6 +172,15 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
 }
 
 uint64_t q4x_forward_bytes(const Q4xForward *f) { return f ? f->fixed_bytes + f->pinned_bytes : 0; }
+uint64_t q4x_forward_kv_bytes(const Q4xForward *f) { return f ? f->kv_bytes : 0; }
+uint32_t q4x_forward_kv_pages(const Q4xForward *f) { return f ? kv_pool_total(f->kv_pool) : 0; }
+uint32_t q4x_forward_kv_used(const Q4xForward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
+bool q4x_forward_kv_full(const Q4xForward *f) { return f && f->kv_full; }
+void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, seed);
+}
 
 bool q4x_forward_whole(const Q4xForward *f) { return f && f->mem && membrane_whole(f->mem); }
 
@@ -197,6 +209,7 @@ void q4x_seq_destroy(Q4xSeq *s)
 {
   if (!s)
     return;
+  kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
   gpu_bufs_free(&s->bufs); /* every GPU buffer it made: from its record */
   free(s->step_tok);
   free(s);
@@ -212,15 +225,13 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
-  const uint64_t pools = f->max_ctx / (uint64_t)g->ix_ratio + 1; /* an attention's pooled keys: its blocks */
-  bool ok = q4x_seq_alloc(s, &s->ple_hist, Q4X_SLOTS * sb.ple);
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
+            q4x_seq_alloc(s, &s->ple_hist, Q4X_SLOTS * sb.ple);
   for (int l = 0; ok && l < g->n_layers; l++)
     ok = g->recurrent[l] ? q4x_seq_alloc(s, &s->ssm[l], Q4X_SLOTS * sb.ssm) && q4x_seq_alloc(s, &s->conv[l], Q4X_SLOTS * sb.conv)
-                         : q4x_seq_alloc(s, &s->kc[l], f->max_ctx * sb.kv_row) && q4x_seq_alloc(s, &s->vc[l], f->max_ctx * sb.kv_row) &&
-                               q4x_seq_alloc(s, &s->ixk[l], pools * sb.ix_block) && q4x_seq_alloc(s, &s->ixr[l], sb.ix_ring);
-  if (ok && f->mtp) /* the head's cache and indexer, its pending h, its last step's tokens */
-    ok = q4x_seq_alloc(s, &s->mkc, f->max_ctx * sb.kv_row) && q4x_seq_alloc(s, &s->mvc, f->max_ctx * sb.kv_row) &&
-         q4x_seq_alloc(s, &s->mixk, pools * sb.ix_block) && q4x_seq_alloc(s, &s->mixr, sb.ix_ring) &&
+                         : q4x_seq_alloc(s, &s->ixr[l], sb.ix_ring);
+  if (ok && f->mtp) /* the head's O(1) raw keys ring, its pending h, its last step's tokens (KV/ixk live in f->kv_pool) */
+    ok = q4x_seq_alloc(s, &s->mixr, sb.ix_ring) &&
          q4x_seq_alloc(s, &s->pend, (uint64_t)g->hc * g->n_embd * F) && (s->step_tok = calloc(f->max_tokens, 4));
   const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
   for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings */
@@ -233,3 +244,4 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
 }
 
 int32_t q4x_seq_position(const Q4xSeq *s) { return s ? s->pos : -1; }
+uint32_t q4x_seq_pages(const Q4xSeq *s) { return s ? s->kv.n_pages : 0; }

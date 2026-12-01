@@ -257,12 +257,21 @@ int main(int argc, char **argv)
     rc = die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
     goto cleanup;
   }
-  const OsmosOptions o = {sv.max_ctx,     sv.max_tokens,     (uint64_t)(budget * (double)(1ull << 30)),
-                          opt(argc, argv, "--picks", NULL), has(argc, argv, "--no-guess"),
-                          opt(argc, argv, "--dspark", NULL), true, sv.ram_kept, has(argc, argv, "--stream-ngram"),
-                          opt(argc, argv, "--npu", NULL), npu_share, has(argc, argv, "--kv-q8"),
-                          has(argc, argv, "--profile"), opt(argc, argv, "--rope-stages", NULL),
-                          has(argc, argv, "--no-int8")};
+  const OsmosOptions o = {.max_ctx = sv.max_ctx,
+                          .max_tokens = sv.max_tokens,
+                          .budget = (uint64_t)(budget * (double)(1ull << 30)),
+                          .picks = opt(argc, argv, "--picks", NULL),
+                          .no_guess = has(argc, argv, "--no-guess"),
+                          .drafter = opt(argc, argv, "--dspark", NULL),
+                          .fill_set = true,
+                          .fill = sv.ram_kept,
+                          .stream_ngram = has(argc, argv, "--stream-ngram"),
+                          .npu = opt(argc, argv, "--npu", NULL),
+                          .npu_share = npu_share,
+                          .kv_q8 = has(argc, argv, "--kv-q8"),
+                          .profile = has(argc, argv, "--profile"),
+                          .rope_stages = opt(argc, argv, "--rope-stages", NULL),
+                          .no_int8 = has(argc, argv, "--no-int8")};
   if (!has(argc, argv, "--no-fit-hint"))
     fit_hint_path(&sv, model, argc, argv);
   conv = calloc((size_t)lanes, sizeof *conv);

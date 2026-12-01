@@ -147,9 +147,10 @@ static bool kv_put_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, const
     uint8_t *kc = r->s->kc[l], *vc = r->s->vc[l];
     const uint32_t p = (uint32_t)r->s->pos, at = sliding ? p % f->ring : p;
     const uint32_t first = sliding && at + r->len > f->ring ? f->ring - at : r->len;
-    pr[n_pr++] = (Q4xKvPutRun){k, v, kc + at * row, vc + at * row, first};
+    pr[n_pr++] = (Q4xKvPutRun){.k = k, .v = v, .kc = kc + at * row, .vc = vc + at * row, .n_tok = first};
     if (first < r->len)
-      pr[n_pr++] = (Q4xKvPutRun){k + (uint64_t)first * kv, v + (uint64_t)first * kv, kc, vc, r->len - first};
+      pr[n_pr++] = (Q4xKvPutRun){.k = k + (uint64_t)first * kv, .v = v + (uint64_t)first * kv, .kc = kc, .vc = vc,
+                                 .n_tok = r->len - first};
   }
   return q4x_kv_put_runs(pr, n_pr, kv, f->st);
 }

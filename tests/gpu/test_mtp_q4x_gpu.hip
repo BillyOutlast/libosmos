@@ -120,7 +120,8 @@ static void restored(Osmos* e, const std::vector<int32_t>& ids) {
 // greedy decode plain, then drafted the server's way, on an engine with the drafter at path: the same tokens
 static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path, const char* name) {
   char err[OSMOS_ERR] = "";
-  const OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
+  OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
+  o.kv_tokens = 2048;  // drafted_together holds 3 live sequences (up to 4 pages with near_the_end)
   Osmos* e = osmos_create(m, &o, err);
   if (!e) std::fprintf(stderr, "  %s\n", err);
   CHECK(e);

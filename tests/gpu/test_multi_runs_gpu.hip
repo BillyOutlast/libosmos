@@ -235,7 +235,7 @@ static void test_q4x_qk_and_kv_put_runs() {
       kc_ref[r] = dev_zero<uint8_t>(nr * rb), vc_ref[r] = dev_zero<uint8_t>(nr * rb);
       kc_got[r] = dev_zero<uint8_t>(nr * rb), vc_got[r] = dev_zero<uint8_t>(nr * rb);
       CHECK(q4x_kv_put(k_ref + (size_t) off * KV * D, dvf + (size_t) off * KV * D, nr, KV * D, kc_ref[r], vc_ref[r], nullptr));
-      pruns[r] = {k_got + (size_t) off * KV * D, dvf + (size_t) off * KV * D, kc_got[r], vc_got[r], nr};
+      pruns[r] = {k_got + (size_t) off * KV * D, dvf + (size_t) off * KV * D, kc_got[r], vc_got[r], nr, 0, nullptr, 0};
       off += nr;
     }
     CHECK(q4x_qk_runs(qruns, S, H, KV, D, &rope, dqn, dkn, 1e-6f, nullptr));
@@ -254,7 +254,62 @@ static void test_q4x_qk_and_kv_put_runs() {
     (void) hipFree(q_ref), (void) hipFree(q_got), (void) hipFree(k_ref), (void) hipFree(k_got);
     if (has_gate) (void) hipFree(g_ref), (void) hipFree(g_got);
   }
-  std::printf("  q4x_qk_runs & q4x_kv_put_runs: LFM3 (128, no gate) & Q4x (256, gate) bit-exact\n");
+  {  // paged q4x_kv_put_runs across a 512-token boundary into shuffled physical pages with 0x5A-poisoned gaps
+    constexpr uint32_t KV = 2, D = 256, PAGE = 512, PHYS = 5;
+    const uint64_t rb = q4x_kv_row_bytes(KV * D);
+    const std::vector<int32_t> bt0 = {3, 1}, bt1 = {4, 0};  // page 2 untouched (0x5A)
+    int32_t *dbt0 = dev_up(bt0), *dbt1 = dev_up(bt1);
+    const uint32_t n0 = 19, n1 = 7;
+    const int32_t p0 = 505, p1 = 510;  // both cross 512!
+    std::vector<float> k0((size_t) n0 * KV * D), v0((size_t) n0 * KV * D);
+    std::vector<float> k1((size_t) n1 * KV * D), v1((size_t) n1 * KV * D);
+    for (auto& x : k0) x = urnd(1.0f);
+    for (auto& x : v0) x = urnd(1.0f);
+    for (auto& x : k1) x = urnd(1.0f);
+    for (auto& x : v1) x = urnd(1.0f);
+    float *dk0 = dev_up(k0), *dv0 = dev_up(v0), *dk1 = dev_up(k1), *dv1 = dev_up(v1);
+    uint8_t *rk0 = dev_zero<uint8_t>(n0 * rb), *rv0 = dev_zero<uint8_t>(n0 * rb);
+    uint8_t *rk1 = dev_zero<uint8_t>(n1 * rb), *rv1 = dev_zero<uint8_t>(n1 * rb);
+    CHECK(q4x_kv_put(dk0, dv0, n0, KV * D, rk0, rv0, nullptr));
+    CHECK(q4x_kv_put(dk1, dv1, n1, KV * D, rk1, rv1, nullptr));
+    const size_t pbytes = (size_t) PHYS * PAGE * rb;
+    uint8_t *pk = dev_zero<uint8_t>(pbytes), *pv = dev_zero<uint8_t>(pbytes);
+    CHECK(hipMemset(pk, 0x5A, pbytes) == hipSuccess && hipMemset(pv, 0x5A, pbytes) == hipSuccess);
+    Q4xKvPutRun pr[2] = {
+        {dk0, dv0, pk, pv, n0, p0, dbt0, PAGE},
+        {dk1, dv1, pk, pv, n1, p1, dbt1, PAGE},
+    };
+    CHECK(q4x_kv_put_runs(pr, 2, KV * D, nullptr));
+    std::vector<uint8_t> ek(pbytes, 0x5A), ev(pbytes, 0x5A);
+    const auto hk0 = dev_down(rk0, n0 * rb), hv0 = dev_down(rv0, n0 * rb);
+    const auto hk1 = dev_down(rk1, n1 * rb), hv1 = dev_down(rv1, n1 * rb);
+    for (uint32_t t = 0; t < n0; t++) {
+      const uint32_t lp = (uint32_t) p0 + t;
+      const size_t dst = (size_t) bt0[lp / PAGE] * PAGE + (lp % PAGE);
+      std::memcpy(ek.data() + dst * rb, hk0.data() + t * rb, rb);
+      std::memcpy(ev.data() + dst * rb, hv0.data() + t * rb, rb);
+    }
+    for (uint32_t t = 0; t < n1; t++) {
+      const uint32_t lp = (uint32_t) p1 + t;
+      const size_t dst = (size_t) bt1[lp / PAGE] * PAGE + (lp % PAGE);
+      std::memcpy(ek.data() + dst * rb, hk1.data() + t * rb, rb);
+      std::memcpy(ev.data() + dst * rb, hv1.data() + t * rb, rb);
+    }
+    CHECK(dev_down(pk, pbytes) == ek && dev_down(pv, pbytes) == ev);
+    Q4xKvPutRun bad = pr[0];
+    bad.page_size = 0;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad.page_size = 300;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad.block_table = nullptr, bad.page_size = PAGE;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad = pr[0], bad.pos0 = -1;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    (void) hipFree(dbt0), (void) hipFree(dbt1), (void) hipFree(dk0), (void) hipFree(dv0), (void) hipFree(dk1),
+        (void) hipFree(dv1), (void) hipFree(rk0), (void) hipFree(rv0), (void) hipFree(rk1), (void) hipFree(rv1),
+        (void) hipFree(pk), (void) hipFree(pv);
+  }
+  std::printf("  q4x_qk_runs & q4x_kv_put_runs: LFM3 (128, no gate) & Q4x (256, gate) + paged bit-exact\n");
 }
 
 static void test_attn_core_many_lfm3() {
@@ -541,7 +596,7 @@ static void test_q4x_ix_runs() {
     CHECK(q4x_ix_pool(draw + (size_t) off * Q4X_IX_DIM, nr, pos0[r], RATIO, ring_ref[r], RING_ROWS, &rope, dkn, 1e-6f,
                       pool_ref[r], nullptr));
     qruns[r] = {diq + (size_t) off * HEADS * Q4X_IX_DIM, q_got + (size_t) off * HEADS * Q4X_IX_DIM, nr, pos0[r]};
-    pruns[r] = {draw + (size_t) off * Q4X_IX_DIM, ring_got[r], pool_got[r], nr, pos0[r]};
+    pruns[r] = {draw + (size_t) off * Q4X_IX_DIM, ring_got[r], pool_got[r], nr, pos0[r], nullptr, 0};
     off += nr;
   }
   CHECK(q4x_ix_q_runs(qruns, S, HEADS, &rope, dqn, 1e-6f, nullptr));
@@ -597,7 +652,7 @@ static void test_q4x_ix_runs() {
         CHECK(q4x_ix_pick(dq + (size_t) o2 * HEADS * Q4X_IX_DIM, dpool[r], nr, HEADS, pick_pos[pc][r], RATIO, BLOCKS,
                           dscratch, sc_floats, sel_ref + (size_t) o2 * BLOCKS, np_ref + o2, nullptr));
         pkruns[r] = {dq + (size_t) o2 * HEADS * Q4X_IX_DIM, dpool[r], sel_got + (size_t) o2 * BLOCKS, np_got + o2, nr,
-                     pick_pos[pc][r]};
+                     pick_pos[pc][r], nullptr, 0};
         o2 += nr;
       }
       CHECK(q4x_ix_pick_runs(pkruns, S, HEADS, RATIO, BLOCKS, dscratch, sc_floats, nullptr));
@@ -619,8 +674,79 @@ static void test_q4x_ix_runs() {
     }
   }
   CHECK(!q4x_ix_pick_runs(nullptr, 1, HEADS, RATIO, BLOCKS, dscratch, sc_floats, nullptr));
+  // 3) paged q4x_ix_pool_runs & q4x_ix_pick_runs (ratio=4, page=512 -> 128 blocks/page, shuffled pages + poisoned gaps)
+  //    covers small-runs (n<=8), plain (n=16), blocked (n=40), and forced naive score kernels
+  {
+    constexpr uint32_t R4 = 4, PAGE = 512, BPP = PAGE / R4, BLK = 64, NPAGES = 6, PHYS = 9;
+    constexpr uint32_t RING4 = R4 - 1 + 8;
+    const std::vector<int32_t> bt = {7, 2, 5, 0, 8, 3};  // pages 1, 4, 6 poisoned
+    int32_t* dbt = dev_up(bt);
+    const uint32_t total_tok = NPAGES * PAGE - 20;  // 3052 tokens = 763 pooled blocks > BLK (64)
+    const uint32_t total_blk = total_tok / R4;
+    std::vector<float> raw_all((size_t) total_tok * Q4X_IX_DIM);
+    for (auto& v : raw_all) v = urnd(1.0f);
+    float* draw_all = dev_up(raw_all);
+    float *ring_c = dev_zero<float>((size_t) RING4 * Q4X_IX_DIM), *ring_p = dev_zero<float>((size_t) RING4 * Q4X_IX_DIM);
+    float* pool_c = dev_zero<float>((size_t) total_blk * Q4X_IX_DIM);
+    float* pool_p = dev_zero<float>((size_t) PHYS * BPP * Q4X_IX_DIM);
+    CHECK(hipMemset(pool_p, 0x5A, (size_t) PHYS * BPP * Q4X_IX_DIM * 4) == hipSuccess);
+    CHECK(q4x_ix_pool(draw_all, total_tok, 0, R4, ring_c, RING4, &rope, dkn, 1e-6f, pool_c, nullptr));
+    // feed paged pool in two pieces crossing 512-token boundaries (1021 + rest)
+    const uint32_t split = 1021;
+    Q4xIxPoolRun p1 = {draw_all, ring_p, pool_p, split, 0, dbt, PAGE};
+    Q4xIxPoolRun p2 = {draw_all + (size_t) split * Q4X_IX_DIM, ring_p, pool_p, total_tok - split, (int32_t) split, dbt,
+                       PAGE};
+    CHECK(q4x_ix_pool_runs(&p1, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    CHECK(q4x_ix_pool_runs(&p2, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    const auto pc_h = dev_down(pool_c, (size_t) total_blk * Q4X_IX_DIM);
+    const auto pp_h = dev_down(pool_p, (size_t) PHYS * BPP * Q4X_IX_DIM);
+    std::vector<float> pexp((size_t) PHYS * BPP * Q4X_IX_DIM);
+    std::memset(pexp.data(), 0x5A, pexp.size() * 4);
+    for (uint32_t j = 0; j < total_blk; j++) {
+      const uint32_t pj = (uint32_t) bt[j / BPP] * BPP + (j % BPP);
+      std::memcpy(pexp.data() + (size_t) pj * Q4X_IX_DIM, pc_h.data() + (size_t) j * Q4X_IX_DIM, Q4X_IX_DIM * 4);
+    }
+    CHECK(std::memcmp(pp_h.data(), pexp.data(), pexp.size() * 4) == 0);
+    // Test all score kernels: n=3 (small), n=16 (plain), n=40 (blocked), and batched 2-run small
+    for (uint32_t nq : {3u, 16u, 40u}) {
+      const int32_t qp0 = (int32_t) (total_tok - nq);
+      std::vector<float> qv((size_t) nq * HEADS * Q4X_IX_DIM);
+      for (auto& v : qv) v = urnd(1.0f);
+      float* dq = dev_up(qv);
+      int32_t *s_ref = dev_zero<int32_t>((size_t) nq * BLK), *s_got = dev_zero<int32_t>((size_t) nq * BLK);
+      int32_t *n_ref = dev_zero<int32_t>(nq), *n_got = dev_zero<int32_t>(nq);
+      CHECK(q4x_ix_pick(dq, pool_c, nq, HEADS, qp0, R4, BLK, dscratch, sc_floats, s_ref, n_ref, nullptr));
+      Q4xIxPickRun pk = {dq, pool_p, s_got, n_got, nq, qp0, dbt, PAGE};
+      CHECK(q4x_ix_pick_runs(&pk, 1, HEADS, R4, BLK, dscratch, sc_floats, nullptr));
+      CHECK(dev_down(n_ref, nq) == dev_down(n_got, nq));
+      CHECK(dev_down(s_ref, (size_t) nq * BLK) == dev_down(s_got, (size_t) nq * BLK));
+      if (nq == 3u) {  // also verify batched multi-run small kernel (m=2)
+        int32_t *s2 = dev_zero<int32_t>((size_t) 2 * nq * BLK), *n2 = dev_zero<int32_t>(2 * nq);
+        Q4xIxPickRun pks[2] = {
+            {dq, pool_p, s2, n2, nq, qp0, dbt, PAGE},
+            {dq, pool_p, s2 + (size_t) nq * BLK, n2 + nq, nq, qp0, dbt, PAGE},
+        };
+        CHECK(q4x_ix_pick_runs(pks, 2, HEADS, R4, BLK, dscratch, sc_floats, nullptr));
+        const auto s2_h = dev_down(s2, (size_t) 2 * nq * BLK), sr_h = dev_down(s_ref, (size_t) nq * BLK);
+        CHECK(std::memcmp(s2_h.data(), sr_h.data(), (size_t) nq * BLK * 4) == 0);
+        CHECK(std::memcmp(s2_h.data() + (size_t) nq * BLK, sr_h.data(), (size_t) nq * BLK * 4) == 0);
+        (void) hipFree(s2), (void) hipFree(n2);
+      }
+      (void) hipFree(dq), (void) hipFree(s_ref), (void) hipFree(s_got), (void) hipFree(n_ref), (void) hipFree(n_got);
+    }
+    // Refusals: mismatched block_table / page_size, non-power-of-2 page_size, page_size < ratio
+    Q4xIxPoolRun badp = p1;
+    badp.page_size = 0;
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    badp.page_size = 300;
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    badp.page_size = 2;  // < ratio
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    (void) hipFree(dbt), (void) hipFree(draw_all), (void) hipFree(ring_c), (void) hipFree(ring_p),
+        (void) hipFree(pool_c), (void) hipFree(pool_p);
+  }
   (void) hipFree(dscratch), (void) hipFree(dqn), (void) hipFree(dkn);
-  std::printf("  q4x_ix_{q,pool,pick}_runs: 8 seqs (nv<=blocks, nv>blocks, ties, mixed n_tok) bit-exact\n");
+  std::printf("  q4x_ix_{q,pool,pick}_runs: 8 seqs (nv<=blocks, nv>blocks, ties, mixed n_tok) + paged bit-exact\n");
 }
 
 static void test_attn_core_many_q4x() {

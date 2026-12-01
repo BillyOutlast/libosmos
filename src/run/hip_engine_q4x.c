@@ -99,9 +99,16 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
-  const Q4xOptions qo = {o->max_ctx,  step,
-                         o->stream_ngram, NULL, 0, e->df, o->budget, ledger,
-                         o->npu, o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN, o->no_int8};
+  const Q4xOptions qo = {.max_ctx = o->max_ctx,
+                         .max_tokens = step,
+                         .stream_ngram = o->stream_ngram,
+                         .dflash = e->df,
+                         .budget = o->budget,
+                         .ledger = ledger,
+                         .npu = o->npu,
+                         .npu_share = o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN,
+                         .no_int8 = o->no_int8,
+                         .kv_tokens = o->kv_tokens};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1);

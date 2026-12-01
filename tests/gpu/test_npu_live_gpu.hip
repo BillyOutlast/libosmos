@@ -245,7 +245,7 @@ static void test_q4x_e2e_determinism(const char* model_path, const char* npu_dir
   if (!w) { std::fprintf(stderr, "q4x_weights_create: %s\n", err); std::_Exit(1); }
   Q4xOptions o = {};
   o.max_ctx = 512, o.max_tokens = 256, o.stream_ngram = true, o.budget = FIT_BUDGET_NOW;
-  o.ledger = l, o.npu = npu_dir, o.npu_share = 0.15f;
+  o.ledger = l, o.npu = npu_dir, o.npu_share = 0.15f, o.kv_tokens = 1024;
   Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
   if (!f) { std::fprintf(stderr, "q4x_forward_create_with: %s\n", err); std::_Exit(1); }
 

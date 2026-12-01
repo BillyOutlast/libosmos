@@ -216,7 +216,9 @@ static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   const uint32_t D = (uint32_t)g->n_embd, ratio = (uint32_t)g->ix_ratio;
   Q4xIxPoolRun pr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
-    pr[i] = (Q4xIxPoolRun){b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, c[i].ixr, c[i].ixk, c[i].n, c[i].pos};
+    pr[i] = (Q4xIxPoolRun){.raw = b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, .ring = c[i].ixr, .pooled = c[i].ixk,
+                           .n_tok = c[i].n, .pos0 = c[i].pos, .block_table = c[i].block_table,
+                           .page_size = KV_PAGE_TOKENS};
   return mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM) &&
          q4x_ix_pool_runs(pr, runs, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
 }
@@ -235,7 +237,9 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   {
     const uint64_t t0 = c[i].t0;
     qr[i] = (Q4xIxQRun){b->iqr + t0 * ixq, b->iq + t0 * ixq, c[i].n, c[i].pos};
-    pkr[i] = (Q4xIxPickRun){b->iq + t0 * ixq, c[i].ixk, b->sel + t0 * blocks, b->npick + t0, c[i].n, c[i].pos};
+    pkr[i] = (Q4xIxPickRun){.q = b->iq + t0 * ixq, .pooled = c[i].ixk, .sel = b->sel + t0 * blocks,
+                            .npick = b->npick + t0, .n_tok = c[i].n, .pos0 = c[i].pos,
+                            .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
   }
   return mat(f, L->ix_q, ixq, D, b->mixed, D, n, b->iqr, ixq) &&
          q4x_ix_q_runs(qr, runs, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, f->st) &&
@@ -250,7 +254,6 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
   Q4xBuf *b = &f->b;
   const uint32_t kvh = (uint32_t)g->n_kv_heads, hd = (uint32_t)g->head_dim, q = (uint32_t)g->n_heads * hd;
   const uint32_t kv = kvh * hd;
-  const uint64_t row = q4x_kv_row_bytes(kv);
   Q4xQkRun qr[Q4X_MAX_RUNS];
   Q4xKvPutRun pr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
@@ -258,8 +261,8 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
     const uint64_t t0 = c[i].t0;
     qr[i] = (Q4xQkRun){b->qf + t0 * 2 * q, b->kr + t0 * kv, b->q + t0 * q, b->gt + t0 * q, b->kq + t0 * kv, c[i].n,
                        c[i].pos};
-    pr[i] = (Q4xKvPutRun){b->kq + t0 * kv, b->vr + t0 * kv, c[i].kc + (uint64_t)c[i].pos * row,
-                          c[i].vc + (uint64_t)c[i].pos * row, c[i].n};
+    pr[i] = (Q4xKvPutRun){.k = b->kq + t0 * kv, .v = b->vr + t0 * kv, .kc = c[i].kc, .vc = c[i].vc, .n_tok = c[i].n,
+                          .pos0 = c[i].pos, .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
   }
   return q4x_qk_runs(qr, runs, heads, kvh, hd, &f->rope, q4x_fv(f, L->q_norm), q4x_fv(f, L->k_norm), g->rms_eps,
                      NULL) &&
@@ -298,7 +301,8 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                        .n_tok = c[i].n,
                        .pos0 = (uint32_t)c[i].pos,
                        .keys = {.k = c[i].kc, .v = c[i].vc, .n_keys = (uint32_t)c[i].pos + c[i].n,
-                                .sel = b->sel + t0 * blocks, .npick = b->npick + t0, .stride = blocks},
+                                .sel = b->sel + t0 * blocks, .npick = b->npick + t0, .stride = blocks,
+                                .block_table = c[i].block_table},
                        .gate = b->gt + t0 * q,
                        .out = b->ao + t0 * q,
                        .x16 = all ? all->x16 : NULL,
