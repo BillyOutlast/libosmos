@@ -29,13 +29,14 @@ constexpr uint32_t kVerify[kRuns] = {5, 1, 3, 2};    // a drafted round's: 11 ro
 constexpr uint32_t kDecodes = 6;                     // rounds of a token a run
 constexpr uint32_t kMaxTokens = 128;
 
-static Ink2Forward* forward(const Ink2Weights* w, bool whole, bool no_int8) {
+static Ink2Forward* forward(const Ink2Weights* w, bool whole, bool no_int8, uint32_t max_ctx = 1024,
+                            uint32_t kv_tokens = 4096) {
   uint64_t experts = 0;
   for (int l = 0; l < w->geo.n_layers; l++)
     experts += w->layer[l].exp_gate->bytes + w->layer[l].exp_up->bytes + w->layer[l].exp_down->bytes;
   Ink2Options o = {};
-  o.max_ctx = 1024, o.max_tokens = kMaxTokens, o.room = whole ? 2 * experts : experts / 2, o.logit_rows = kMaxTokens;
-  o.no_int8 = no_int8;
+  o.max_ctx = max_ctx, o.max_tokens = kMaxTokens, o.room = whole ? 2 * experts : experts / 2, o.logit_rows = kMaxTokens;
+  o.no_int8 = no_int8, o.kv_tokens = kv_tokens;
   char err[OSMOS_ERR] = "";
   Ink2Forward* f = ink2_forward_create(w, &o, err);
   if (!f) std::fprintf(stderr, "  ink2_forward_create: %s\n", err);
@@ -59,6 +60,7 @@ static std::vector<float> step(Ink2Forward* f, Ink2Seq* const* seqs, const uint3
 
 static void one(const Ink2Weights* w, const char* name, bool whole, bool no_int8) {
   Ink2Forward* f = forward(w, whole, no_int8);
+  ink2_forward_kv_shuffle(f, 42);
   const uint32_t V = (uint32_t) w->geo.n_vocab;
   char err[OSMOS_ERR] = "";
   Ink2Seq *alone[kRuns], *together[kRuns];
@@ -110,6 +112,135 @@ static void one(const Ink2Weights* w, const char* name, bool whole, bool no_int8
   ink2_forward_destroy(f);
 }
 
+struct MemState {
+  std::vector<uint8_t> buf;
+  size_t off = 0;
+};
+static bool mem_sink(void* ctx, const void* src, uint64_t n) {
+  auto* m = static_cast<MemState*>(ctx);
+  const auto* p = static_cast<const uint8_t*>(src);
+  m->buf.insert(m->buf.end(), p, p + n);
+  return true;
+}
+static bool mem_source(void* ctx, void* dst, uint64_t n) {
+  auto* m = static_cast<MemState*>(ctx);
+  if (m->off + n > m->buf.size()) return false;
+  std::memcpy(dst, m->buf.data() + m->off, n);
+  m->off += n;
+  return true;
+}
+
+// Paged KV pool lifecycle across the 512-token page boundary: shuffled non-contiguous bit-exactness, tight-pool
+// non-breaking refusal, save/load round-trip across page reshuffles, mark_load and rollback page trimming
+static void paged_lifecycle(const Ink2Weights* w, const char* name, bool whole) {
+  const uint32_t V = (uint32_t) w->geo.n_vocab;
+  char err[OSMOS_ERR] = "";
+  std::mt19937 rng(220);
+  std::uniform_int_distribution<int32_t> tok(0, (int32_t) V - 1);
+  std::vector<int32_t> ids(600);
+  for (auto& x : ids) x = tok(rng);
+
+  // 1) Cross-page shuffled bit-exactness + save/load + mark_load + rollback page trimming
+  Ink2Forward* f = forward(w, whole, false, 1536, 3072);  // 6 pages
+  CHECK(ink2_forward_kv_pages(f) == 6 && ink2_forward_kv_used(f) == 0 && ink2_forward_kv_bytes(f) > 0);
+  Ink2Seq* ref = ink2_seq_create(f, err);
+  CHECK(ref);
+  auto feed = [&](Ink2Seq* s, uint32_t from, uint32_t to) -> std::vector<float> {
+    std::vector<float> last;
+    for (uint32_t at = from; at < to;) {
+      const uint32_t n = std::min(kMaxTokens, to - at);
+      last = step(f, &s, &n, 1, std::vector<int32_t>(ids.begin() + at, ids.begin() + at + n), n > 1, V);
+      at += n;
+    }
+    return last;
+  };
+  const auto ref_400 = feed(ref, 0, 400);
+  CHECK(ink2_seq_pages(ref) == 1 && ink2_forward_kv_used(f) == 1);
+  const auto ref_540 = feed(ref, 400, 540);
+  CHECK(ink2_seq_pages(ref) == 2 && ink2_forward_kv_used(f) == 2);
+  const auto ref_541 = feed(ref, 540, 541);
+
+  // Shuffled pool: second sequence gets non-contiguous physical pages
+  ink2_forward_kv_shuffle(f, 1337);
+  Ink2Seq* sh = ink2_seq_create(f, err);
+  CHECK(sh);
+  const auto sh_400 = feed(sh, 0, 400);
+  CHECK(sh_400 == ref_400 && ink2_seq_pages(sh) == 1 && ink2_forward_kv_used(f) == 3);
+  std::vector<uint8_t> mark(ink2_seq_mark_bytes(sh));
+  CHECK(ink2_seq_mark_save(sh, mark.data(), mark.size(), err));
+  const auto sh_540 = feed(sh, 400, 540);
+  CHECK(sh_540 == ref_540 && ink2_seq_pages(sh) == 2 && ink2_forward_kv_used(f) == 4);
+
+  // Save/load across shuffled pages
+  MemState saved;
+  CHECK(ink2_seq_save_to(sh, mem_sink, &saved, err));
+  CHECK(saved.buf.size() == ink2_seq_state_bytes(sh));
+  ink2_forward_kv_shuffle(f, 9999);
+  Ink2Seq* loaded = ink2_seq_create(f, err);
+  CHECK(loaded && ink2_seq_load_from(loaded, saved.buf.size(), mem_source, &saved, err));
+  CHECK(ink2_seq_position(loaded) == 540 && ink2_seq_pages(loaded) == 2 && ink2_forward_kv_used(f) == 6);
+  const auto ld_541 = feed(loaded, 540, 541);
+  CHECK(ld_541 == ref_541);
+  ink2_seq_destroy(loaded);
+  CHECK(ink2_forward_kv_used(f) == 4);
+
+  // mark_load releases tail page (2 -> 1) and reproduces bit-exact continuation
+  CHECK(ink2_seq_mark_load(sh, mark.data(), mark.size(), err));
+  CHECK(ink2_seq_position(sh) == 400 && ink2_seq_pages(sh) == 1 && ink2_forward_kv_used(f) == 3);
+  CHECK(feed(sh, 400, 540) == ref_540);
+  CHECK(ink2_seq_pages(sh) == 2 && ink2_forward_kv_used(f) == 4);
+
+  // Rollback across page boundary (510 -> 514 -> rollback 4 -> 510) trims tail page
+  CHECK(ink2_seq_reset(sh, err) && ink2_seq_pages(sh) == 0 && ink2_forward_kv_used(f) == 2);
+  feed(sh, 0, 510);
+  CHECK(ink2_seq_pages(sh) == 1 && ink2_forward_kv_used(f) == 3);
+  feed(sh, 510, 514);
+  CHECK(ink2_seq_pages(sh) == 2 && ink2_forward_kv_used(f) == 4);
+  CHECK(ink2_seq_rollback(sh, 4) && ink2_seq_position(sh) == 510 && ink2_seq_pages(sh) == 1 &&
+        ink2_forward_kv_used(f) == 3);
+
+  ink2_seq_destroy(sh), ink2_seq_destroy(ref);
+  CHECK(ink2_forward_kv_used(f) == 0);
+  ink2_forward_destroy(f);
+
+  // 2) Tight pool (1 page = 512 tokens): non-breaking refusal keeps both sequences healthy
+  Ink2Forward* tf = forward(w, whole, false, 1024, 512);
+  CHECK(ink2_forward_kv_pages(tf) == 1 && ink2_forward_kv_used(tf) == 0);
+  Ink2Seq *a = ink2_seq_create(tf, err), *b = ink2_seq_create(tf, err);
+  CHECK(a && b);
+  uint32_t n = 16;
+  CHECK(ink2_step(tf, &a, &n, 1, ids.data(), err));
+  CHECK(ink2_seq_position(a) == 16 && ink2_seq_pages(a) == 1 && ink2_forward_kv_used(tf) == 1);
+  // b refused cleanly (0 pages free), remains at pos 0 and healthy
+  n = 4;
+  CHECK(!ink2_step(tf, &b, &n, 1, ids.data(), err) && ink2_forward_kv_full(tf));
+  CHECK(ink2_seq_position(b) == 0 && ink2_seq_pages(b) == 0 && ink2_forward_kv_used(tf) == 1);
+  // a advances to 500, then refuses crossing 512 cleanly, remains healthy and finishes to 512
+  for (uint32_t at = 16; at < 500;) {
+    n = std::min(kMaxTokens, 500 - at);
+    CHECK(ink2_step(tf, &a, &n, 1, ids.data() + at, err));
+    at += n;
+  }
+  CHECK(ink2_seq_position(a) == 500 && ink2_seq_pages(a) == 1 && !ink2_forward_kv_full(tf));
+  n = 20;
+  CHECK(!ink2_step(tf, &a, &n, 1, ids.data() + 500, err) && ink2_forward_kv_full(tf));
+  CHECK(ink2_seq_position(a) == 500 && ink2_seq_pages(a) == 1);  // untouched and healthy
+  n = 12;
+  CHECK(ink2_step(tf, &a, &n, 1, ids.data() + 500, err));
+  CHECK(ink2_seq_position(a) == 512 && ink2_seq_pages(a) == 1);
+  // resetting a frees the 1 page -> b steps cleanly
+  CHECK(ink2_seq_reset(a, err) && ink2_forward_kv_used(tf) == 0);
+  n = 4;
+  CHECK(ink2_step(tf, &b, &n, 1, ids.data(), err));
+  CHECK(ink2_seq_position(b) == 4 && ink2_seq_pages(b) == 1 && ink2_forward_kv_used(tf) == 1);
+  ink2_seq_destroy(a), ink2_seq_destroy(b);
+  CHECK(ink2_forward_kv_used(tf) == 0);
+  ink2_forward_destroy(tf);
+  std::printf("  %s: paged KV lifecycle (cross-512 shuffled bit-exact, save/load, mark/rollback trim, tight-pool "
+              "non-breaking refusal)\n",
+              name);
+}
+
 static bool model(const char* fmt, const char* name, bool whole_too) {
   char path[512], gerr[OSMOS_ERR] = "", err[OSMOS_ERR] = "";
   std::snprintf(path, sizeof path, fmt, std::getenv("HOME") ? std::getenv("HOME") : "");
@@ -124,6 +255,7 @@ static bool model(const char* fmt, const char* name, bool whole_too) {
   CHECK(w);
   for (int whole = whole_too; whole >= 0; whole--)
     for (int no_int8 = 0; no_int8 <= 1; no_int8++) one(w, name, whole, no_int8);
+  paged_lifecycle(w, name, whole_too);
   ink2_weights_destroy(w);
   gguf_destroy(m);
   return true;

@@ -1419,7 +1419,7 @@ static void test_ink2_ops_runs() {
         float *khist[S], *vhist[S], *kk_ref[S], *kk_got[S], *vk_ref[S], *vk_got[S];
         uint8_t *ks_ref[S], *ks_got[S], *vs_ref[S], *vs_got[S];
         Ink2PrepShared sh = {H, KV, D, R, TAPS, dqw, drw, dkw, dvw, 5.0f, 5.0f, 5.0f, 1e-6f, 1.0f,
-                             full ? 0.33333334f : 0.4472136f, full ? 0.1f : 0.0f, 128.0f, full, v8};
+                             full ? 0.33333334f : 0.4472136f, full ? 0.1f : 0.0f, 128.0f, full, v8, 0};
         Ink2PrepRun pruns[S];
         uint32_t off = 0;
         for (uint32_t r = 0; r < S; r++) {
@@ -1440,13 +1440,13 @@ static void test_ink2_ops_runs() {
                         {dkx + (size_t) off * CH, dkw, dkd ? dkd + da : nullptr, khist[r], ky_ref + (size_t) off * CH,
                          kk_ref[r], ks_ref[r]},
                         {dvx + (size_t) off * CH, dvw, dvd ? dvd + da : nullptr, vhist[r], vy_ref + (size_t) off * CH,
-                         vk_ref[r], vs_ref[r]}};
+                         vk_ref[r], vs_ref[r]}, nullptr, 0};
           CHECK(ink2_attn_prep(&p, nullptr));
           pruns[r] = {nr, pos0[r], q_got + (size_t) off * H * D, r_got + (size_t) off * H * R,
                       dkx + (size_t) off * CH, dkd ? dkd + da : nullptr, khist[r],
                       dvx + (size_t) off * CH, dvd ? dvd + da : nullptr, vhist[r],
                       ky_got + (size_t) off * CH, kk_got[r], vy_got + (size_t) off * CH, vk_got[r],
-                      ks_got[r], vs_got[r]};
+                      ks_got[r], vs_got[r], nullptr};
           off += nr;
         }
         CHECK(ink2_attn_prep_runs(&sh, pruns, S, nullptr));

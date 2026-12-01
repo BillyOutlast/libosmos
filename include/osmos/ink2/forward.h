@@ -42,11 +42,17 @@ typedef struct Ink2Options
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
   const struct Q4xDflash *dflash; /* DFlash2 drafter (osmos/q4x/dflash.h), or NULL: none (mutually exclusive with mtp) */
+  uint32_t kv_tokens;    /* shared paged KV pool capacity in tokens (0: max_ctx); rounded up to whole KV_PAGE_TOKENS pages */
 } Ink2Options;
 
 Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, char err[OSMOS_ERR]);
 void ink2_forward_destroy(Ink2Forward *f);
 uint64_t ink2_forward_bytes(const Ink2Forward *f);
+uint64_t ink2_forward_kv_bytes(const Ink2Forward *f);
+uint32_t ink2_forward_kv_pages(const Ink2Forward *f);
+uint32_t ink2_forward_kv_used(const Ink2Forward *f);
+bool ink2_forward_kv_full(const Ink2Forward *f);
+void ink2_forward_kv_shuffle(Ink2Forward *f, uint32_t seed); /* test hook: permute free KV page stack */
 const uint64_t *ink2_forward_picks(const Ink2Forward *f);
 /* every expert in memory (the experts' membrane whole): the MoE's tables built on the GPU, the picks never on the host
    - the same bits as the host's tables */
@@ -57,6 +63,7 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR]);
 void ink2_seq_destroy(Ink2Seq *s);
 bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR]); /* oseq_reset's contract (osmos/run/engine.h) */
 int32_t ink2_seq_position(const Ink2Seq *s);
+uint32_t ink2_seq_pages(const Ink2Seq *s);
 uint32_t ink2_seq_reach(const Ink2Seq *s);
 bool ink2_seq_rollback(Ink2Seq *s, uint32_t n);
 bool ink2_seq_prompt(Ink2Seq *s, uint32_t end);

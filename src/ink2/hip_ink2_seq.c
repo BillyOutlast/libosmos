@@ -95,19 +95,16 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f;
   const Ink2Geometry *g = &f->w->geo;
-  const uint32_t kd = (uint32_t)(g->n_kv_heads * g->head_dim), kv = (uint32_t)g->n_kv_heads, T = f->max_tokens;
+  const uint32_t kd = (uint32_t)(g->n_kv_heads * g->head_dim), T = f->max_tokens;
   /* a window keeps window - 1 + ATTN_TILE - 1 (its keys handed in from a tile's start) and a rollback's */
   const uint32_t ck = conv_need(f) + INK2_MAX_BACK, wk = (uint32_t)g->window - 1 + ATTN_TILE - 1 + INK2_MAX_BACK;
-  bool ok = true;
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS));
   for (int l = 0; ok && l < g->n_slots; l++)
   {
     for (int c = 0; ok && c < INK2_CONVS; c++)
       ok = tail_make(f->ledger, &s->conv[l][c], conv_row(f, c), 4, ck, 2 * ck + INK2_TAIL_STEP, conv_need(f));
     if (ok && ink2_slot_sliding(g, l))
       ok = tail_make(f->ledger, &s->kw[l], kd, 2, wk, 2 * wk + T, 0) && tail_make(f->ledger, &s->vw[l], kd, 2, wk, 2 * wk + T, 0);
-    else if (ok)
-      ok = tail_make(f->ledger, &s->kw[l], kv, INK2_KV8_RECORD, f->max_ctx, f->max_ctx, 0) &&
-           tail_make(f->ledger, &s->vw[l], kv, f->v8 ? INK2_KV8_RECORD : INK2_KV5_RECORD, f->max_ctx, f->max_ctx, 0);
   }
   if (ok && f->mtp)
     ok = ink2_mtp_seq_make(s);
@@ -124,6 +121,7 @@ void ink2_seq_destroy(Ink2Seq *s)
     return;
   hipDeviceSynchronize();
   OsmosLedger *led = s->f->ledger; /* (its memory its forward's ledger's) */
+  kv_seq_pages_free(s->f->kv_pool, &s->kv, led);
   for (int l = 0; l < INK2_MAX_LAYERS; l++)
   {
     for (int c = 0; c < INK2_CONVS; c++)
@@ -140,6 +138,7 @@ void ink2_seq_destroy(Ink2Seq *s)
 }
 
 int32_t ink2_seq_position(const Ink2Seq *s) { return s ? s->pos : 0; }
+uint32_t ink2_seq_pages(const Ink2Seq *s) { return s ? s->kv.n_pages : 0; }
 uint32_t ink2_seq_reach(const Ink2Seq *s) { return s && !s->failed ? s->reach : 0; }
 void ink2_seq_fail(Ink2Seq *s)
 {
@@ -164,9 +163,11 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
   {
     for (int c = 0; c < INK2_CONVS; c++)
       s->conv[l][c].held -= n;
-    s->kw[l].held -= n, s->vw[l].held -= n;
+    if (ink2_slot_sliding(g, l))
+      s->kw[l].held -= n, s->vw[l].held -= n;
   }
   s->pos -= (int32_t)n, s->reach -= n;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)s->pos);
   if (s->mend > s->pos)
   {
     /* the drafter's context cut to the position: a local layer's ring (window + 2 blocks) still holds the window's
@@ -242,8 +243,10 @@ static int parts(const Ink2Seq *s, int32_t pos, bool mark, bool load, Part *p)
     }
     else if (!mark)
     {
-      p[n++] = state_part(k->d, (uint64_t)pos * k->row * k->esize);
-      p[n++] = state_part(v->d, (uint64_t)pos * v->row * v->esize);
+      const uint64_t kr = (uint64_t)g->n_kv_heads * INK2_KV8_RECORD;
+      const uint64_t vr = (uint64_t)g->n_kv_heads * (f->v8 ? INK2_KV8_RECORD : INK2_KV5_RECORD);
+      p[n++] = state_part_paged(f->k_pool[l], (uint64_t)pos * kr, s->kv.h_pages, KV_PAGE_TOKENS * kr);
+      p[n++] = state_part_paged(f->v_pool[l], (uint64_t)pos * vr, s->kv.h_pages, KV_PAGE_TOKENS * vr);
     }
   }
   return n;
@@ -261,6 +264,7 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
   if (!s)
     return osmos_fail(err, "no sequence");
   const Ink2Geometry *g = &s->f->w->geo;
+  kv_pool_release(s->f->kv_pool, &s->kv);
   bool ok = true; /* the conv tails' zeros (a new one's: tail_make's), every tail's rows its start's */
   for (int l = 0; l < g->n_slots; l++)
     for (int c = 0; ok && c < INK2_CONVS; c++)
@@ -272,14 +276,15 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
   {
     for (int c = 0; c < INK2_CONVS; c++)
       s->conv[l][c].held = conv_need(s->f);
-    s->kw[l].held = s->vw[l].held = 0;
+    if (ink2_slot_sliding(g, l))
+      s->kw[l].held = s->vw[l].held = 0;
   }
   s->pos = 0, s->reach = 0, s->prompt_end = 0, s->failed = !ok;
   s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0, s->df_lo = s->df_pos = 0;
   return ok;
 }
 
-static void settle(Ink2Seq *s, int32_t pos, bool mark)
+static void settle(Ink2Seq *s, int32_t pos)
 {
   const Ink2Geometry *g = &s->f->w->geo;
   for (int l = 0; l < g->n_slots; l++)
@@ -288,8 +293,6 @@ static void settle(Ink2Seq *s, int32_t pos, bool mark)
       s->conv[l][c].held = conv_need(s->f);
     if (ink2_slot_sliding(g, l))
       s->kw[l].held = s->vw[l].held = win_need(s->f, pos);
-    else if (!mark)
-      s->kw[l].held = s->vw[l].held = (uint32_t)pos;
   }
   s->pos = pos, s->reach = 0, s->prompt_end = 0, s->failed = false;
   s->mfrom = s->mend = 0, s->mlast_ok = false; /* the drafter's context not saved: seeded again from here */
@@ -324,10 +327,14 @@ bool ink2_seq_load_from(Ink2Seq *s, uint64_t bytes, StateSource src, void *ctx, 
     return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "%s", bad);
   if (bytes != bytes_at(s, h.pos, false))
     return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a state not its position's size");
+  s->f->kv_full = false;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
+  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
+    return (void)ink2_seq_reset(s, NULL), false;
   Part p[MAX_PARTS];
   const bool ok = !state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx);
   if (ok)
-    settle(s, h.pos, false);
+    settle(s, h.pos);
   else
     (void)ink2_seq_reset(s, NULL);
   return ok || osmos_fail(err, "a damaged state, or its source or a GPU copy failed (the load)");
@@ -375,11 +382,8 @@ bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSM
   Part p[MAX_PARTS];
   if (state_parts_from_host(p, parts(s, h.pos, true, true, p), (const uint8_t *)in + sizeof h))
     return s->failed = true, osmos_fail(err, "a GPU copy failed (the mark's load)");
-  /* a full layer's rows below the mark are the sequence's still: held the mark's position */
-  const Ink2Geometry *g = &s->f->w->geo;
-  for (int l = 0; l < g->n_slots; l++)
-    if (!ink2_slot_sliding(g, l))
-      s->kw[l].held = s->vw[l].held = (uint32_t)h.pos;
-  settle(s, h.pos, true);
+  /* a full layer's rows below the mark remain in s->kv's pages; release any tail pages past h.pos */
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
+  settle(s, h.pos);
   return true;
 }

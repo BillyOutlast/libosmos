@@ -103,6 +103,8 @@ typedef struct Ink2Prep
   bool records; /* the stores keys Q8, values Q5 records (a full layer's); else f16 (a window's) */
   bool v8;      /* with records, the values Q8 records too, not Q5 */
   Ink2PrepKv k, v;
+  const int32_t *block_table; /* NULL: contiguous stores at offset 0; else paged pool indexed by (tau.pos0 + t) / page_size */
+  uint32_t page_size;         /* 0 when contiguous; else power of two rows per physical page */
 } Ink2Prep;
 #define INK2_RUNS_MAX 16
 
@@ -132,6 +134,7 @@ typedef struct Ink2PrepShared
   const float *q_w, *rel_w, *kw, *vw;
   float q_clip, rel_clip, k_clip, eps, conv_res, conv_scale, alpha, floor;
   bool records, v8;
+  uint32_t page_size; /* 0: contiguous; else power of two rows per physical page */
 } Ink2PrepShared;
 typedef struct Ink2PrepRun
 {
@@ -140,6 +143,7 @@ typedef struct Ink2PrepRun
   const float *kx, *kdyn, *khist, *vx, *vdyn, *vhist;
   float *ky, *kkeep, *vy, *vkeep;
   void *kstore, *vstore;
+  const int32_t *block_table; /* NULL when page_size == 0; else device page table */
 } Ink2PrepRun;
 bool ink2_attn_prep_runs(const Ink2PrepShared *sh, const Ink2PrepRun *runs, uint32_t n_runs, void *stream);
 
@@ -155,6 +159,8 @@ bool ink2_mtp_pack_hf(const float *nrm, const float *f_rnn, uint32_t lanes, uint
                       uint32_t dim, float *hf, float *head_in, void *stream);
 bool ink2_mtp_kv_put(uint16_t *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0,
                      void *stream);
+bool ink2_mtp_kv_put_paged(uint16_t *pool, const int32_t *block_table, uint32_t page_size, const float *x, uint32_t n,
+                           uint32_t row, int32_t pos0, void *stream);
 bool ink2_mtp_markov_in(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t rank, float *vec,
                         void *stream);
 bool ink2_mtp_markov_in_many(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t prev_stride,

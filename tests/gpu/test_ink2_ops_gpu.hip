@@ -84,7 +84,7 @@ static void attn_prep_case(bool full, uint32_t n, bool hist) {
   uint8_t *sk1 = dev_alloc<uint8_t>(kb), *sv1 = dev_alloc<uint8_t>(vb);
   const Ink2Prep p = {n, H, KV, D, R, taps, q1, r1, dqw, drw, q_clip, rel_clip, k_clip, eps, res, scale, tau, full, false,
                       {dkx, dwk, full ? ddk : nullptr, dhk, kc1, kk1, sk1},
-                      {dvx, dwv, full ? ddv : nullptr, dhv, vc1, kv1, sv1}};
+                      {dvx, dwv, full ? ddv : nullptr, dhv, vc1, kv1, sv1}, nullptr, 0};
   CHECK(ink2_attn_prep(&p, nullptr) && hipDeviceSynchronize() == hipSuccess);
   const size_t nq = (size_t) n * H * D, nr = (size_t) n * H * R, nk = (size_t) n * ch;
   CHECK(same_bits(host_of(q1, nq), host_of(q0, nq)) && same_bits(host_of(r1, nr), host_of(r0, nr)));
@@ -562,6 +562,101 @@ int main() {
   for (bool full : {false, true})
     for (uint32_t n : {1u, 5u})
       for (bool hist : {false, true}) attn_prep_case(full, n, hist);
+  {  // paged ink2_attn_prep (Q8/Q5 and Q8/Q8) crossing a 512-token page boundary into shuffled non-contiguous physical
+     // pages with poisoned gap pages: byte-for-byte the contiguous store's records, gap pages untouched; refusals
+    const uint32_t H = 48, KV = 8, D = INK2_MAX_HEAD, R = 16, taps = 4, ch = KV * D;
+    const uint32_t page = 512, pos0 = 505, n = 19;  // crosses 512: logical 505..523 -> pages 0 and 1
+    const uint32_t phys_pages = 5;                  // logical page 0 -> phys 3, logical page 1 -> phys 1; 0,2,4 poisoned
+    const std::vector<int32_t> bt = {3, 1};
+    const Ink2Tau tau = {pos0, 0.25f, 128.0f};
+    const auto q = normals((size_t) n * H * D, 501, 0.5f), rel = normals((size_t) n * H * R, 502, 0.6f);
+    const auto qw = normals((size_t) H * D, 503, 0.2f, 1.0f), rw = normals((size_t) H * R, 504, 0.2f, 1.0f);
+    const auto k = normals((size_t) n * ch, 505, 1.0f), v = normals((size_t) n * ch, 506, 1.0f);
+    const auto wk = normals((size_t) ch * taps, 507, 0.4f), wv = normals((size_t) ch * taps, 508, 0.4f);
+    const auto dk = normals((size_t) n * KV * taps, 509, 0.3f), dv = normals((size_t) n * KV * taps, 510, 0.3f);
+    const auto hk = normals((size_t) (taps - 1) * ch, 511, 1.0f), hv = normals((size_t) (taps - 1) * ch, 512, 1.0f);
+    int32_t* dbt = dev_alloc<int32_t>(bt.size());
+    CHECK(hipMemcpy(dbt, bt.data(), bt.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    for (bool v8 : {false, true}) {
+      const size_t krow = (size_t) KV * INK2_KV8_RECORD;
+      const size_t vrow = (size_t) KV * (v8 ? INK2_KV8_RECORD : INK2_KV5_RECORD);
+      float *q0 = dev_from(q), *r0 = dev_from(rel), *q1 = dev_from(q), *r1 = dev_from(rel);
+      float *dqw = dev_from(qw), *drw = dev_from(rw), *dkx = dev_from(k), *dvx = dev_from(v);
+      float *dwk = dev_from(wk), *dwv = dev_from(wv), *ddk = dev_from(dk), *ddv = dev_from(dv);
+      float *dhk = dev_from(hk), *dhv = dev_from(hv);
+      float *kc0 = dev_alloc<float>((size_t) n * ch), *vc0 = dev_alloc<float>((size_t) n * ch);
+      float *kc1 = dev_alloc<float>((size_t) n * ch), *vc1 = dev_alloc<float>((size_t) n * ch);
+      uint8_t *sk0 = dev_alloc<uint8_t>(n * krow), *sv0 = dev_alloc<uint8_t>(n * vrow);
+      uint8_t *pk = dev_alloc<uint8_t>((size_t) phys_pages * page * krow);
+      uint8_t *pv = dev_alloc<uint8_t>((size_t) phys_pages * page * vrow);
+      CHECK(hipMemset(pk, 0x5A, (size_t) phys_pages * page * krow) == hipSuccess &&
+            hipMemset(pv, 0x5A, (size_t) phys_pages * page * vrow) == hipSuccess);
+      const Ink2Prep pc = {n, H, KV, D, R, taps, q0, r0, dqw, drw, 5.0f, 2.0f, 6.0f, 1e-6f, 1.0f, 1.0f / 3.0f, tau,
+                           true, v8, {dkx, dwk, ddk, dhk, kc0, nullptr, sk0}, {dvx, dwv, ddv, dhv, vc0, nullptr, sv0},
+                           nullptr, 0};
+      const Ink2Prep pp = {n, H, KV, D, R, taps, q1, r1, dqw, drw, 5.0f, 2.0f, 6.0f, 1e-6f, 1.0f, 1.0f / 3.0f, tau,
+                           true, v8, {dkx, dwk, ddk, dhk, kc1, nullptr, pk}, {dvx, dwv, ddv, dhv, vc1, nullptr, pv},
+                           dbt, page};
+      CHECK(ink2_attn_prep(&pc, nullptr) && ink2_attn_prep(&pp, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      const auto ek = bytes_of(sk0, n * krow), ev = bytes_of(sv0, n * vrow);
+      const auto gk = bytes_of(pk, (size_t) phys_pages * page * krow);
+      const auto gv = bytes_of(pv, (size_t) phys_pages * page * vrow);
+      std::vector<uint8_t> wk_exp((size_t) phys_pages * page * krow, 0x5A);
+      std::vector<uint8_t> wv_exp((size_t) phys_pages * page * vrow, 0x5A);
+      for (uint32_t t = 0; t < n; t++) {
+        const uint32_t lp = pos0 + t;
+        const size_t dst = (size_t) bt[lp / page] * page + (lp % page);
+        std::memcpy(wk_exp.data() + dst * krow, ek.data() + t * krow, krow);
+        std::memcpy(wv_exp.data() + dst * vrow, ev.data() + t * vrow, vrow);
+      }
+      CHECK(gk == wk_exp && gv == wv_exp);
+      Ink2Prep bad = pp;
+      bad.page_size = 0;
+      CHECK(!ink2_attn_prep(&bad, nullptr));
+      bad.page_size = 300;  // not power of 2
+      CHECK(!ink2_attn_prep(&bad, nullptr));
+      bad.block_table = nullptr, bad.page_size = page;
+      CHECK(!ink2_attn_prep(&bad, nullptr));
+      for (void* d : {(void*) q0, (void*) r0, (void*) q1, (void*) r1, (void*) dqw, (void*) drw, (void*) dkx, (void*) dvx,
+                      (void*) dwk, (void*) dwv, (void*) ddk, (void*) ddv, (void*) dhk, (void*) dhv, (void*) kc0,
+                      (void*) vc0, (void*) kc1, (void*) vc1, (void*) sk0, (void*) sv0, (void*) pk, (void*) pv})
+        hipFree(d);
+    }
+    hipFree(dbt);
+    std::printf("  attn_prep paged (Q8/Q5 & Q8/Q8, pos0 %u + %u crossing %u): contiguous bits, gaps untouched, refusals\n",
+                pos0, n, page);
+  }
+  {  // ink2_mtp_kv_put_paged crossing a 512-token boundary into shuffled physical pages with poisoned gap pages
+    const uint32_t row = 8 * 128, page = 512, pos0 = 507, n = 15, phys_pages = 4;
+    const std::vector<int32_t> bt = {2, 0};  // gap pages 1 and 3 remain 0x5A
+    const auto x = normals((size_t) n * row, 613, 1.5f);
+    float* dx = dev_from(x);
+    int32_t* dbt = dev_alloc<int32_t>(bt.size());
+    CHECK(hipMemcpy(dbt, bt.data(), bt.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    uint16_t *ring = dev_alloc<uint16_t>((size_t) (pos0 + n) * row);
+    uint16_t *pool = dev_alloc<uint16_t>((size_t) phys_pages * page * row);
+    CHECK(hipMemset(ring, 0x5A, (size_t) (pos0 + n) * row * 2) == hipSuccess &&
+          hipMemset(pool, 0x5A, (size_t) phys_pages * page * row * 2) == hipSuccess);
+    CHECK(ink2_mtp_kv_put(ring, pos0 + n, dx, n, row, (int32_t) pos0, nullptr) &&
+          ink2_mtp_kv_put_paged(pool, dbt, page, dx, n, row, (int32_t) pos0, nullptr) &&
+          hipDeviceSynchronize() == hipSuccess);
+    const auto ref = bytes_of(ring, (size_t) (pos0 + n) * row * 2);
+    const auto got = bytes_of(pool, (size_t) phys_pages * page * row * 2);
+    std::vector<uint8_t> exp((size_t) phys_pages * page * row * 2, 0x5A);
+    const size_t rbytes = (size_t) row * 2;
+    for (uint32_t t = 0; t < n; t++) {
+      const uint32_t lp = pos0 + t;
+      const size_t dst = (size_t) bt[lp / page] * page + (lp % page);
+      std::memcpy(exp.data() + dst * rbytes, ref.data() + lp * rbytes, rbytes);
+    }
+    CHECK(got == exp);
+    CHECK(!ink2_mtp_kv_put_paged(pool, nullptr, page, dx, n, row, (int32_t) pos0, nullptr));
+    CHECK(!ink2_mtp_kv_put_paged(pool, dbt, 0, dx, n, row, (int32_t) pos0, nullptr));
+    CHECK(!ink2_mtp_kv_put_paged(pool, dbt, 300, dx, n, row, (int32_t) pos0, nullptr));
+    CHECK(!ink2_mtp_kv_put_paged(pool, dbt, page, dx, n, row, -1, nullptr));
+    hipFree(dx), hipFree(dbt), hipFree(ring), hipFree(pool);
+    std::printf("  mtp_kv_put_paged (pos0 %u + %u crossing %u): ring's f16 bits, gaps untouched, refusals\n", pos0, n, page);
+  }
   {  // ink2_gram: X^T X against float64 on the host, sizes past whole tiles, added onto what h held
     const uint32_t n = 37, dim = 45;
     std::vector<float> x((size_t) n * dim), h0((size_t) dim * dim);

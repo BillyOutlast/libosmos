@@ -166,8 +166,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
   }
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
-  const Ink2Options io = {o->max_ctx, step, 0, e->picks, e->mtp, o->budget,
-                          INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8, e->df};
+  const Ink2Options io = {.max_ctx = o->max_ctx, .max_tokens = step, .picks = e->picks, .mtp = e->mtp,
+                          .budget = o->budget, .logit_rows = INK2_LOGIT_ROWS, .values_q8 = o->kv_q8, .ledger = ledger,
+                          .profile = o->profile, .no_int8 = o->no_int8, .dflash = e->df};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
