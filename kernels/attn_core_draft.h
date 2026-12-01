@@ -34,9 +34,10 @@ constexpr uint32_t kTile = 32, kHead = INK2_MTP_HEAD, kRows = INK2_MTP_ATTN_ROWS
 constexpr uint32_t kSpans = 80;  // gfx1151's 40 CUs, two blocks each, over the KV heads and the queries
 constexpr uint32_t kKeyGroups = kThreads / kTile, kValHalves = kThreads / kHead;
 __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
-                                      const _Float16* kr, const _Float16* vr, uint32_t ring_rows, int32_t lo,
-                                      int32_t ctx_from, uint32_t heads, uint32_t kv_heads, uint32_t window,
-                                      uint32_t span, uint32_t qpb, uint32_t qb, float* part, uint32_t spans) {
+                                      const _Float16* kr, const _Float16* vr, uint32_t ring_rows, const int32_t* pages,
+                                      uint32_t page_shift, int32_t lo, int32_t ctx_from, uint32_t heads,
+                                      uint32_t kv_heads, uint32_t window, uint32_t span, uint32_t qpb, uint32_t qb,
+                                      float* part, uint32_t spans) {
   __shared__ float qv[kRows][kHead], tile[kTile * kHead], sc[kRows][kTile], scale[kRows];
   const uint32_t g = blockIdx.x, grp = heads / kv_heads, q0 = qb * qpb, row = kv_heads * kHead,
                  rows = (q0 + qpb < n_q ? qpb : n_q - q0) * grp;
@@ -46,16 +47,20 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
     const uint32_t r = i / kHead, qi = q0 + r / grp, h = g * grp + r % grp;
     qv[r][i % kHead] = q[((uint64_t) qi * heads + h) * kHead + i % kHead];
   }
-  // a tile's key (or value) j's dims d .. d + kPer: the ring's f16, or the block's F32; 0 past the span
+  // a tile's key (or value) j's dims d .. d + kPer: the ring's (or paged pool's) f16, or the block's F32; 0 past span
   constexpr uint32_t kPer = kTile * kHead / kThreads;
   const uint32_t lk = threadIdx.x / (kHead / kPer), ld = threadIdx.x % (kHead / kPer) * kPer;
+  const uint32_t page_mask = pages ? (1u << page_shift) - 1u : 0u;
   auto stage = [&](const _Float16* ring, const float* blk, uint32_t t0, bool transpose) {
     const uint32_t j = t0 + lk;
     float x[kPer];
     if (j >= j1) {
       for (uint32_t i = 0; i < kPer; i++) x[i] = 0.0f;
     } else if (j < nctx) {
-      const _Float16* p = ring + (uint64_t) ((uint32_t) (lo + (int32_t) j) % ring_rows) * row + g * kHead + ld;
+      const uint32_t lp = (uint32_t) (lo + (int32_t) j);
+      const uint64_t prow = pages ? (((uint64_t) (uint32_t) pages[lp >> page_shift] << page_shift) + (lp & page_mask))
+                                  : (uint64_t) (lp % ring_rows);
+      const _Float16* p = ring + prow * row + g * kHead + ld;
       for (uint32_t i = 0; i < kPer; i++) x[i] = (float) p[i];
     } else {
       const float* p = blk + (uint64_t) (j - nctx) * row + g * kHead + ld;
@@ -113,12 +118,13 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
 
 __global__ __launch_bounds__(kThreads) void attn_part_kernel(const float* q, uint32_t n_q, int32_t pos0,
                                                              const float* kb, const float* vb, const _Float16* kr,
-                                                             const _Float16* vr, uint32_t ring_rows, int32_t lo,
+                                                             const _Float16* vr, uint32_t ring_rows,
+                                                             const int32_t* pages, uint32_t page_shift, int32_t lo,
                                                              int32_t ctx_from, uint32_t heads, uint32_t kv_heads,
                                                              uint32_t window, uint32_t span, uint32_t qpb,
                                                              float* part, uint32_t spans) {
-  attn_part_body(q, n_q, pos0, kb, vb, kr, vr, ring_rows, lo, ctx_from, heads, kv_heads, window, span, qpb, blockIdx.z,
-                 part, spans);
+  attn_part_body(q, n_q, pos0, kb, vb, kr, vr, ring_rows, pages, page_shift, lo, ctx_from, heads, kv_heads, window,
+                 span, qpb, blockIdx.z, part, spans);
 }
 
 // a (query, head)'s chunks merged in order: out = sum o_c e^(m_c - M) / sum l_c e^(m_c - M)
@@ -151,9 +157,10 @@ inline uint64_t scratch_bytes(uint32_t n_q, uint32_t heads, uint32_t kv_heads) {
 inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
                               const uint16_t* kr, const uint16_t* vr, uint32_t ring_rows, int32_t ctx_from,
                               uint32_t heads, uint32_t kv_heads, uint32_t window, float* scratch, float* out,
-                              void* stream) {
+                              void* stream, const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   if (!q || !kb || !vb || !kr || !vr || !scratch || !out || !n_q || !heads || !kv_heads || heads % kv_heads ||
-      n_q * (heads / kv_heads) > kRows || ctx_from < 0 || ctx_from > pos0 || (uint64_t) (pos0 - ctx_from) > ring_rows)
+      n_q * (heads / kv_heads) > kRows || ctx_from < 0 || ctx_from > pos0 ||
+      (!pages && (uint64_t) (pos0 - ctx_from) > ring_rows))
     return false;
   const int32_t lo = window && pos0 - (int32_t) window + 1 > ctx_from ? pos0 - (int32_t) window + 1 : ctx_from;
   const uint32_t nk = (uint32_t) (pos0 - lo) + n_q, tiles = (nk + kTile - 1) / kTile,
@@ -163,8 +170,8 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
   const uint32_t want = (kSpans + kv_heads * spans - 1) / (kv_heads * spans), split = want < n_q ? want : n_q,
                  qpb = (n_q + split - 1) / split;
   attn_part_kernel<<<dim3(kv_heads, spans, (n_q + qpb - 1) / qpb), kThreads, 0, st(stream)>>>(
-      q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, lo, ctx_from, heads, kv_heads,
-      window, per * kTile, qpb, scratch, spans);
+      q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
+      heads, kv_heads, window, per * kTile, qpb, scratch, spans);
   attn_merge_kernel<<<n_q * heads, kHead, 0, st(stream)>>>(scratch, spans, out);
   return ok();
 }
@@ -176,6 +183,7 @@ constexpr uint32_t kManyMax = 16;
 struct MtpItem {
   const float *q, *kb, *vb;
   const _Float16 *kr, *vr;
+  const int32_t* pages;
   float *part, *out;
   uint32_t n_q, span, spans, qpb, n_qb;
   int32_t pos0, lo, ctx_from;
@@ -187,13 +195,14 @@ struct MtpBatch {
 };
 
 template <uint32_t N>
-__global__ __launch_bounds__(kThreads) void attn_part_many_kernel(MtpBatch<N> b, uint32_t ring_rows, uint32_t heads,
+__global__ __launch_bounds__(kThreads) void attn_part_many_kernel(MtpBatch<N> b, uint32_t ring_rows,
+                                                                  uint32_t page_shift, uint32_t heads,
                                                                   uint32_t kv_heads, uint32_t window, uint32_t max_qb) {
   const uint32_t bi = blockIdx.z / max_qb, qb = blockIdx.z % max_qb;
   const MtpItem& it = b.it[bi];
   if (blockIdx.y >= it.spans || qb >= it.n_qb) return;
-  attn_part_body(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.lo, it.ctx_from, heads, kv_heads,
-                 window, it.span, it.qpb, qb, it.part, it.spans);
+  attn_part_body(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.pages, page_shift, it.lo,
+                 it.ctx_from, heads, kv_heads, window, it.span, it.qpb, qb, it.part, it.spans);
 }
 
 template <uint32_t N>
@@ -205,11 +214,12 @@ __global__ void attn_merge_many_kernel(MtpBatch<N> b, uint32_t heads) {
 
 template <uint32_t N>
 inline bool launch_many(const MtpItem* items, uint32_t m, uint32_t max_spans, uint32_t max_qb, uint32_t max_nq,
-                        uint32_t ring_rows, uint32_t heads, uint32_t kv_heads, uint32_t window, hipStream_t ss) {
+                        uint32_t ring_rows, uint32_t page_shift, uint32_t heads, uint32_t kv_heads, uint32_t window,
+                        hipStream_t ss) {
   MtpBatch<N> b{};
   for (uint32_t i = 0; i < m; i++) b.it[i] = items[i];
   attn_part_many_kernel<N><<<dim3(kv_heads, max_spans, max_qb * m), kThreads, 0, ss>>>(
-      b, ring_rows, heads, kv_heads, window, max_qb);
+      b, ring_rows, page_shift, heads, kv_heads, window, max_qb);
   if (!ok()) return false;
   attn_merge_many_kernel<N><<<dim3(max_nq * heads, m), kHead, 0, ss>>>(b, heads);
   return ok();
@@ -218,6 +228,7 @@ inline bool launch_many(const MtpItem* items, uint32_t m, uint32_t max_spans, ui
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
                      uint64_t scratch_bytes_avail, hipStream_t ss) {
   if (!scratch) return false;
+  const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const uint64_t per_step = scratch_bytes(d.max_tokens, d.heads, d.kv_heads);
   const uint32_t cap = per_step ? (uint32_t) (scratch_bytes_avail / per_step) : 0;
   if (!cap) return false;
@@ -229,7 +240,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       const AttnStep& s = steps[a];
       if (!run(s.q, s.n_tok, (int32_t) s.pos0, s.keys.own_k, s.keys.own_v, (const uint16_t*) s.keys.k,
                (const uint16_t*) s.keys.v, d.slots, (int32_t) s.keys.key0, d.heads, d.kv_heads, d.window, scratch,
-               s.out, ss))
+               s.out, ss, s.keys.block_table, page_shift))
         return false;
       continue;
     }
@@ -238,7 +249,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     for (uint32_t i = 0; i < m; i++) {
       const AttnStep& s = steps[a + i];
       const int32_t pos0 = (int32_t) s.pos0, ctx_from = (int32_t) s.keys.key0;
-      if (ctx_from < 0 || ctx_from > pos0 || (uint64_t) (pos0 - ctx_from) > d.slots ||
+      if (ctx_from < 0 || ctx_from > pos0 || (!s.keys.block_table && (uint64_t) (pos0 - ctx_from) > d.slots) ||
           s.n_tok * (d.heads / d.kv_heads) > kRows)
         return false;
       const int32_t lo = d.window && pos0 - (int32_t) d.window + 1 > ctx_from ? pos0 - (int32_t) d.window + 1 : ctx_from;
@@ -248,15 +259,16 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                      split = want < s.n_tok ? want : s.n_tok, qpb = (s.n_tok + split - 1) / split,
                      n_qb = (s.n_tok + qpb - 1) / qpb;
       items[i] = {s.q, s.keys.own_k, s.keys.own_v, (const _Float16*) s.keys.k, (const _Float16*) s.keys.v,
-                  (float*) ((uint8_t*) scratch + (uint64_t) i * per_step), s.out, s.n_tok, per * kTile, spans, qpb,
-                  n_qb, pos0, lo, ctx_from};
+                  s.keys.block_table, (float*) ((uint8_t*) scratch + (uint64_t) i * per_step), s.out, s.n_tok,
+                  per * kTile, spans, qpb, n_qb, pos0, lo, ctx_from};
       if (spans > max_spans) max_spans = spans;
       if (n_qb > max_qb) max_qb = n_qb;
       if (s.n_tok > max_nq) max_nq = s.n_tok;
     }
-    const bool r = m <= 8 ? launch_many<8>(items, m, max_spans, max_qb, max_nq, d.slots, d.heads, d.kv_heads, d.window, ss)
-                          : launch_many<kManyMax>(items, m, max_spans, max_qb, max_nq, d.slots, d.heads, d.kv_heads,
-                                                  d.window, ss);
+    const bool r = m <= 8 ? launch_many<8>(items, m, max_spans, max_qb, max_nq, d.slots, page_shift, d.heads,
+                                           d.kv_heads, d.window, ss)
+                          : launch_many<kManyMax>(items, m, max_spans, max_qb, max_nq, d.slots, page_shift, d.heads,
+                                                  d.kv_heads, d.window, ss);
     if (!r) return false;
   }
   return true;

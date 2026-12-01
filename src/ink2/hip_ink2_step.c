@@ -225,7 +225,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
         /* key 0's position: a full layer's 0, a window's its first's (a tile's start); a decode's units split */
         const uint32_t pos0 = full ? 0 : pos + nr - n_keys;
         steps[r] = (AttnStep){f->q + (uint64_t)a * H * D, nr, pos, NULL,
-                              {keys, vals, pos0, n_keys, NULL, NULL, NULL, NULL, 0, NULL, 0, false, false, NULL, NULL},
+                              {.k = keys, .v = vals, .key0 = pos0, .n_keys = n_keys},
                               f->rel + (uint64_t)a * H * R, d->rel_proj, f->sink + (uint64_t)a * H,
                               f->gate + (uint64_t)a * H * D, f->att + (uint64_t)a * H * D, att16 ? f->x16 : NULL,
                               att16 ? f->overflow : NULL, att16 ? a : 0, false};

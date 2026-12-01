@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #define HIP_OK(x)                                                                \
@@ -62,4 +64,43 @@ static uint64_t fnv(const std::vector<uint8_t>& b) {
   for (uint8_t c : b) h = (h ^ c) * 1099511628211ull;
   return h;
 }
+
+// repack a contiguous device cache (n_rows rows starting at absolute row row0, row_bytes each) into a shuffled
+// non-contiguous physical page pool (with poisoned unused pages) + device block_table, for 0-ULP paged tests
+struct PagedCopy {
+  void* pool;
+  int32_t* d_pages;
+  std::vector<int32_t> h_pages;
+};
+static PagedCopy make_paged(const void* src_dev, uint32_t row0, uint32_t n_rows, uint64_t row_bytes,
+                            uint32_t page_size, uint32_t seed = 1) {
+  const uint32_t end_row = row0 + n_rows;
+  const uint32_t n_lp = (end_row + page_size - 1) / page_size;
+  const uint32_t pool_pages = n_lp + 3;  // extra poisoned gap pages
+  std::vector<int32_t> perm(pool_pages);
+  for (uint32_t i = 0; i < pool_pages; i++) perm[i] = (int32_t) (pool_pages - 1 - i);
+  uint32_t s = 2654435761u * seed + 17u;
+  for (uint32_t i = pool_pages; i > 1; i--) {
+    s = s * 1664525u + 1013904223u;
+    std::swap(perm[i - 1], perm[s % i]);
+  }
+  // ensure no logical page accidentally stays at identity when avoidable
+  for (uint32_t i = 0; i < n_lp; i++)
+    if (perm[i] == (int32_t) i) std::swap(perm[i], perm[(i + 1) % pool_pages]);
+  std::vector<int32_t> h_pages(perm.begin(), perm.begin() + n_lp);
+  const uint64_t page_bytes = (uint64_t) page_size * row_bytes;
+  std::vector<uint8_t> src = down(src_dev, (size_t) n_rows * row_bytes);
+  std::vector<uint8_t> dst((size_t) pool_pages * page_bytes, 0x5a);
+  for (uint32_t r = 0; r < n_rows; r++) {
+    const uint32_t ar = row0 + r;
+    const uint64_t dst_off = ((uint64_t) (uint32_t) h_pages[ar / page_size] * page_size + ar % page_size) * row_bytes;
+    std::memcpy(dst.data() + dst_off, src.data() + (size_t) r * row_bytes, row_bytes);
+  }
+  uint8_t* pool = dev<uint8_t>(dst.size());
+  HIP_OK(hipMemcpy(pool, dst.data(), dst.size(), hipMemcpyHostToDevice));
+  int32_t* dp = dev<int32_t>(n_lp);
+  HIP_OK(hipMemcpy(dp, h_pages.data(), n_lp * sizeof(int32_t), hipMemcpyHostToDevice));
+  return {pool, dp, h_pages};
+}
+static void free_paged(PagedCopy& p) { (void) hipFree(p.pool), (void) hipFree(p.d_pages); }
 

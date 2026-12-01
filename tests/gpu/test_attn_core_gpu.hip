@@ -321,12 +321,201 @@ static void two_pass_long() {
     }
 }
 
+// paged block_table: shuffled non-contiguous pages (256 & 512) bit-for-bit identical to contiguous across all
+// ATTN_BLOCK_TOKENS paths: fa_kernel (F32/F16/Q8/Q85), fa_interior_kernel + fa_tail_kernel (H=24 & H=48, key0=0 &
+// key0=16), fa_split_many_kernel single & multi-step attn_core_run_many (including x16), plus refusals
+static void paged() {
+  auto row_bytes_k = [](Kind kind) -> uint64_t {
+    return kind == KIND_F32 ? (uint64_t) KV * D * 4 : kind == KIND_F16 ? (uint64_t) KV * D * 2
+                                                                        : (uint64_t) KV * ATTN_KV8_RECORD;
+  };
+  auto row_bytes_v = [](Kind kind) -> uint64_t {
+    return kind == KIND_F32 ? (uint64_t) KV * D * 4 : kind == KIND_F16 ? (uint64_t) KV * D * 2
+           : kind == KIND_KV8 ? (uint64_t) KV * ATTN_KV8_RECORD : (uint64_t) KV * ATTN_KV5_RECORD;
+  };
+
+  // 1. fa_kernel (prompt) & fa_split_many_kernel (decode/verify + x16) for all 4 kinds, page_size 256 & 512
+  for (uint32_t ps : {256u, 512u})
+    for (int kind = 0; kind < 4; kind++) {
+      struct Case { uint32_t T, K, key0; };
+      for (const Case& c : {Case{300, 1200, 0}, Case{1, 1504, 0}, Case{4, 1504, 0}}) {
+        Inputs in = make((Kind) kind, c.T, c.K, c.key0);
+        const bool split = c.T <= 16;
+        std::vector<uint8_t> xc_ref, xc_pg;
+        std::string why;
+        const std::vector<uint8_t> ref = core((Kind) kind, 0, in, 0, c.T, split, split ? &xc_ref : nullptr, &why);
+        PagedCopy pk = make_paged(in.kc, c.key0, c.K, row_bytes_k((Kind) kind), ps, 11 + kind);
+        PagedCopy pv = make_paged(in.vc, c.key0, c.K, row_bytes_v((Kind) kind), ps, 11 + kind);
+        AttnCoreDesc d = desc((Kind) kind, 0, c.T, c.K);
+        d.page_size = ps;
+        char err[OSMOS_ERR] = "";
+        const uint64_t sb = attn_core_scratch(&d);
+        void* scratch = dev<uint8_t>(sb);
+        AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+        float* out = dev<float>((size_t) c.T * H * D);
+        void* xb = split ? (void*) dev<uint16_t>((size_t) 16 * H * D + 4096) : nullptr;
+        int32_t* of = dev<int32_t>(1);
+        AttnStep st{};
+        st.q = in.q, st.n_tok = c.T, st.pos0 = c.key0 + c.K - c.T;
+        st.keys.k = pk.pool, st.keys.v = pv.pool, st.keys.key0 = c.key0, st.keys.n_keys = c.K;
+        st.keys.block_table = pk.d_pages;
+        st.rel = in.rel, st.rel_proj = in.rp, st.sink = in.sink, st.gate = in.gate;
+        st.out = out, st.x16 = xb, st.overflow = split ? of : nullptr;
+        const bool ok = ac && attn_core_run(ac, &st, nullptr);
+        const std::vector<uint8_t> got = ok ? down(out, (size_t) c.T * H * D * 4) : std::vector<uint8_t>();
+        if (ok && split) xc_pg = down(xb, (size_t) 16 * H * D * 2);
+        char name[160];
+        std::snprintf(name, sizeof name, "paged ps=%u %s T=%u K=%u == contiguous%s", ps, kKind[kind], c.T, c.K,
+                      ok ? "" : (std::string(" (") + err + ")").c_str());
+        check(ok && !ref.empty() && same(ref, got), name);
+        if (split) check(ok && !xc_ref.empty() && same(xc_ref, xc_pg), std::string(name) + " (x16)");
+        attn_core_destroy(ac);
+        for (void* p : {(void*) out, xb, (void*) of, scratch}) (void) hipFree(p);
+        free_paged(pk), free_paged(pv), free_inputs(in);
+      }
+    }
+
+  // 2. fa_interior_kernel<..., true> + fa_tail_kernel for H=24 & H=48, F16/Q8/Q85, key0=0 & key0=16, page_size 256 & 512
+  for (uint32_t ps : {256u, 512u})
+    for (uint32_t key0 : {0u, 16u})
+      for (uint32_t heads : {24u, 48u})
+        for (int kind = KIND_F16; kind <= KIND_KV85; kind++) {
+          const uint32_t n_tok = 301, n_keys = 2605;
+          const size_t qn = (size_t) n_tok * heads * D, kv = (size_t) n_keys * KV * D;
+          float *q = up(rnd(qn, 0.3f)), *rel = up(rnd((size_t) n_tok * heads * R, 0.5f));
+          float *sink = up(rnd((size_t) n_tok * heads, 1.0f)), *gate = up(rnd(qn, 1.0f)), *rp = up(rnd((size_t) R * E, 0.5f));
+          float *kf = up(rnd(kv, 1.0f)), *vf = up(rnd(kv, 1.0f));
+          const void *kc = nullptr, *vc = nullptr;
+          if (kind == KIND_F16) {
+            uint16_t *k16 = dev<uint16_t>(kv), *v16 = dev<uint16_t>(kv);
+            HIP_OK(ink2_to_f16(kf, kv, k16, nullptr) ? hipSuccess : hipErrorUnknown);
+            HIP_OK(ink2_to_f16(vf, kv, v16, nullptr) ? hipSuccess : hipErrorUnknown);
+            kc = k16, vc = v16;
+          } else {
+            uint8_t *k8 = dev<uint8_t>((size_t) n_keys * KV * INK2_KV8_RECORD),
+                    *v8 = dev<uint8_t>((size_t) n_keys * KV * (kind == KIND_KV8 ? ATTN_KV8_RECORD : ATTN_KV5_RECORD));
+            HIP_OK(ink2_to_kv8(kf, (uint64_t) n_keys * KV, k8, nullptr) ? hipSuccess : hipErrorUnknown);
+            const bool ok = kind == KIND_KV8 ? ink2_to_kv8(vf, (uint64_t) n_keys * KV, v8, nullptr)
+                                             : ink2_to_kv5(vf, (uint64_t) n_keys * KV, v8, nullptr);
+            HIP_OK(ok ? hipSuccess : hipErrorUnknown);
+            kc = k8, vc = v8;
+          }
+          PagedCopy pk = make_paged(kc, key0, n_keys, row_bytes_k((Kind) kind), ps, 71 + heads + kind);
+          PagedCopy pv = make_paged(vc, key0, n_keys, row_bytes_v((Kind) kind), ps, 71 + heads + kind);
+          AttnCoreDesc dc = desc((Kind) kind, 0, n_tok, n_keys);
+          dc.heads = heads;
+          AttnCoreDesc dp = dc;
+          dp.page_size = ps;
+          const uint64_t sb = attn_core_scratch(&dc);
+          void* scratch = dev<uint8_t>(sb);
+          char errc[OSMOS_ERR] = "", errp[OSMOS_ERR] = "";
+          AttnCore *cc = attn_core_create(&dc, scratch, sb, errc), *cp = attn_core_create(&dp, scratch, sb, errp);
+          float *oc = dev<float>(qn), *op = dev<float>(qn);
+          AttnStep st{};
+          st.q = q, st.n_tok = n_tok, st.pos0 = key0 + n_keys - n_tok;
+          st.keys.k = kc, st.keys.v = vc, st.keys.key0 = key0, st.keys.n_keys = n_keys;
+          st.rel = rel, st.rel_proj = rp, st.sink = sink, st.gate = gate, st.out = oc;
+          const bool okc = cc && attn_core_run(cc, &st, nullptr);
+          const std::vector<uint8_t> ref = okc ? down(oc, qn * 4) : std::vector<uint8_t>();
+          st.keys.k = pk.pool, st.keys.v = pv.pool, st.keys.block_table = pk.d_pages, st.out = op;
+          const bool okp = cp && attn_core_run(cp, &st, nullptr);
+          const std::vector<uint8_t> got = okp ? down(op, qn * 4) : std::vector<uint8_t>();
+          char name[160];
+          std::snprintf(name, sizeof name, "paged two_pass ps=%u key0=%u H=%u %s == contiguous", ps, key0, heads,
+                        kKind[kind]);
+          check(okc && okp && same(ref, got), name);
+          attn_core_destroy(cc), attn_core_destroy(cp);
+          free_paged(pk), free_paged(pv);
+          for (void* p : {(void*) q, (void*) rel, (void*) sink, (void*) gate, (void*) rp, (void*) kf, (void*) vf,
+                          (void*) kc, (void*) vc, (void*) oc, (void*) op, scratch})
+            (void) hipFree(p);
+        }
+
+  // 3. attn_core_run_many with 2 independent paged sequences (different lengths & shuffled tables)
+  {
+    Inputs a = make(KIND_KV85, 3, 1300, 0), b = make(KIND_KV85, 1, 700, 0);
+    PagedCopy pka = make_paged(a.kc, 0, a.K, row_bytes_k(KIND_KV85), 512, 101);
+    PagedCopy pva = make_paged(a.vc, 0, a.K, row_bytes_v(KIND_KV85), 512, 101);
+    PagedCopy pkb = make_paged(b.kc, 0, b.K, row_bytes_k(KIND_KV85), 512, 202);
+    PagedCopy pvb = make_paged(b.vc, 0, b.K, row_bytes_v(KIND_KV85), 512, 202);
+    std::string why;
+    const std::vector<uint8_t> ref_a = core(KIND_KV85, 0, a, 0, a.T, false, nullptr, &why);
+    Inputs b2 = b;
+    b2.rp = a.rp;
+    const std::vector<uint8_t> ref_b2 = core(KIND_KV85, 0, b2, 0, b2.T, false, nullptr, &why);
+    AttnCoreDesc d = desc(KIND_KV85, 0, 16, 2048);
+    d.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&d) * 2;
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+    float *oa = dev<float>((size_t) a.T * H * D), *ob = dev<float>((size_t) b.T * H * D);
+    AttnStep steps[2] = {};
+    steps[0].q = a.q, steps[0].n_tok = a.T, steps[0].pos0 = a.K - a.T, steps[0].rel = a.rel, steps[0].rel_proj = a.rp,
+    steps[0].sink = a.sink, steps[0].gate = a.gate, steps[0].out = oa;
+    steps[0].keys.k = pka.pool, steps[0].keys.v = pva.pool, steps[0].keys.n_keys = a.K,
+    steps[0].keys.block_table = pka.d_pages;
+    steps[1].q = b.q, steps[1].n_tok = b.T, steps[1].pos0 = b.K - b.T, steps[1].rel = b.rel, steps[1].rel_proj = a.rp,
+    steps[1].sink = b.sink, steps[1].gate = b.gate, steps[1].out = ob;
+    steps[1].keys.k = pkb.pool, steps[1].keys.v = pvb.pool, steps[1].keys.n_keys = b.K,
+    steps[1].keys.block_table = pkb.d_pages;
+    const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+    check(ok && same(ref_a, down(oa, (size_t) a.T * H * D * 4)), "paged run_many seq A == contiguous");
+    check(ok && same(ref_b2, down(ob, (size_t) b.T * H * D * 4)), "paged run_many seq B == contiguous");
+    attn_core_destroy(ac);
+    (void) hipFree(oa), (void) hipFree(ob), (void) hipFree(scratch);
+    free_paged(pka), free_paged(pva), free_paged(pkb), free_paged(pvb);
+    free_inputs(a), free_inputs(b);
+  }
+
+  // 4. paged refusals
+  {
+    const AttnCoreDesc good = desc(KIND_KV85, 0, 64, 4096);
+    const uint64_t sb = attn_core_scratch(&good);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    for (uint32_t bad_ps : {100u, 128u, 300u}) {
+      AttnCoreDesc d = good;
+      d.page_size = bad_ps;
+      err[0] = 0;
+      AttnCore* x = attn_core_create(&d, scratch, sb, err);
+      check(!x && std::strstr(err, "page_size"), std::string("paged refusal bad page_size=") + std::to_string(bad_ps));
+      attn_core_destroy(x);
+    }
+    {
+      AttnCoreDesc d = good;
+      d.page_size = 512, d.slots = 1024;
+      err[0] = 0;
+      AttnCore* x = attn_core_create(&d, scratch, sb, err);
+      check(!x && std::strstr(err, "page_size"), "paged refusal page_size with slots");
+      attn_core_destroy(x);
+    }
+    // missing block_table when page_size != 0, and unexpected block_table when page_size == 0
+    AttnCoreDesc dp = good;
+    dp.page_size = 512;
+    AttnCore *cp = attn_core_create(&dp, scratch, sb, err), *cc = attn_core_create(&good, scratch, sb, err);
+    Inputs in = make(KIND_KV85, 16, 64, 0);
+    int32_t* dummy_bt = dev<int32_t>(4);
+    AttnStep st{};
+    st.q = in.q, st.n_tok = 16, st.pos0 = 48, st.rel = in.rel, st.rel_proj = in.rp, st.sink = in.sink,
+    st.gate = in.gate, st.out = in.k;
+    st.keys.k = in.kc, st.keys.v = in.vc, st.keys.n_keys = 64;
+    check(cp && !attn_core_run(cp, &st, nullptr), "paged refusal missing block_table");
+    st.keys.block_table = dummy_bt;
+    check(cc && !attn_core_run(cc, &st, nullptr), "paged refusal unexpected block_table on unpaged core");
+    attn_core_destroy(cp), attn_core_destroy(cc);
+    (void) hipFree(dummy_bt), (void) hipFree(scratch);
+    free_inputs(in);
+  }
+}
+
 int main() {
   mutation();
   inkling();
   own_bits();
   refusals();
   two_pass_long();
+  paged();
   std::printf("attn_core: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

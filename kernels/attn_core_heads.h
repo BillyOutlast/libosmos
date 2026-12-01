@@ -45,21 +45,31 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 struct Keys {
   const int32_t* sel;  // the token's picked blocks, or NULL: entry i position lo + i
   uint32_t ratio, np, nv, len, lo, slots;
+  const int32_t* pages;
+  uint32_t page_shift;
   __device__ uint32_t at(uint32_t i) const {
     if (!sel) return lo + i;
     return i < ratio * np ? ratio * (uint32_t) sel[i / ratio] + i % ratio : ratio * nv + (i - ratio * np);
   }
-  __device__ uint64_t row_of(uint32_t i) const { return slots ? at(i) % slots : at(i); }
+  __device__ uint64_t row_of(uint32_t i) const {
+    const uint32_t p = at(i);
+    if (pages) {
+      const uint32_t mask = (1u << page_shift) - 1u;
+      return ((uint64_t) (uint32_t) pages[p >> page_shift] << page_shift) + (p & mask);
+    }
+    return slots ? p % slots : p;
+  }
 };
 
-__device__ inline Keys keys_of(const Q4xPick& pk, uint32_t t, uint32_t top, uint32_t window = 0, uint32_t slots = 0) {
+__device__ inline Keys keys_of(const Q4xPick& pk, uint32_t t, uint32_t top, uint32_t window = 0, uint32_t slots = 0,
+                               const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   if (!pk.npick) {
     const uint32_t lo = window && top + 1 > window ? top + 1 - window : 0;
-    return Keys{nullptr, 1, 0, 0, top + 1 - lo, lo, slots};
+    return Keys{nullptr, 1, 0, 0, top + 1 - lo, lo, slots, pages, page_shift};
   }
   const uint32_t nv = (top + 1) / pk.ratio, np = (uint32_t) pk.npick[t];
   return Keys{np == nv ? nullptr : pk.sel + (uint64_t) t * pk.blocks, pk.ratio, np, nv,
-              pk.ratio * np + (top + 1) % pk.ratio, 0, 0};
+              pk.ratio * np + (top + 1) % pk.ratio, 0, 0, pages, page_shift};
 }
 
 constexpr int kLoad = 8;  // an item's values: a load within one Q8_0 block
@@ -220,9 +230,10 @@ template <int HD>
 __global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                          uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
                                                          uint32_t pos0, Q4xPick pk, uint32_t tt, uint32_t window,
-                                                         uint32_t slots, float scale, float* ml, float* po) {
+                                                         uint32_t slots, const int32_t* pages, uint32_t page_shift,
+                                                         float scale, float* ml, float* po) {
   const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
-  const Keys keys = keys_of(pk, t, pos0 + t, window, slots);  // the token's key list: its entries in chunks
+  const Keys keys = keys_of(pk, t, pos0 + t, window, slots, pages, page_shift);  // the token's key list: its entries in chunks
   if (chunk * kChunk >= keys.len) return;  // a chunk past the token's list: it reads no scratch of it
   if (chunk < whole_chunks(pos0, t, tt)) return;  // its group's, fa_whole_kernel's
   fa_body<HD>(q + (uint64_t) t * heads * HD, kc, vc, n_tok, heads, kv_heads, keys, t, kvh, chunk, scale, ml, po);
@@ -244,6 +255,7 @@ template <int HD>
 __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float* q, const uint8_t* kc,
                                                                     const uint8_t* vc, uint32_t n_tok, uint32_t heads,
                                                                     uint32_t kv_heads, uint32_t pos0, uint32_t tt,
+                                                                    const int32_t* pages, uint32_t page_shift,
                                                                     float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kHalfCols = HD / kTile / 2;  // a wave's O tiles
   __shared__ __attribute__((aligned(32))) _Float16 qs[kWholeRows * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
@@ -254,7 +266,7 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
   if (c0 >= whole) return;  // not whole for the group: its tokens' own (fa_kernel)
   const uint32_t c1 = c0 + kWholeChunks < whole ? c0 + kWholeChunks : whole;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
-  const Keys keys{nullptr, 1, 0, 0, pos0 + t0 + 1, 0, 0};
+  const Keys keys{nullptr, 1, 0, 0, pos0 + t0 + 1, 0, 0, pages, page_shift};
   for (uint32_t i = threadIdx.x; i < kWholeRows * kHead; i += kWholeWaves * 32) {
     const uint32_t r = i / kHead, d = i % kHead, tl = r / G;
     qs[r * kRowLds + d] = (_Float16) (tl < nt ? q[((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead + d] : 0.0f);
@@ -464,6 +476,7 @@ template <int HD>
 __global__ __launch_bounds__(kSpanWaves * 32) void fa_span_kernel(const float* q, const uint8_t* kc,
                                                                    const uint8_t* vc, uint32_t n_tok, uint32_t heads,
                                                                    uint32_t kv_heads, uint32_t pos0, uint32_t tt,
+                                                                   const int32_t* pages, uint32_t page_shift,
                                                                    float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;  // a wave a row tile, all of O's columns
   static_assert(kSpanWaves * 32 == 2 * kSpanFetch, "a step's two halves the block's threads");
@@ -476,7 +489,7 @@ __global__ __launch_bounds__(kSpanWaves * 32) void fa_span_kernel(const float* q
   if (k0 > top) return;  // a span past the group's every token
   const uint32_t k1 = k0 + kSpan < top + 1 ? k0 + kSpan : top + 1;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
-  const Keys keys{nullptr, 1, 0, 0, top + 1, 0, 0};
+  const Keys keys{nullptr, 1, 0, 0, top + 1, 0, 0, pages, page_shift};
   // the wave's Q tile in registers, f16: an A operand a lane's row's 16 dims (port.h), a k-step's (rows past nt G zero)
   osmos_fa qa[kHead / kTile];
   {
@@ -578,10 +591,16 @@ struct ListRaw {
 };
 
 __device__ inline void list_fetch(ListRaw& w, const uint8_t* kc, const uint8_t* vc, uint64_t row, uint32_t kvh,
-                                  const uint32_t* list, uint32_t kb, uint32_t len) {
+                                  const uint32_t* list, uint32_t kb, uint32_t len, const int32_t* pages,
+                                  uint32_t page_shift) {
   constexpr int HD = Q4X_QK_HEAD_NARROW, kBlocks = HD / Q4X_KV_BLOCK;
   const uint32_t lane = threadIdx.x % 32, e = kb + lane % 16;
-  const uint8_t* kr = kc + (uint64_t) (e < len ? list[e] : 0) * row + kvh * kBlocks * Q4X_KV_BLOCK_BYTES;
+  const uint32_t lp = e < len ? list[e] : 0u;
+  const uint64_t prow = (e < len && pages)
+                            ? (((uint64_t) (uint32_t) pages[lp >> page_shift] << page_shift) +
+                               (lp & ((1u << page_shift) - 1u)))
+                            : (uint64_t) lp;
+  const uint8_t* kr = kc + prow * row + kvh * kBlocks * Q4X_KV_BLOCK_BYTES;
 #pragma unroll
   for (int b = 0; b < kBlocks; b++) {
     w.ksc[b] = e < len ? *(const _Float16*) (kr + b * Q4X_KV_BLOCK_BYTES) : (_Float16) 0.0f;
@@ -592,8 +611,7 @@ __device__ inline void list_fetch(ListRaw& w, const uint8_t* kc, const uint8_t* 
       w.kq[2 * b + h][0] = x[0], w.kq[2 * b + h][1] = x[1];
     }
   }
-  const uint8_t* vr = vc + (uint64_t) (e < len ? list[e] : 0) * row +
-                      (kvh * kBlocks + lane / 16 * kListVBlocks) * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* vr = vc + prow * row + (kvh * kBlocks + lane / 16 * kListVBlocks) * Q4X_KV_BLOCK_BYTES;
 #pragma unroll
   for (int b = 0; b < kListVBlocks; b++) {
     w.vsc[b] = e < len ? *(const _Float16*) (vr + b * Q4X_KV_BLOCK_BYTES) : (_Float16) 0.0f;
@@ -606,8 +624,9 @@ __device__ inline void list_fetch(ListRaw& w, const uint8_t* kc, const uint8_t* 
 
 __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                      uint32_t heads, uint32_t kv_heads, const uint32_t* lists,
-                                                     const int32_t* counts, uint32_t stride, const float* gate,
-                                                     uint32_t gate_span, float scale, float* out) {
+                                                     const int32_t* counts, uint32_t stride, const int32_t* pages,
+                                                     uint32_t page_shift, const float* gate, uint32_t gate_span,
+                                                     float scale, float* out) {
   constexpr int HD = Q4X_QK_HEAD_NARROW, kLds = kRowLds<HD>, kCols = HD / kTile;
   __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kLds], vt[HD * kKeyLds], ps[kTile * kKeyLds];
   const uint32_t t = blockIdx.x, kvh = blockIdx.y, G = heads / kv_heads, lane = threadIdx.x % 32;
@@ -623,7 +642,7 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
   for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
   f8 o[kCols] = {};
   ListRaw raw;
-  list_fetch(raw, kc, vc, row, kvh, list, 0, len);
+  list_fetch(raw, kc, vc, row, kvh, list, 0, len, pages, page_shift);
   osmos_wave_barrier();
   for (uint32_t kb = 0; kb < len; kb += kTile) {
     f8 sacc = {};
@@ -643,7 +662,7 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
       for (int j = 0; j < Q4X_KV_BLOCK; j++)
         vt[(d0 + j) * kKeyLds + lane % 16] = (_Float16) (sv * (float) (int8_t) (raw.vq[b][j / 8] >> (8 * (j % 8))));
     }
-    if (kb + kTile < len) list_fetch(raw, kc, vc, row, kvh, list, kb + kTile, len);  // the next tile's, in flight
+    if (kb + kTile < len) list_fetch(raw, kc, vc, row, kvh, list, kb + kTile, len, pages, page_shift);  // the next tile's, in flight
     float sv[8], alpha[osmos_slots];
 #pragma unroll
     for (int j = 0; j < 8; j++) sv[j] = kb + osmos_acc_col(j) < len ? sacc[j] * scale : -INFINITY;
@@ -710,7 +729,8 @@ inline uint64_t scratch_floats(uint32_t heads, uint32_t kv_heads, uint32_t dim, 
 template <int HD>
 inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
                  uint32_t pos0, const float* gate, const Q4xPick* pick, const AttnShape& sh, float* scratch,
-                 float* out, const Q4xX16* side, void* stream) {
+                 float* out, const Q4xX16* side, void* stream, const int32_t* pages = nullptr,
+                 uint32_t page_shift = 0) {
   if constexpr (HD == Q4X_QK_HEAD_NARROW)
   if (!pick && !sh.window && !sh.slots) {  // LFM3's dense prompt: by spans
     const float scale = 1.0f / sqrtf((float) HD);
@@ -725,7 +745,8 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       float *ml = scratch, *po = scratch + (uint64_t) 2 * ps * kv_heads * n * G;
       const uint64_t at = (uint64_t) t0 * heads * HD;
       fa_span_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ps), kSpanWaves * 32, 0, st(stream)>>>(
-          q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, scale, ml, po);
+          q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
+          po);
       if (!ok()) return false;
       span_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + at / sh.gate_span, n, heads, kv_heads,
                                                               p0, t0, sh.gate_span, out + at, side_of(side));
@@ -759,12 +780,13 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     if (tt && (p0 + n) / kChunk) {  // some group's first token past a whole chunk (fa_kernel skips them all the same)
       fa_whole_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ((p0 + n) / kChunk + kWholeChunks - 1) / kWholeChunks),
                             kWholeWaves * 32, 0, st(stream)>>>(q + at, (const uint8_t*) kc, (const uint8_t*) vc, n,
-                                                               heads, kv_heads, p0, tt, scale, ml, po);
+                                                               heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
+                                                               po);
       if (!ok()) return false;
     }
     fa_kernel<HD><<<dim3(n, kv_heads, chunks), kWaves * 32, 0, st(stream)>>>(
-        q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, ppk, tt, sh.window, sh.slots, scale,
-        ml, po);
+        q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, ppk, tt, sh.window, sh.slots, pages,
+        page_shift, scale, ml, po);
     if (!ok()) return false;
     fa_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + (uint64_t) t0 * heads * HD / sh.gate_span, n,
                                                           heads, kv_heads, p0, ppk, t0, sh.window, sh.gate_span,
@@ -784,7 +806,7 @@ struct ManyTok {
   const uint8_t *kc, *vc;
   const float* gate;
   float* out;
-  const int32_t *sel, *npick;
+  const int32_t *sel, *npick, *pages;
   void* x16;
   int32_t* overflow;
   uint32_t pos, blocks, x16_row;
@@ -798,11 +820,12 @@ struct ManyBatch {
 template <int HD, uint32_t N>
 __global__ __launch_bounds__(kWaves * 32) void fa_many_kernel(ManyBatch<N> b, uint32_t nt, uint32_t heads,
                                                               uint32_t kv_heads, uint32_t ratio, uint32_t window,
-                                                              uint32_t slots, float scale, float* ml, float* po) {
+                                                              uint32_t slots, uint32_t page_shift, float scale,
+                                                              float* ml, float* po) {
   const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
   const ManyTok& tk = b.t[t];
   const Q4xPick pk = {tk.sel, tk.npick, ratio, tk.blocks};
-  const Keys keys = keys_of(pk, 0, tk.pos, window, slots);
+  const Keys keys = keys_of(pk, 0, tk.pos, window, slots, tk.pages, page_shift);
   if (chunk * kChunk >= keys.len) return;
   fa_body<HD>(tk.q, tk.kc, tk.vc, nt, heads, kv_heads, keys, t, kvh, chunk, scale, ml, po);
 }
@@ -828,14 +851,14 @@ __global__ __launch_bounds__(HD) void fa_merge_many_kernel(ManyBatch<N> b, const
 
 template <int HD, uint32_t N>
 inline bool launch_many_n(const ManyTok* toks, uint32_t nt, uint32_t chunks, uint32_t heads, uint32_t kv_heads,
-                          uint32_t ratio, uint32_t window, uint32_t slots, uint32_t gate_span, float scale,
-                          float* scratch, hipStream_t stream) {
+                          uint32_t ratio, uint32_t window, uint32_t slots, uint32_t page_shift, uint32_t gate_span,
+                          float scale, float* scratch, hipStream_t stream) {
   ManyBatch<N> b{};
   for (uint32_t i = 0; i < nt; i++) b.t[i] = toks[i];
   const uint32_t rows = nt * (heads / kv_heads);
   float *ml = scratch, *po = scratch + (uint64_t) 2 * chunks * kv_heads * rows;
   fa_many_kernel<HD, N><<<dim3(nt, kv_heads, chunks), kWaves * 32, 0, stream>>>(
-      b, nt, heads, kv_heads, ratio, window, slots, scale, ml, po);
+      b, nt, heads, kv_heads, ratio, window, slots, page_shift, scale, ml, po);
   if (!ok()) return false;
   fa_merge_many_kernel<HD, N><<<nt * heads, HD, 0, stream>>>(b, ml, po, nt, heads, kv_heads, ratio, window, gate_span);
   return ok();
@@ -845,6 +868,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                      uint64_t scratch_bytes, hipStream_t stream) {
   if (d.dk != Q4X_HEAD_DIM) return false;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
+  const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * d.dk, os = (uint64_t) d.heads * d.dv, gs = (uint64_t) d.heads * d.dv / span;
   const uint64_t scratch_floats = scratch_bytes / sizeof(float);
   const uint64_t per_tok_chunk = (uint64_t) d.heads * (Q4X_HEAD_DIM + 2);
@@ -855,9 +879,10 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   auto flush = [&]() -> bool {
     if (!m) return true;
     const bool r = m <= 8 ? launch_many_n<Q4X_HEAD_DIM, 8>(buf, m, max_chunks, d.heads, d.kv_heads, d.ratio, d.window,
-                                                           d.slots, span, scale, scratch, stream)
+                                                           d.slots, page_shift, span, scale, scratch, stream)
                           : launch_many_n<Q4X_HEAD_DIM, kManyTokMax>(buf, m, max_chunks, d.heads, d.kv_heads, d.ratio,
-                                                                     d.window, d.slots, span, scale, scratch, stream);
+                                                                     d.window, d.slots, page_shift, span, scale,
+                                                                     scratch, stream);
     m = 0, max_chunks = 0;
     return r;
   };
@@ -885,6 +910,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                   stp.out + t * os,
                   has_pick ? k.sel + (uint64_t) t * k.stride : nullptr,
                   has_pick ? k.npick + t : nullptr,
+                  k.block_table,
                   stp.x16,
                   stp.overflow,
                   pos,

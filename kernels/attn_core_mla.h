@@ -40,18 +40,26 @@ struct Keys {  // a token's keys: positions lo .. lo + n - 1, or its selected gr
   uint32_t n, pool;
   const int32_t* gs;
   uint32_t slots;
+  const int32_t* pages;
+  uint32_t page_shift;
   __device__ int64_t row(uint32_t k) const {
     const int64_t p = gs ? (int64_t) gs[k / pool] * pool + k % pool : lo + (int64_t) k;
+    if (pages) {
+      const uint32_t mask = (1u << page_shift) - 1u;
+      return ((int64_t) (uint32_t) pages[(uint64_t) p >> page_shift] << page_shift) + (p & mask);
+    }
     return slots ? p % slots : p;
   }
 };
 
 __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, const int32_t* sel,
-                               const int32_t* n_sel, uint32_t sel_cap, uint32_t pool, uint32_t slots) {
+                               const int32_t* n_sel, uint32_t sel_cap, uint32_t pool, uint32_t slots,
+                               const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   Keys k;
   const int32_t p = pos[t];
   k.lo = window && p >= (int32_t) window ? p - (int32_t) window + 1 : 0;
   k.gs = sel ? sel + (uint64_t) t * sel_cap : nullptr, k.pool = pool, k.slots = slots;
+  k.pages = pages, k.page_shift = page_shift;
   const uint32_t groups = sel ? (uint32_t) n_sel[t] : 0;
   k.n = sel ? (groups - 1) * pool + (uint32_t) (p - k.gs[groups - 1] * (int32_t) pool + 1) : (uint32_t) (p - k.lo + 1);
   return k;
@@ -67,7 +75,8 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
 constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the LDS a 2-group block fits)
 constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys;
 template <uint32_t G>  // head groups a block (each 16 heads, 4 waves): the key tile loaded once for all
-__global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const uint8_t* cache, uint32_t slots, bool q8,
+__global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const uint8_t* cache, uint32_t slots,
+                                                     const int32_t* pages, uint32_t page_shift, bool q8,
                                                      const float* sinks, uint32_t heads, uint32_t latent,
                                                      uint32_t rope_dim, uint32_t window, const int32_t* sel,
                                                      const int32_t* n_sel, uint32_t sel_cap, uint32_t pool, float scale,
@@ -80,7 +89,7 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   const uint32_t row = latent + rope_dim, nch = row / 16, t = blockIdx.y;
   const uint32_t wid = threadIdx.x / 32, grp = wid / 4, wave = wid % 4, lane = threadIdx.x % 32;
   const uint32_t h0 = (blockIdx.x * G + grp) * 16;
-  const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots);
+  const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots, pages, page_shift);
   const uint64_t rb = mla_row_bytes(latent, rope_dim, q8);
   osmos_fa qf[kMlaQc];
 #pragma unroll
@@ -235,7 +244,7 @@ inline uint64_t scratch_floats(uint32_t heads) {
 struct MlaTok {
   const float* qa;
   const uint8_t* cache;
-  const int32_t *sel, *n_sel, *pos;
+  const int32_t *sel, *n_sel, *pos, *pages;
   float* o_lat;
   uint32_t sel_cap;
 };
@@ -246,17 +255,18 @@ struct MlaBatch {
 };
 
 template <uint32_t N, uint32_t ROW_MAX, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> b, uint32_t slots, bool q8,
-                                                                    uint32_t heads, uint32_t latent, uint32_t rope_dim,
-                                                                    uint32_t window, uint32_t pool, float scale,
-                                                                    uint32_t splits, float* __restrict__ part_o,
+__global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> b, uint32_t slots, uint32_t page_shift,
+                                                                    bool q8, uint32_t heads, uint32_t latent,
+                                                                    uint32_t rope_dim, uint32_t window, uint32_t pool,
+                                                                    float scale, uint32_t splits,
+                                                                    float* __restrict__ part_o,
                                                                     float2* __restrict__ part_ml) {
   constexpr uint32_t kT = WAVES * 32;
   __shared__ __attribute__((aligned(16))) float tile[kTileKeys][ROW_MAX];
   __shared__ int64_t srows[kSplitKeys];
   const uint32_t split = blockIdx.x, g = blockIdx.y, ti = blockIdx.z, row = latent + rope_dim;
   const MlaTok& tk = b.t[ti];
-  const Keys keys = keys_of(0, tk.pos, window, tk.sel, tk.n_sel, tk.sel_cap, pool, slots);
+  const Keys keys = keys_of(0, tk.pos, window, tk.sel, tk.n_sel, tk.sel_cap, pool, slots, tk.pages, page_shift);
   const uint32_t k0 = split * kSplitKeys;
   const uint32_t wave = threadIdx.x / kLanes, lane = threadIdx.x % kLanes, h = g * WAVES + wave;
   const bool live = h < heads;
@@ -450,9 +460,9 @@ __global__ __launch_bounds__(kMergeThreads) void mla_merge_many_kernel(
 }
 
 template <uint32_t N>
-inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint32_t slots, bool q8, uint32_t heads,
-                          uint32_t latent, uint32_t rope_dim, uint32_t window, uint32_t pool, float scale,
-                          const float* sinks, float* scratch, hipStream_t s) {
+inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint32_t slots, uint32_t page_shift,
+                          bool q8, uint32_t heads, uint32_t latent, uint32_t rope_dim, uint32_t window, uint32_t pool,
+                          float scale, const float* sinks, float* scratch, hipStream_t s) {
   MlaBatch<N> b{};
   for (uint32_t i = 0; i < nt; i++) b.t[i] = toks[i];
   float* part_o = scratch;
@@ -461,19 +471,19 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
   if constexpr (N == 1) {
     if (narrow && heads >= 16)
       mla_split_many_kernel<N, kMlaRow, 16><<<dim3(splits, (heads + 15) / 16, nt), 512, 0, s>>>(
-          b, slots, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else if (narrow)
       mla_split_many_kernel<N, kMlaRow, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
-          b, slots, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else
       mla_split_many_kernel<N, kRowMax, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
-          b, slots, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   } else if (narrow) {
     mla_split_many_kernel<N, kMlaRow, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
-        b, slots, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+        b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   } else {
     mla_split_many_kernel<N, kRowMax, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
-        b, slots, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+        b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   }
   if (!ok()) return false;
   mla_merge_many_kernel<N><<<dim3(heads, nt), kMergeThreads, 0, s>>>(
@@ -484,7 +494,7 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
 inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, const float* sinks, uint32_t heads,
                 uint32_t latent, uint32_t rope_dim, uint32_t window, const int32_t* sel, const int32_t* n_sel,
                 uint32_t sel_cap, uint32_t pool, float scale, const int32_t* pos, uint32_t n_tok, float* o_lat,
-                float* scratch, bool read, void* stream) {
+                float* scratch, bool read, void* stream, const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   if (!qa || !cache || !sinks || !pos || !o_lat || !scratch || !heads || !latent || latent > HY4_MLA_MAX_LATENT ||
       !rope_dim || rope_dim > kMaxRope || !n_tok || (window && window > HY4_MLA_MAX_KEYS) || latent % 4 ||
       rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 ||
@@ -497,16 +507,16 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
       latent + rope_dim <= kMlaRow && rope_dim <= 64) {
     if (heads % 64 == 0)
       mla_mm_kernel<4><<<dim3(heads / 64, n_tok), 512, 0, s>>>(
-          qa, (const uint8_t*) cache, slots, q8, sinks, heads, latent, rope_dim, window, sel, n_sel, sel_cap, pool,
-          scale, pos, o_lat);
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
     else if (heads % 32 == 0)
       mla_mm_kernel<2><<<dim3(heads / 32, n_tok), 256, 0, s>>>(
-          qa, (const uint8_t*) cache, slots, q8, sinks, heads, latent, rope_dim, window, sel, n_sel, sel_cap, pool,
-          scale, pos, o_lat);
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
     else
       mla_mm_kernel<1><<<dim3(heads / 16, n_tok), 128, 0, s>>>(
-          qa, (const uint8_t*) cache, slots, q8, sinks, heads, latent, rope_dim, window, sel, n_sel, sel_cap, pool,
-          scale, pos, o_lat);
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
     return ok();
   }
   const uint32_t row = latent + rope_dim;
@@ -522,15 +532,16 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
                 sel ? sel + (uint64_t) t * sel_cap : nullptr,
                 sel ? n_sel + t : nullptr,
                 pos + t,
+                pages,
                 o_lat + (uint64_t) t * heads * latent,
                 sel ? sel_cap : 0};
     }
-    const bool r = m == 1   ? launch_many_n<1>(buf, 1, splits, slots, q8, heads, latent, rope_dim, window, pool, scale,
-                                               sinks, scratch, s)
-                   : m <= 8 ? launch_many_n<8>(buf, m, splits, slots, q8, heads, latent, rope_dim, window, pool, scale,
-                                               sinks, scratch, s)
-                            : launch_many_n<kTokChunk>(buf, m, splits, slots, q8, heads, latent, rope_dim, window, pool,
-                                                       scale, sinks, scratch, s);
+    const bool r = m == 1   ? launch_many_n<1>(buf, 1, splits, slots, page_shift, q8, heads, latent, rope_dim, window,
+                                               pool, scale, sinks, scratch, s)
+                   : m <= 8 ? launch_many_n<8>(buf, m, splits, slots, page_shift, q8, heads, latent, rope_dim, window,
+                                               pool, scale, sinks, scratch, s)
+                            : launch_many_n<kTokChunk>(buf, m, splits, slots, page_shift, q8, heads, latent, rope_dim,
+                                                       window, pool, scale, sinks, scratch, s);
     if (!r) return false;
   }
   return true;
@@ -539,6 +550,7 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch, hipStream_t s) {
   if (!scratch) return false;
   const uint32_t row = d.dk, lat = d.dv, rope_dim = d.dk - d.dv;
+  const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const bool q8 = d.k_rows == ATTN_ROWS_MLA_Q8;
   const float* sinks = steps[0].sink;
   MlaTok buf[kTokChunk];
@@ -546,12 +558,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   auto flush = [&]() -> bool {
     if (!m) return true;
     const uint32_t splits = (max_k + kSplitKeys - 1) / kSplitKeys;
-    const bool r = m == 1   ? launch_many_n<1>(buf, 1, splits, d.slots, q8, d.heads, lat, rope_dim, d.window, d.ratio,
-                                               d.scaling, sinks, scratch, s)
-                   : m <= 8 ? launch_many_n<8>(buf, m, splits, d.slots, q8, d.heads, lat, rope_dim, d.window, d.ratio,
-                                               d.scaling, sinks, scratch, s)
-                            : launch_many_n<kTokChunk>(buf, m, splits, d.slots, q8, d.heads, lat, rope_dim, d.window,
-                                                       d.ratio, d.scaling, sinks, scratch, s);
+    const bool r = m == 1   ? launch_many_n<1>(buf, 1, splits, d.slots, page_shift, q8, d.heads, lat, rope_dim,
+                                               d.window, d.ratio, d.scaling, sinks, scratch, s)
+                   : m <= 8 ? launch_many_n<8>(buf, m, splits, d.slots, page_shift, q8, d.heads, lat, rope_dim,
+                                               d.window, d.ratio, d.scaling, sinks, scratch, s)
+                            : launch_many_n<kTokChunk>(buf, m, splits, d.slots, page_shift, q8, d.heads, lat, rope_dim,
+                                                       d.window, d.ratio, d.scaling, sinks, scratch, s);
     m = 0, max_k = 0;
     return r;
   };
@@ -567,6 +579,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                   k.sel ? k.sel + (uint64_t) t * k.stride : nullptr,
                   k.sel ? k.npick + t : nullptr,
                   stp.pos + t,
+                  k.block_table,
                   stp.out + (uint64_t) t * d.heads * lat,
                   k.sel ? k.stride : 0};
       if (sk > max_k) max_k = sk;

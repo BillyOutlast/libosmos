@@ -240,10 +240,93 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// paged Qwen3.8 QSA: dense (fa_whole_kernel + fa_kernel), picked blocks (fa_kernel), and multi-seq attn_core_run_many
+// (fa_many_kernel + x16) over shuffled non-contiguous pages (256 & 512), 0-ULP vs contiguous
+static void paged() {
+  const uint64_t row = q4x_kv_row_bytes(KV * D);
+  struct Case { uint32_t T, K, stride; bool all; };
+  for (uint32_t ps : {256u, 512u})
+    for (const Case& c : {Case{300, 1200, 1024, true}, Case{1, 1500, 64, false}, Case{16, 1520, 64, false},
+                          Case{200, 1800, 128, false}}) {
+      Seq s = make(c.T, c.K, c.stride, c.all);
+      std::string why;
+      const std::vector<float> ref = core(s, 0, c.T, &why, !c.all);
+      PagedCopy pk = make_paged(s.dkc, 0, c.K, row, ps, 31 + ps + c.T);
+      PagedCopy pv = make_paged(s.dvc, 0, c.K, row, ps, 31 + ps + c.T);
+      AttnCoreDesc d = qwen_desc(c.T, c.K);
+      d.page_size = ps;
+      const uint64_t sb = attn_core_scratch(&d);
+      void* scratch = dev<uint8_t>(sb);
+      char err[OSMOS_ERR] = "";
+      AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+      float* out = dev<float>((size_t) c.T * H * D);
+      AttnStep st{};
+      st.q = s.dq, st.n_tok = c.T, st.pos0 = c.K - c.T, st.gate = s.dg, st.out = out;
+      st.keys.k = pk.pool, st.keys.v = pv.pool, st.keys.n_keys = c.K, st.keys.block_table = pk.d_pages;
+      if (!c.all) st.keys.sel = s.dsel, st.keys.npick = s.dnpick, st.keys.stride = c.stride;
+      const bool ok = ac && attn_core_run(ac, &st, nullptr);
+      const std::vector<uint8_t> got = ok ? down(out, (size_t) c.T * H * D * 4) : std::vector<uint8_t>();
+      char name[160];
+      std::snprintf(name, sizeof name, "qwen paged ps=%u T=%u K=%u%s == contiguous", ps, c.T, c.K,
+                    c.all ? " (dense)" : " (picks)");
+      check(ok && !ref.empty() && same(bytes(ref), got), name);
+      attn_core_destroy(ac);
+      (void) hipFree(out), (void) hipFree(scratch);
+      free_paged(pk), free_paged(pv), free_seq(s);
+    }
+
+  // multi-seq attn_core_run_many (fa_many_kernel) with 2 paged sequences
+  {
+    Seq a = make(3, 1400, 64, false), b = make(2, 900, 64, false);
+    std::string why;
+    const std::vector<float> ref_a = core(a, 0, a.T, &why), ref_b = core(b, 0, b.T, &why);
+    PagedCopy pka = make_paged(a.dkc, 0, a.K, row, 512, 41), pva = make_paged(a.dvc, 0, a.K, row, 512, 41);
+    PagedCopy pkb = make_paged(b.dkc, 0, b.K, row, 512, 53), pvb = make_paged(b.dvc, 0, b.K, row, 512, 53);
+    AttnCoreDesc d = qwen_desc(16, 2048);
+    d.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&d);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+    float *oa = dev<float>((size_t) a.T * H * D), *ob = dev<float>((size_t) b.T * H * D);
+    AttnStep steps[2] = {};
+    steps[0].q = a.dq, steps[0].n_tok = a.T, steps[0].pos0 = a.K - a.T, steps[0].gate = a.dg, steps[0].out = oa;
+    steps[0].keys.k = pka.pool, steps[0].keys.v = pva.pool, steps[0].keys.n_keys = a.K,
+    steps[0].keys.sel = a.dsel, steps[0].keys.npick = a.dnpick, steps[0].keys.stride = a.stride,
+    steps[0].keys.block_table = pka.d_pages;
+    steps[1].q = b.dq, steps[1].n_tok = b.T, steps[1].pos0 = b.K - b.T, steps[1].gate = b.dg, steps[1].out = ob;
+    steps[1].keys.k = pkb.pool, steps[1].keys.v = pvb.pool, steps[1].keys.n_keys = b.K,
+    steps[1].keys.sel = b.dsel, steps[1].keys.npick = b.dnpick, steps[1].keys.stride = b.stride,
+    steps[1].keys.block_table = pkb.d_pages;
+    const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+    check(ok && same(bytes(ref_a), down(oa, (size_t) a.T * H * D * 4)), "qwen paged run_many seq A == contiguous");
+    check(ok && same(bytes(ref_b), down(ob, (size_t) b.T * H * D * 4)), "qwen paged run_many seq B == contiguous");
+    attn_core_destroy(ac);
+    (void) hipFree(oa), (void) hipFree(ob), (void) hipFree(scratch);
+    free_paged(pka), free_paged(pva), free_paged(pkb), free_paged(pvb);
+    free_seq(a), free_seq(b);
+  }
+
+  // refusals
+  {
+    AttnCoreDesc d = qwen_desc(64, 4096);
+    const uint64_t sb = attn_core_scratch(&d);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    d.page_size = 64;
+    check(!attn_core_create(&d, scratch, sb, err) && std::strstr(err, "page_size"), "qwen paged refusal page_size < 128");
+    d.page_size = 300;
+    err[0] = 0;
+    check(!attn_core_create(&d, scratch, sb, err) && std::strstr(err, "page_size"), "qwen paged refusal non-pow2");
+    (void) hipFree(scratch);
+  }
+}
+
 int main() {
   accuracy();
   own_bits();
   refusals();
+  paged();
   std::printf("attn_core qwen: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

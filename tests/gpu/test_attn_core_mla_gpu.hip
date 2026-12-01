@@ -216,6 +216,94 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// paged Hy4 MLA: F32 & Q8, dense prompt (mla_mm_kernel), dense decode/verify (mla_split_many_kernel),
+// selected groups prompt & decode, and multi-seq attn_core_run_many, shuffled pages 512, 0-ULP vs contiguous
+static void paged() {
+  for (bool q8 : {false, true}) {
+    const uint32_t K = 2200, pool = 4, cap = 512, H = 64;
+    const uint64_t rb = hy4_mla_row_bytes(kLat, kRope, q8);
+    Cache c = cache(K, 0, q8);
+    PagedCopy p = make_paged(c.rows, 0, K, rb, 512, q8 ? 131 : 137);
+    auto run_pg = [&](const AttnCoreDesc& d0, const Step& s, bool read, std::vector<uint8_t>& ref,
+                      std::vector<uint8_t>& got) {
+      std::string why;
+      ref = run(d0, c, s, read, &why);
+      AttnCoreDesc dp = d0;
+      dp.page_size = 512;
+      const uint64_t sb = attn_core_scratch(&dp);
+      void* scratch = dev<uint8_t>(sb);
+      char err[OSMOS_ERR] = "";
+      AttnCore* ac = attn_core_create(&dp, scratch, sb, err);
+      const size_t ob = (size_t) s.n * dp.heads * kLat * 4;
+      HIP_OK(hipMemset(s.out, 0x7f, ob));
+      AttnStep st{};
+      st.q = s.q, st.n_tok = s.n, st.pos = s.pos, st.sink = s.sink, st.out = s.out, st.read = read;
+      st.keys.k = st.keys.v = p.pool, st.keys.sel = s.sel, st.keys.npick = s.nsel, st.keys.stride = s.cap;
+      st.keys.block_table = p.d_pages;
+      if (ac && attn_core_run(ac, &st, nullptr)) got = down(s.out, ob);
+      attn_core_destroy(ac);
+      (void) hipFree(scratch);
+    };
+    // dense prompt & decode
+    for (auto [p0, n, read] : {std::tuple<uint32_t, uint32_t, bool>{1800, 200, true}, {K - 1, 1, false},
+                               {1500, 12, false}}) {
+      Step s = step(H, p0, n, 0, 0);
+      std::vector<uint8_t> ref, got;
+      run_pg(desc(H, q8, 0, 0, 0), s, read, ref, got);
+      check(!ref.empty() && same(ref, got), name(H, q8, read ? "paged dense prompt" : (n == 1 ? "paged dense decode" : "paged dense verify")));
+      free_step(s);
+    }
+    // selected groups prompt & decode
+    for (auto [n, read] : {std::pair<uint32_t, bool>{40, true}, {1, false}}) {
+      Step s = step(H, K - n, n, pool, cap);
+      std::vector<uint8_t> ref, got;
+      run_pg(desc(H, q8, 0, 0, pool), s, read, ref, got);
+      check(!ref.empty() && same(ref, got), name(H, q8, read ? "paged selected prompt" : "paged selected decode"));
+      free_step(s);
+    }
+    // multi-seq attn_core_run_many
+    {
+      Step s1 = step(H, K - 2, 2, pool, cap), s2 = step(H, K - 1, 1, pool, cap);
+      // share sink for run_many
+      HIP_OK(hipMemcpy(s2.sink, s1.sink, H * sizeof(float), hipMemcpyDeviceToDevice));
+      std::string why;
+      const AttnCoreDesc d0 = desc(H, q8, 0, 0, pool);
+      const std::vector<uint8_t> r1 = run(d0, c, s1, false, &why), r2 = run(d0, c, s2, false, &why);
+      AttnCoreDesc dp = d0;
+      dp.page_size = 512;
+      const uint64_t sb = attn_core_scratch(&dp);
+      void* scratch = dev<uint8_t>(sb);
+      char err[OSMOS_ERR] = "";
+      AttnCore* ac = attn_core_create(&dp, scratch, sb, err);
+      AttnStep steps[2] = {};
+      steps[0].q = s1.q, steps[0].n_tok = s1.n, steps[0].pos = s1.pos, steps[0].sink = s1.sink, steps[0].out = s1.out;
+      steps[0].keys.k = steps[0].keys.v = p.pool, steps[0].keys.sel = s1.sel, steps[0].keys.npick = s1.nsel,
+      steps[0].keys.stride = s1.cap, steps[0].keys.block_table = p.d_pages;
+      steps[1].q = s2.q, steps[1].n_tok = s2.n, steps[1].pos = s2.pos, steps[1].sink = s1.sink, steps[1].out = s2.out;
+      steps[1].keys.k = steps[1].keys.v = p.pool, steps[1].keys.sel = s2.sel, steps[1].keys.npick = s2.nsel,
+      steps[1].keys.stride = s2.cap, steps[1].keys.block_table = p.d_pages;
+      const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+      check(ok && same(r1, down(s1.out, (size_t) s1.n * H * kLat * 4)), name(H, q8, "paged run_many seq A"));
+      check(ok && same(r2, down(s2.out, (size_t) s2.n * H * kLat * 4)), name(H, q8, "paged run_many seq B"));
+      attn_core_destroy(ac);
+      (void) hipFree(scratch);
+      free_step(s1), free_step(s2);
+    }
+    free_paged(p);
+    (void) hipFree(c.rows);
+  }
+  // refusal
+  {
+    AttnCoreDesc d = desc(64, true, 0, 1024, 0);
+    d.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&d);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    check(!attn_core_create(&d, scratch, sb, err) && std::strstr(err, "page_size"), "MLA paged refusal with slots");
+    (void) hipFree(scratch);
+  }
+}
+
 int main() {
   for (bool q8 : {false, true}) {
     dense(64, q8);
@@ -230,6 +318,7 @@ int main() {
     free_step(s), (void) hipFree(c.rows);
   }
   refusals();
+  paged();
   std::printf("attn_core MLA: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
