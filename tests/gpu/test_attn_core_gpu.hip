@@ -259,11 +259,74 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// long-context 2-pass interior + tail (G=3 Mini & G=6 Small, f16 / Q8 / Q85, unaligned pos0=16 and non-tile n_tok=301):
+// byte-for-byte identical to split decode (which takes fa_split_many_kernel, never fa_interior_kernel)
+static void two_pass_long() {
+  const uint32_t n_tok = 301, n_keys = 2605, key0 = 16;  // base=2304, lim=1280, abs_end=1280 -> end_keys=1264 (>= 256)
+  for (uint32_t heads : {24u, 48u})
+    for (int kind = KIND_F16; kind <= KIND_KV85; kind++) {
+      const size_t qn = (size_t) n_tok * heads * D, kv = (size_t) n_keys * KV * D;
+      float *q = up(rnd(qn, 0.3f)), *rel = up(rnd((size_t) n_tok * heads * R, 0.5f));
+      float *sink = up(rnd((size_t) n_tok * heads, 1.0f)), *gate = up(rnd(qn, 1.0f)), *rp = up(rnd((size_t) R * E, 0.5f));
+      float *kf = up(rnd(kv, 1.0f)), *vf = up(rnd(kv, 1.0f));
+      const void *kc = nullptr, *vc = nullptr;
+      if (kind == KIND_F16) {
+        uint16_t *k16 = dev<uint16_t>(kv), *v16 = dev<uint16_t>(kv);
+        HIP_OK(ink2_to_f16(kf, kv, k16, nullptr) ? hipSuccess : hipErrorUnknown);
+        HIP_OK(ink2_to_f16(vf, kv, v16, nullptr) ? hipSuccess : hipErrorUnknown);
+        kc = k16, vc = v16;
+      } else {
+        uint8_t *k8 = dev<uint8_t>((size_t) n_keys * KV * INK2_KV8_RECORD),
+                *v8 = dev<uint8_t>((size_t) n_keys * KV * INK2_KV8_RECORD);
+        HIP_OK(ink2_to_kv8(kf, (uint64_t) n_keys * KV, k8, nullptr) ? hipSuccess : hipErrorUnknown);
+        const bool ok = kind == KIND_KV8 ? ink2_to_kv8(vf, (uint64_t) n_keys * KV, v8, nullptr)
+                                         : ink2_to_kv5(vf, (uint64_t) n_keys * KV, v8, nullptr);
+        HIP_OK(ok ? hipSuccess : hipErrorUnknown);
+        kc = k8, vc = v8;
+      }
+      AttnCoreDesc d = desc((Kind) kind, 0, n_tok, n_keys);
+      d.heads = heads;
+      char err[OSMOS_ERR] = "";
+      const uint64_t sb = attn_core_scratch(&d);
+      void* scratch = dev<uint8_t>(sb);
+      AttnCore* c = attn_core_create(&d, scratch, sb, err);
+      float* out = dev<float>(qn);
+      AttnStep st{};
+      st.q = q, st.n_tok = n_tok, st.pos0 = key0 + n_keys - n_tok;
+      st.keys.k = kc, st.keys.v = vc, st.keys.key0 = key0, st.keys.n_keys = n_keys;
+      st.rel = rel, st.rel_proj = rp, st.sink = sink, st.gate = gate, st.out = out;
+      const bool ok_whole = c && attn_core_run(c, &st, nullptr);
+      const std::vector<uint8_t> whole = ok_whole ? down(out, qn * 4) : std::vector<uint8_t>();
+      // verify first, middle, and last rows against 1-token split decode (0-ULP byte-for-byte)
+      bool ok_dec = ok_whole;
+      const size_t row = (size_t) heads * D * 4;
+      for (uint32_t t : {0u, 127u, 128u, n_tok - 1}) {
+        AttnStep ds = st;
+        ds.q = q + (uint64_t) t * heads * D, ds.rel = rel + (uint64_t) t * heads * R;
+        ds.sink = sink + (uint64_t) t * heads, ds.gate = gate + (uint64_t) t * heads * D;
+        ds.n_tok = 1, ds.pos0 = key0 + n_keys - n_tok + t, ds.keys.n_keys = n_keys - n_tok + t + 1;
+        if (!c || !attn_core_run(c, &ds, nullptr)) { ok_dec = false; break; }
+        const std::vector<uint8_t> got = down(out, row);
+        const std::vector<uint8_t> want(whole.begin() + t * row, whole.begin() + (t + 1) * row);
+        if (!same(got, want)) { ok_dec = false; break; }
+      }
+      char name[128];
+      std::snprintf(name, sizeof name, "two_pass_long H=%u %s pos0=%u n=%u K=%u == split decode", heads, kKind[kind],
+                    key0, n_tok, n_keys);
+      check(ok_dec, name);
+      attn_core_destroy(c);
+      for (void* p : {(void*) q, (void*) rel, (void*) sink, (void*) gate, (void*) rp, (void*) kf, (void*) vf,
+                      (void*) kc, (void*) vc, (void*) out, scratch})
+        (void) hipFree(p);
+    }
+}
+
 int main() {
   mutation();
   inkling();
   own_bits();
   refusals();
+  two_pass_long();
   std::printf("attn_core: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
