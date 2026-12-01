@@ -138,39 +138,6 @@ static bool mv_experts(const GgufTensor *t, const void *const *w, const int32_t 
   return mv_group_tok(t->type, w, cnt, xrow, entries, chunk, rows, cols, x, cols, y, rows, f->st);
 }
 
-/* a read's one role of the experts (the entries in ascending count): a launch a run of the same column tiles */
-static bool mm_experts(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt, uint32_t ne,
-                       uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo, float *y, const uint32_t *yo,
-                       uint32_t ys, void *stream)
-{
-  bool ok = true;
-  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
-  {
-    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
-    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
-      z++;
-    ok = mm_group(type, w + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a, cols, y, yo + a, ys,
-                  stream);
-  }
-  return ok;
-}
-
-/* a resident read's one role of the experts over q4x_expert_tiles' 4 fixed tile runs (zero host syncs) */
-static bool mm_experts_runs(uint32_t type, const void *const *ptr, const int32_t *cnt, const Q4xExpertBounds *bd,
-                            uint32_t nk, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo, float *y,
-                            const uint32_t *yo, void *stream)
-{
-  bool ok = true;
-  for (int r = 0; ok && r < Q4X_TILE_RUNS; r++)
-    if (bd->count[r] && (r == 0 || nk > (uint32_t)MM_TILE << (r - 1)))
-    {
-      const uint32_t at = bd->first[r];
-      ok = mm_group(type, ptr + at, cnt + at, bd->count[r], MM_TILE << r, rows, cols, x16, xo + at, cols, y, yo + at,
-                    rows, stream);
-    }
-  return ok;
-}
-
 /* a decode's tables on the host (some experts not resident: the membrane's addresses), packed into one compact
    pinned async H2D transfer with entries sorted by descending count (q8_experts' h_cnt) */
 static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4DecTab *out)
@@ -275,12 +242,12 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
     return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
            hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) && hy4_part_done(f, 17, &t) &&
            mm_x16_rows(rin, lat, et.gidx, bd.slots, lat, f->xe16, f->overflow, f->st) &&
-           mm_experts_runs(L->exp_gate->type, et.ptr[0], et.cnt, &bd, nk, ffe, lat, f->xe16, et.xg, f->eg_g, et.yg, f->st) &&
+           mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_g, et.yg, f->st) &&
            hy4_part_done(f, 18, &t) &&
-           mm_experts_runs(L->exp_up->type, et.ptr[1], et.cnt, &bd, nk, ffe, lat, f->xe16, et.xg, f->eg_u, et.yg, f->st) &&
+           mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_u, et.yg, f->st) &&
            hy4_part_done(f, 19, &t) &&
            ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], f->wsel, et.hidx, bd.slots, f->xe16, f->overflow, f->st) &&
-           mm_experts_runs(L->exp_down->type, et.ptr[2], et.cnt, &bd, nk, lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st) &&
+           mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st) &&
            hy4_part_done(f, 20, &t);
   }
   uint32_t entries = 0, slots = 0;
@@ -289,13 +256,13 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
     return false;
   *sidx_out = rt.sidx;
   return hy4_part_done(f, 17, &t) && mm_x16_rows(rin, lat, rt.rgidx, slots, lat, f->xe16, f->overflow, f->st) &&
-         mm_experts(L->exp_gate->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_g, rt.ry, ffe, f->st) &&
+         mm_group_runs(L->exp_gate->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_g, rt.ry, ffe, f->st) &&
          hy4_part_done(f, 18, &t) &&
-         mm_experts(L->exp_up->type, rt.wu, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u, rt.ry,
-                    ffe, f->st) && hy4_part_done(f, 19, &t) &&
+         mm_group_runs(L->exp_up->type, rt.wu, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u, rt.ry,
+                       ffe, f->st) && hy4_part_done(f, 19, &t) &&
          ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], rt.wsel, rt.rhidx, slots, f->xe16, f->overflow, f->st) &&
-         mm_experts(L->exp_down->type, rt.wd, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
-                    rt.ryd, lat, f->st) && hy4_part_done(f, 20, &t);
+         mm_group_runs(L->exp_down->type, rt.wd, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
+                       rt.ryd, lat, f->st) && hy4_part_done(f, 20, &t);
 }
 
 bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read)

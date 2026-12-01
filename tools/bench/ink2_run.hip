@@ -361,8 +361,8 @@ int main(int argc, char** argv) {
         const float* x = xn + (size_t) t * C;
         xmat(L.exp_gate->type, wg + e * sg, F, C, x, eg);
         xmat(L.exp_up->type, wu + e * su, F, C, x, eu);
-        if (scg[e] != 1.0f) CHECK(ink2_scale(eg, F, scg[e], nullptr));
-        if (scu[e] != 1.0f) CHECK(ink2_scale(eu, F, scu[e], nullptr));
+        if (scg[e] != 1.0f) CHECK(ops_scale(eg, F, scg[e], nullptr));
+        if (scu[e] != 1.0f) CHECK(ops_scale(eu, F, scu[e], nullptr));
         CHECK(ink2_swiglu(eg, eu, F, G.gate_softcap, G.up_softcap, 1, eh, nullptr));
         xmat(L.exp_down->type, wd + e * sd, C, F, eh, ed);
         CHECK(ink2_axpy(moe + (size_t) t * C, ed, C, hw[(size_t) t * K + s] * scd[e], nullptr));
@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
     for (uint32_t c0 = 0; c0 < T; c0 += chunk) {
       const uint32_t k = T - c0 < chunk ? T - c0 : chunk;
       mat(W->output, head, xn + (size_t) c0 * C, k, lg);
-      CHECK(ink2_softcap(lg, (uint64_t) k * VR, G.logit_softcap, nullptr));
+      CHECK(ops_softcap(lg, (uint64_t) k * VR, G.logit_softcap, nullptr));
       CHECK(hipMemcpy(host.data(), lg, (size_t) k * VR * 4, hipMemcpyDeviceToHost) == hipSuccess);
       for (uint32_t r = 0; r < k; r++) {
         const uint32_t row = c0 + r;

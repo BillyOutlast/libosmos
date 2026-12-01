@@ -41,9 +41,13 @@ bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR])
   for (size_t i = 0; r->messages && i < r->messages->n; i++)
   {
     Json *role = (Json *)json_get(r->messages->item[i], "role");
-    char *sys = role && role->type == JSON_STRING && !strcmp(role->s, "developer") ? strdup("system") : NULL;
-    if (sys)
+    if (role && role->type == JSON_STRING && !strcmp(role->s, "developer"))
+    {
+      char *sys = strdup("system");
+      if (!sys)
+        return osmos_fail(err, "out of memory");
       free(role->s), role->s = sys, role->len = 6;
+    }
   }
   return request_tools(body, &r->tools, err);
 }

@@ -135,24 +135,19 @@ __device__ inline uint32_t whole_chunks(uint32_t pos0, uint32_t t, uint32_t tt) 
 }
 
 template <int HD>
-__global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
-                                                         uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
-                                                         uint32_t pos0, Q4xPick pk, uint32_t tt, uint32_t window,
-                                                         uint32_t slots, float scale, float* ml, float* po) {
+__device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t n_tok, uint32_t heads,
+                               uint32_t kv_heads, const Keys& keys, uint32_t t, uint32_t kvh, uint32_t chunk,
+                               float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD;
   __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
   __shared__ __attribute__((aligned(32))) _Float16 ps[kWaves][kTile * kKeyLds];
-  const uint32_t G = heads / kv_heads, t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
-  const uint32_t wave = threadIdx.x / 32;
+  const uint32_t G = heads / kv_heads, wave = threadIdx.x / 32;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;  // a position's bytes
-  const Keys keys = keys_of(pk, t, pos0 + t, window, slots);  // the token's key list: its entries in chunks
   const uint32_t k0 = chunk * kChunk;
-  if (k0 >= keys.len) return;  // a chunk past the token's list: it reads no scratch of it
-  if (chunk < whole_chunks(pos0, t, tt)) return;  // its group's, fa_whole_kernel's
   const uint32_t k1 = k0 + kChunk < keys.len ? k0 + kChunk : keys.len;
   for (uint32_t i = threadIdx.x; i < kTile * kHead; i += kWaves * 32) {  // Q, f16 (rows past G zero)
     const uint32_t r = i / kHead, d = i % kHead;
-    qs[r * kRowLds + d] = (_Float16) (r < G ? q[((uint64_t) t * heads + kvh * G + r) * kHead + d] : 0.0f);
+    qs[r * kRowLds + d] = (_Float16) (r < G ? q_tok[(uint64_t) (kvh * G + r) * kHead + d] : 0.0f);
   }
   // this lane's rows, a slot each (port.h: its D elements' rows): the token's last entry, or none past G; their
   // running max and sum
@@ -219,6 +214,18 @@ __global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const u
     for (int nt = 0; nt < kHead / kTile / kWaves; nt++)
       po[(base + R) * kHead + (wave * (kHead / kTile / kWaves) + nt) * kTile + osmos_acc_col(j)] = o[nt][j];
   }
+}
+
+template <int HD>
+__global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                                         uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
+                                                         uint32_t pos0, Q4xPick pk, uint32_t tt, uint32_t window,
+                                                         uint32_t slots, float scale, float* ml, float* po) {
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
+  const Keys keys = keys_of(pk, t, pos0 + t, window, slots);  // the token's key list: its entries in chunks
+  if (chunk * kChunk >= keys.len) return;  // a chunk past the token's list: it reads no scratch of it
+  if (chunk < whole_chunks(pos0, t, tt)) return;  // its group's, fa_whole_kernel's
+  fa_body<HD>(q + (uint64_t) t * heads * HD, kc, vc, n_tok, heads, kv_heads, keys, t, kvh, chunk, scale, ml, po);
 }
 
 // a chunk whole for every token of a group (dense keys: no picks) - tt consecutive tokens' rows (t G + r: up to
@@ -323,6 +330,21 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
 // row reads: those up to its own position, whatever its batch computed
 // a gate a value (span 1) or a head (span HD)
 template <int HD>
+__device__ inline float fa_merge_val(const float* ml, const float* po, const float* gate_tok, uint32_t rows,
+                                     uint32_t kv_heads, uint32_t kvh, uint32_t R, uint32_t last, uint64_t gi,
+                                     uint32_t gate_span, uint32_t d) {
+  float mx = -INFINITY;
+  for (uint32_t c = 0; c <= last; c++) mx = fmaxf(mx, ml[(((uint64_t) c * kv_heads + kvh) * rows + R) * 2]);
+  float sum = 0.0f, acc = 0.0f;
+  for (uint32_t c = 0; c <= last; c++) {
+    const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
+    const float w = expf(ml[at * 2] - mx);
+    sum += ml[at * 2 + 1] * w, acc += po[at * HD + d] * w;
+  }
+  return acc / sum * sigmoid(gate_tok[gi / gate_span]);
+}
+
+template <int HD>
 __global__ __launch_bounds__(HD) void fa_merge_kernel(const float* ml, const float* po, const float* gate,
                                                       uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
                                                       uint32_t pos0, Q4xPick pk, uint32_t t0, uint32_t window,
@@ -331,16 +353,8 @@ __global__ __launch_bounds__(HD) void fa_merge_kernel(const float* ml, const flo
   const uint32_t t = blockIdx.x / heads, h = blockIdx.x % heads, d = threadIdx.x, G = heads / kv_heads;
   const uint32_t rows = n_tok * G, R = t * G + h % G, kvh = h / G;
   const uint32_t last = (keys_of(pk, t, pos0 + t, window).len - 1) / kChunk;
-  float mx = -INFINITY;
-  for (uint32_t c = 0; c <= last; c++) mx = fmaxf(mx, ml[(((uint64_t) c * kv_heads + kvh) * rows + R) * 2]);
-  float sum = 0.0f, acc = 0.0f;
-  for (uint32_t c = 0; c <= last; c++) {
-    const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
-    const float w = expf(ml[at * 2] - mx);
-    sum += ml[at * 2 + 1] * w, acc += po[at * kHead + d] * w;
-  }
   const uint64_t i = ((uint64_t) t * heads + h) * kHead + d;
-  out[i] = acc / sum * sigmoid(gate[i / gate_span]);
+  out[i] = fa_merge_val<HD>(ml, po, gate, rows, kv_heads, kvh, R, last, i, gate_span, d);
   x16_side(side, i + (uint64_t) t0 * heads * kHead, out[i]);  // the step's row: the piece's from its first, t0
 }
 
@@ -785,83 +799,12 @@ template <int HD, uint32_t N>
 __global__ __launch_bounds__(kWaves * 32) void fa_many_kernel(ManyBatch<N> b, uint32_t nt, uint32_t heads,
                                                               uint32_t kv_heads, uint32_t ratio, uint32_t window,
                                                               uint32_t slots, float scale, float* ml, float* po) {
-  constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD;
-  __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[kWaves][kTile * kKeyLds];
-  const uint32_t G = heads / kv_heads, t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
-  const uint32_t wave = threadIdx.x / 32;
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
   const ManyTok& tk = b.t[t];
-  const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
   const Q4xPick pk = {tk.sel, tk.npick, ratio, tk.blocks};
   const Keys keys = keys_of(pk, 0, tk.pos, window, slots);
-  const uint32_t k0 = chunk * kChunk;
-  if (k0 >= keys.len) return;
-  const uint32_t k1 = k0 + kChunk < keys.len ? k0 + kChunk : keys.len;
-  for (uint32_t i = threadIdx.x; i < kTile * kHead; i += kWaves * 32) {
-    const uint32_t r = i / kHead, d = i % kHead;
-    qs[r * kRowLds + d] = (_Float16) (r < G ? tk.q[(uint64_t) (kvh * G + r) * kHead + d] : 0.0f);
-  }
-  int32_t lim[osmos_slots];
-  float m[osmos_slots], l[osmos_slots];
-  for (int r = 0; r < osmos_slots; r++)
-    lim[r] = (uint32_t) osmos_slot_row(r) < G ? (int32_t) keys.len - 1 : -1, m[r] = -INFINITY, l[r] = 0.0f;
-  f8 o[kHead / kTile / kWaves] = {};
-  Raw<HD> raw;
-  raw_fetch<HD>(raw, tk.kc, tk.vc, row, kvh, keys, k0, k1);
-  for (uint32_t kb = k0; kb < k1; kb += kTile) {
-    __syncthreads();
-    raw_store<HD>(raw, ks, vt);
-    __syncthreads();
-    if (kb + kTile < k1) raw_fetch<HD>(raw, tk.kc, tk.vc, row, kvh, keys, kb + kTile, k1);
-    f8 sacc = {};
-    for (int g = 0; g < kHead / kTile; g++)
-      sacc = osmos_mma(osmos_load_a(qs + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
-    float sv[8], alpha[osmos_slots];
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const int32_t key = (int32_t) (kb + osmos_acc_col(j));
-      sv[j] = key <= lim[osmos_slot(j)] ? sacc[j] * scale : -INFINITY;
-    }
-#pragma unroll
-    for (int r = 0; r < osmos_slots; r++) {
-      float mx = -INFINITY;
-#pragma unroll
-      for (int j = 0; j < 8; j++)
-        if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
-      const float mn = fmaxf(m[r], osmos_row_max(mx));
-      float sum = 0.0f;
-#pragma unroll
-      for (int j = 0; j < 8; j++)
-        if (osmos_slot(j) == r) {
-          const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
-          sum += pv;
-          ps[wave][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
-        }
-      alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
-      l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
-    }
-    osmos_wave_barrier();
-    const osmos_fa pa = osmos_load_a(ps[wave], kKeyLds);
-#pragma unroll
-    for (int nti = 0; nti < kHead / kTile / kWaves; nti++) {
-#pragma unroll
-      for (int j = 0; j < 8; j++) o[nti][j] *= alpha[osmos_slot(j)];
-      const uint32_t col0 = (wave * (kHead / kTile / kWaves) + nti) * kTile;
-      o[nti] = osmos_mma(pa, osmos_load_b_s(vt + col0 * kKeyLds, kKeyLds), o[nti]);
-    }
-    osmos_wave_barrier();
-  }
-  const uint64_t base = ((uint64_t) chunk * kv_heads + kvh) * nt * G;
-#pragma unroll
-  for (int j = 0; j < 8; j++) {
-    const uint32_t r = osmos_acc_row(j), R = t * G + r;
-    if (r >= G) continue;
-    if (wave == 0 && osmos_acc_col(j) == 0)
-      ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
-#pragma unroll
-    for (int nti = 0; nti < kHead / kTile / kWaves; nti++)
-      po[(base + R) * kHead + (wave * (kHead / kTile / kWaves) + nti) * kTile + osmos_acc_col(j)] = o[nti][j];
-  }
+  if (chunk * kChunk >= keys.len) return;
+  fa_body<HD>(tk.q, tk.kc, tk.vc, nt, heads, kv_heads, keys, t, kvh, chunk, scale, ml, po);
 }
 
 template <int HD, uint32_t N>
@@ -874,16 +817,8 @@ __global__ __launch_bounds__(HD) void fa_merge_many_kernel(ManyBatch<N> b, const
   const ManyTok& tk = b.t[t];
   const Q4xPick pk = {tk.sel, tk.npick, ratio, tk.blocks};
   const uint32_t last = (keys_of(pk, 0, tk.pos, window).len - 1) / kChunk;
-  float mx = -INFINITY;
-  for (uint32_t c = 0; c <= last; c++) mx = fmaxf(mx, ml[(((uint64_t) c * kv_heads + kvh) * rows + R) * 2]);
-  float sum = 0.0f, acc = 0.0f;
-  for (uint32_t c = 0; c <= last; c++) {
-    const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
-    const float w = expf(ml[at * 2] - mx);
-    sum += ml[at * 2 + 1] * w, acc += po[at * kHead + d] * w;
-  }
   const uint64_t hi = (uint64_t) h * kHead + d;
-  const float val = acc / sum * sigmoid(tk.gate[hi / gate_span]);
+  const float val = fa_merge_val<HD>(ml, po, tk.gate, rows, kv_heads, kvh, R, last, hi, gate_span, d);
   tk.out[hi] = val;
   if (tk.x16) {
     const Q4xX16 side = {tk.x16, tk.overflow, heads * kHead, tk.x16_row};

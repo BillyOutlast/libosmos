@@ -403,15 +403,11 @@ __global__ void gate_kernel(float* out, const float* gate, uint64_t n) {
 // the compressed indexer. a group's keys pooled: a thread a dimension (dim at most kIxDim)
 constexpr uint32_t kIxDim = 128, kIxPoolMax = 8;
 
-__global__ __launch_bounds__(kIxDim) void ix_pool_kernel(const float* keys, const uint8_t* w_value,
-                                                         const uint8_t* w_gate, const float* ape, const float* norm_w,
-                                                         uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps,
-                                                         const float* freqs, uint32_t g0, const int32_t* pos,
-                                                         float* groups, uint32_t slots) {
-  __shared__ float ks[kIxPoolMax][kIxDim], out[kIxDim], lds[kIxDim];
-  // pos given: the group this block's token completes, or none (a whole block's return: no barrier passed)
-  if (pos && ((uint32_t) pos[blockIdx.x] + 1) % pool) return;
-  const uint32_t g = pos ? (uint32_t) pos[blockIdx.x] / pool : g0 + blockIdx.x, i = threadIdx.x;
+__device__ inline void ix_pool_body(const float* keys, const uint8_t* w_value, const uint8_t* w_gate, const float* ape,
+                                    const float* norm_w, uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps,
+                                    const float* freqs, uint32_t g, float* groups, uint32_t slots) {
+  __shared__ float ks[kIxPoolMax][kIxDim], out[kIxDim], lds[kIxDim], roped[kIxDim];
+  const uint32_t i = threadIdx.x;
   const bool live = i < dim;
   for (uint32_t s = 0; s < pool; s++) {  // (slots: the keys a ring, a position's row its place mod slots)
     const uint64_t p = (uint64_t) g * pool + s;
@@ -434,12 +430,22 @@ __global__ __launch_bounds__(kIxDim) void ix_pool_kernel(const float* keys, cons
   for (uint32_t s = 0; live && s < pool; s++) x += v[s] * (gt[s] / z);
   const float ss = block_sum<kIxDim>(live ? x * x : 0.0f, lds);
   const float r = 1.0f / sqrtf(ss / (float) dim + eps);
-  __shared__ float roped[kIxDim];
   if (live) out[i] = roped[i] = norm_w[i] * (x * r);
   __syncthreads();
   if (freqs && i < rope_dim / 2) rope_pair(out + dim - rope_dim, roped + dim - rope_dim, i, (int32_t) (g * pool), freqs);
   __syncthreads();
   if (live) groups[(uint64_t) g * dim + i] = roped[i];
+}
+
+__global__ __launch_bounds__(kIxDim) void ix_pool_kernel(const float* keys, const uint8_t* w_value,
+                                                         const uint8_t* w_gate, const float* ape, const float* norm_w,
+                                                         uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps,
+                                                         const float* freqs, uint32_t g0, const int32_t* pos,
+                                                         float* groups, uint32_t slots) {
+  // pos given: the group this block's token completes, or none (a whole block's return: no barrier passed)
+  if (pos && ((uint32_t) pos[blockIdx.x] + 1) % pool) return;
+  const uint32_t g = pos ? (uint32_t) pos[blockIdx.x] / pool : g0 + blockIdx.x;
+  ix_pool_body(keys, w_value, w_gate, ape, norm_w, dim, pool, rope_dim, eps, freqs, g, groups, slots);
 }
 
 __global__ __launch_bounds__(kThreads) void ix_query_kernel(float* q, float* w, uint32_t heads, uint32_t dim,
@@ -490,10 +496,9 @@ constexpr uint32_t kIxSpreadTokens = 16;  // a step's tokens at most whose score
 // sum_h w_h relu(q_h . g) - the bits the select kernel's own loop gives
 constexpr uint32_t kIxTile = 32;
 constexpr uint32_t kIxRow = kIxDim + 4;  // a key's and a query's row in LDS: whole float4s, the 16 heads' rows 4 banks apart
-__global__ __launch_bounds__(kThreads) void ix_score_kernel(const float* q, const float* w, const float* groups,
-                                                            uint32_t heads, uint32_t dim, uint32_t pool, uint32_t top,
-                                                            const int32_t* pos, uint32_t n_tok, uint32_t max_groups,
-                                                            float* scores) {
+__device__ inline void ix_score_body(const float* q, const float* w, const float* groups, uint32_t heads, uint32_t dim,
+                                     uint32_t pool, uint32_t top, const int32_t* pos, uint32_t n_tok,
+                                     uint32_t max_groups, float* scores) {
   // a tile's keys once for every token of the step (a verify's 6 read them once, not 6 times), each token's query in
   // turn
   // (qs's rows padded too: a wave's 32 threads are 2 groups x 16 heads, so unpadded its heads' rows 512 bytes apart
@@ -536,6 +541,13 @@ __global__ __launch_bounds__(kThreads) void ix_score_kernel(const float* q, cons
       scores[(uint64_t) t * max_groups + g0 + threadIdx.x] = sc;
     }
   }
+}
+
+__global__ __launch_bounds__(kThreads) void ix_score_kernel(const float* q, const float* w, const float* groups,
+                                                            uint32_t heads, uint32_t dim, uint32_t pool, uint32_t top,
+                                                            const int32_t* pos, uint32_t n_tok, uint32_t max_groups,
+                                                            float* scores) {
+  ix_score_body(q, w, groups, heads, dim, pool, top, pos, n_tok, max_groups, scores);
 }
 
 // the same scores (each dot's 4 sums, the heads' fmaf in order: ix_score_kernel's bits) from a few blocks each over
@@ -719,11 +731,10 @@ __global__ __launch_bounds__(128) void ix_score_mm2_kernel(const float* q, const
 }
 
 // the selection: a block a token, its scores the scorer's (ix_score_*)
-__global__ __launch_bounds__(kThreads) void ix_select_kernel(const int32_t* pos, uint32_t pool, uint32_t top,
-                                                             uint32_t max_groups, float* scores, int32_t* sel,
-                                                             int32_t* n_sel, bool dense_only) {
+__device__ inline void ix_select_body(uint32_t t, const int32_t* pos, uint32_t pool, uint32_t top, uint32_t max_groups,
+                                      const float* scores, int32_t* sel, int32_t* n_sel, bool dense_only) {
   __shared__ uint32_t lds[kThreads];
-  const uint32_t t = blockIdx.x, own = (uint32_t) pos[t] / pool;
+  const uint32_t own = (uint32_t) pos[t] / pool;
   int32_t* out = sel + (uint64_t) t * top;
   if (own < top) {  // every complete group, and its own
     for (uint32_t g = threadIdx.x; g <= own; g += kThreads) out[g] = (int32_t) g;
@@ -731,7 +742,7 @@ __global__ __launch_bounds__(kThreads) void ix_select_kernel(const int32_t* pos,
     return;
   }
   if (dense_only) return;  // (the spread selection's tokens: ix_wide_*)
-  float* sc = scores + (uint64_t) t * max_groups;
+  const float* sc = scores + (uint64_t) t * max_groups;
   __syncthreads();
   const uint32_t want = top - 1;
   __shared__ uint32_t hist[256], st_prefix, st_need;
@@ -776,6 +787,12 @@ __global__ __launch_bounds__(kThreads) void ix_select_kernel(const int32_t* pos,
     written += take_total, tied += eq_total;
   }
   if (threadIdx.x == 0) out[want] = (int32_t) own, n_sel[t] = (int32_t) top;
+}
+
+__global__ __launch_bounds__(kThreads) void ix_select_kernel(const int32_t* pos, uint32_t pool, uint32_t top,
+                                                             uint32_t max_groups, float* scores, int32_t* sel,
+                                                             int32_t* n_sel, bool dense_only) {
+  ix_select_body(blockIdx.x, pos, pool, top, max_groups, scores, sel, n_sel, dense_only);
 }
 
 
@@ -916,40 +933,12 @@ __global__ __launch_bounds__(kIxDim) void ix_pool_at_runs_kernel(IxPoolBatch<N> 
                                                                  const float* ape, const float* norm_w, uint32_t dim,
                                                                  uint32_t pool, uint32_t rope_dim, float eps,
                                                                  const float* freqs) {
-  __shared__ float ks[kIxPoolMax][kIxDim], out[kIxDim], lds[kIxDim];
   const Hy4IxPoolRun& run = b.r[blockIdx.y];
   if (blockIdx.x >= run.n_tok) return;
   const int32_t p = run.pos[blockIdx.x];
   if (((uint32_t) p + 1) % pool) return;
-  const uint32_t g = (uint32_t) p / pool, i = threadIdx.x;
-  const bool live = i < dim;
-  for (uint32_t s = 0; s < pool; s++) {
-    const uint64_t pp = (uint64_t) g * pool + s;
-    ks[s][i] = live ? run.keys[(slots ? pp % slots : pp) * dim + i] : 0.0f;
-  }
-  __syncthreads();
-  float v[kIxPoolMax], gt[kIxPoolMax], m = -INFINITY;
-  const uint64_t row_bytes = dim / kQ8Block * kQ8Bytes;
-  for (uint32_t s = 0; live && s < pool; s++) {
-    float av = 0, ag = 0;
-    for (uint32_t j = 0; j < dim; j++) {
-      av = fmaf(q8_value(w_value + i * row_bytes, j), ks[s][j], av);
-      ag = fmaf(q8_value(w_gate + i * row_bytes, j), ks[s][j], ag);
-    }
-    v[s] = av, gt[s] = ag + ape[(uint64_t) s * dim + i];
-    m = fmaxf(m, gt[s]);
-  }
-  float z = 0, x = 0;
-  for (uint32_t s = 0; live && s < pool; s++) z += (gt[s] = expf(gt[s] - m));
-  for (uint32_t s = 0; live && s < pool; s++) x += v[s] * (gt[s] / z);
-  const float ss = block_sum<kIxDim>(live ? x * x : 0.0f, lds);
-  const float r = 1.0f / sqrtf(ss / (float) dim + eps);
-  __shared__ float roped[kIxDim];
-  if (live) out[i] = roped[i] = norm_w[i] * (x * r);
-  __syncthreads();
-  if (freqs && i < rope_dim / 2) rope_pair(out + dim - rope_dim, roped + dim - rope_dim, i, (int32_t) (g * pool), freqs);
-  __syncthreads();
-  if (live) run.groups[(uint64_t) g * dim + i] = roped[i];
+  ix_pool_body(run.keys, w_value, w_gate, ape, norm_w, dim, pool, rope_dim, eps, freqs, (uint32_t) p / pool, run.groups,
+               slots);
 }
 
 template <uint32_t N>
@@ -981,109 +970,19 @@ struct IxSelBatch {
 template <uint32_t N>
 __global__ __launch_bounds__(kThreads) void ix_score_runs_kernel(IxSelBatch<N> b, uint32_t heads, uint32_t dim,
                                                                  uint32_t pool, uint32_t top, float* scores) {
-  __shared__ __attribute__((aligned(16))) float qs[kIxRow * 16], ks[kIxTile][kIxRow];
-  __shared__ float ws[16], ds[kIxTile][16];
   const IxSelItem& item = b.r[blockIdx.y];
   const Hy4IxSelectRun& run = item.r;
-  const uint32_t g0 = blockIdx.x * kIxTile;
-  uint32_t most = 0;
-  for (uint32_t t = 0; t < run.n_tok; t++) {
-    const uint32_t own = (uint32_t) run.pos[t] / pool;
-    if (own >= top && own > most) most = own;
-  }
-  if (g0 >= most) return;
-  const uint32_t nk = most - g0 < kIxTile ? most - g0 : kIxTile;
-  for (uint32_t i = threadIdx.x; i < nk * dim; i += kThreads)
-    ks[i / dim][i % dim] = run.groups[(uint64_t) (g0 + i / dim) * dim + i % dim];
-  float* sc_base = scores + item.score_off;
-  for (uint32_t t = 0; t < run.n_tok; t++) {
-    const uint32_t own = (uint32_t) run.pos[t] / pool;
-    if (own < top || g0 >= own) continue;
-    const uint32_t n = own - g0 < kIxTile ? own - g0 : kIxTile;
-    __syncthreads();
-    for (uint32_t i = threadIdx.x; i < heads * dim; i += kThreads)
-      qs[i / dim * kIxRow + i % dim] = run.q[(uint64_t) t * heads * dim + i];
-    for (uint32_t h = threadIdx.x; h < heads; h += kThreads) ws[h] = run.w[(uint64_t) t * heads + h];
-    __syncthreads();
-    for (uint32_t e = threadIdx.x; e < n * heads; e += kThreads) {
-      const uint32_t gl = e / heads, h = e % heads;
-      float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-      const float4 *qh = (const float4*) (qs + h * kIxRow), *kg = (const float4*) ks[gl];
-      for (uint32_t i = 0; i < dim / 4; i++) {
-        const float4 a = qh[i], bb = kg[i];
-        d0 = fmaf(a.x, bb.x, d0), d1 = fmaf(a.y, bb.y, d1), d2 = fmaf(a.z, bb.z, d2), d3 = fmaf(a.w, bb.w, d3);
-      }
-      ds[gl][h] = (d0 + d1) + (d2 + d3);
-    }
-    __syncthreads();
-    if (threadIdx.x < n) {
-      float sc = 0;
-      for (uint32_t h = 0; h < heads; h++) sc = fmaf(ws[h], fmaxf(ds[threadIdx.x][h], 0.0f), sc);
-      sc_base[(uint64_t) t * run.max_groups + g0 + threadIdx.x] = sc;
-    }
-  }
+  ix_score_body(run.q, run.w, run.groups, heads, dim, pool, top, run.pos, run.n_tok, run.max_groups,
+                scores + item.score_off);
 }
 
 template <uint32_t N>
 __global__ __launch_bounds__(kThreads) void ix_select_runs_kernel(IxSelBatch<N> b, uint32_t pool, uint32_t top,
                                                                   const float* scores) {
-  __shared__ uint32_t lds[kThreads];
   const IxSelItem& item = b.r[blockIdx.y];
   const Hy4IxSelectRun& run = item.r;
-  const uint32_t t = blockIdx.x;
-  if (t >= run.n_tok) return;
-  const uint32_t own = (uint32_t) run.pos[t] / pool;
-  int32_t* out = run.sel + (uint64_t) t * top;
-  if (own < top) {
-    for (uint32_t g = threadIdx.x; g <= own; g += kThreads) out[g] = (int32_t) g;
-    if (threadIdx.x == 0) run.n_sel[t] = (int32_t) own + 1;
-    return;
-  }
-  const float* sc = scores + item.score_off + (uint64_t) t * run.max_groups;
-  __syncthreads();
-  const uint32_t want = top - 1;
-  __shared__ uint32_t hist[256], st_prefix, st_need;
-  if (threadIdx.x == 0) st_prefix = 0, st_need = want;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (uint32_t bi = threadIdx.x; bi < 256; bi += kThreads) hist[bi] = 0;
-    __syncthreads();
-    const uint32_t pre = st_prefix, mask = shift == 24 ? 0u : ~0u << (shift + 8);
-    for (uint32_t g = threadIdx.x; g < own; g += kThreads) {
-      const uint32_t k = order_key(sc[g]);
-      if ((k & mask) == (pre & mask)) atomicAdd(&hist[(k >> shift) & 255], 1u);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      uint32_t acc = 0, bi = 255;
-      for (;; bi--) {
-        if (acc + hist[bi] >= st_need || bi == 0) break;
-        acc += hist[bi];
-      }
-      st_prefix = pre | bi << shift, st_need -= acc;
-    }
-    __syncthreads();
-  }
-  const uint32_t prefix = st_prefix;
-  uint32_t over = 0;
-  {
-    uint32_t c = 0;
-    for (uint32_t g = threadIdx.x; g < own; g += kThreads) c += order_key(sc[g]) > prefix;
-    block_scan(c, lds, &over);
-  }
-  const uint32_t ties = want - over;
-  uint32_t written = 0, tied = 0;
-  for (uint32_t g0 = 0; g0 < own; g0 += kThreads) {
-    const uint32_t g = g0 + threadIdx.x;
-    const uint32_t key = g < own ? order_key(sc[g]) : 0;
-    const uint32_t eq = g < own && key == prefix;
-    uint32_t eq_total = 0, take_total = 0;
-    const uint32_t eq_before = block_scan(eq, lds, &eq_total);
-    const uint32_t take = g < own && (key > prefix || (eq && tied + eq_before < ties));
-    const uint32_t at = block_scan(take, lds, &take_total);
-    if (take) out[written + at] = (int32_t) g;
-    written += take_total, tied += eq_total;
-  }
-  if (threadIdx.x == 0) out[want] = (int32_t) own, run.n_sel[t] = (int32_t) top;
+  if (blockIdx.x >= run.n_tok) return;
+  ix_select_body(blockIdx.x, run.pos, pool, top, run.max_groups, scores + item.score_off, run.sel, run.n_sel, false);
 }
 
 template <uint32_t N>
@@ -1475,8 +1374,8 @@ extern "C" bool hy4_gate_mul(float* out, const float* gate, uint64_t n, void* st
 // DFly2's draft block: each draft row's groups - the target layer's picks for the last accepted token (its
 // snapshot: snap_n groups ascending, the last the token's own) and every group after that one through the row's own
 // position (the block's rows, written at anchor ..): a thread a row
-__global__ void dfly_sel_kernel(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool,
-                                uint32_t rows, uint32_t cap, int32_t* sel, int32_t* n_sel) {
+__device__ inline void dfly_sel_body(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool,
+                                     uint32_t rows, uint32_t cap, int32_t* sel, int32_t* n_sel) {
   const uint32_t j = threadIdx.x;
   if (j >= rows) return;
   const int32_t n = *snap_n, own = (anchor - 1) / (int32_t) pool, last = (anchor + (int32_t) j) / (int32_t) pool;
@@ -1485,6 +1384,11 @@ __global__ void dfly_sel_kernel(const int32_t* snap, const int32_t* snap_n, int3
   int32_t k = n;
   for (int32_t g = own + 1; g <= last; g++) out[k++] = g;
   n_sel[j] = k;
+}
+
+__global__ void dfly_sel_kernel(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool,
+                                uint32_t rows, uint32_t cap, int32_t* sel, int32_t* n_sel) {
+  dfly_sel_body(snap, snap_n, anchor, pool, rows, cap, sel, n_sel);
 }
 
 extern "C" bool hy4_dfly_sel(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool, uint32_t top,
@@ -1500,16 +1404,8 @@ struct DflySelBatch {
   Hy4DflySelRun r[HY4_RUNS_MAX];
 };
 __global__ void dfly_sel_runs_kernel(DflySelBatch b, uint32_t pool, uint32_t rows, uint32_t cap) {
-  const uint32_t j = threadIdx.x;
-  if (j >= rows) return;
   const Hy4DflySelRun& run = b.r[blockIdx.x];
-  const int32_t n = *run.snap_n, own = (run.anchor - 1) / (int32_t) pool,
-                last = (run.anchor + (int32_t) j) / (int32_t) pool;
-  int32_t* out = run.sel + (uint64_t) j * cap;
-  for (int32_t i = 0; i < n; i++) out[i] = run.snap[i];
-  int32_t k = n;
-  for (int32_t g = own + 1; g <= last; g++) out[k++] = g;
-  run.n_sel[j] = k;
+  dfly_sel_body(run.snap, run.snap_n, run.anchor, pool, rows, cap, run.sel, run.n_sel);
 }
 
 extern "C" bool hy4_dfly_sel_runs(const Hy4DflySelRun* runs, uint32_t n_runs, uint32_t pool, uint32_t top,

@@ -15,7 +15,7 @@
 #include "osmos/model/qtype.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/fnv.h"
-#include "osmos/text/json.h"
+#include "osmos/model/safetensors.h"
 #include "lfm3_impl.h"
 #include "osmos/err.h"
 #include "osmos/run/gpu.h"
@@ -124,8 +124,8 @@ static bool head_q8(Lfm3Forward *f, char *err)
   return true;
 }
 
-/* the maps (a safetensors file: its JSON header, then the tensors' bytes): every full layer's layers.<l>.W_Q_idx and
-   W_K_idx, F32 [lsa_in x LSA_DIM], to the GPU - a layer missing, another shape or dtype refused */
+/* the maps (a safetensors file parsed via st_create): every full layer's layers.<l>.W_Q_idx and W_K_idx, F32
+   [lsa_in x LSA_DIM], to the GPU - a layer missing, another shape or dtype, or bad offsets refused */
 static bool lsa_load(Lfm3Forward *f, const char *path, char *err)
 {
   const Lfm3Geometry *g = &f->w->geo;
@@ -133,20 +133,16 @@ static bool lsa_load(Lfm3Forward *f, const char *path, char *err)
   f->lsa_in = (uint32_t)g->n_kv_heads * ((fd.hi0 - fd.lo0) + (fd.hi1 - fd.lo1));
   if (f->lsa_in > LSA_IN_MAX)
     return osmos_fail(err, "LSA: the index's input past LSA_IN_MAX");
-  FILE *fp = fopen(path, "rb");
-  uint64_t hn = 0;
-  if (!fp || fread(&hn, 8, 1, fp) != 1 || hn > (64u << 20))
-  {
-    if (fp)
-      fclose(fp);
-    return osmos_fail(err, "LSA: the maps file not read (a safetensors file)");
-  }
-  char *head = malloc(hn + 1);
-  char jerr[OSMOS_ERR] = "";
-  Json *j = head && fread(head, 1, hn, fp) == hn ? json_parse(head, hn, jerr) : NULL;
+  char serr[OSMOS_ERR] = "";
+  Gguf *st = st_create(path, serr);
+  if (!st)
+    return osmos_fail(err, "LSA: %s", serr[0] ? serr : "the maps file not read (a safetensors file)");
+  FILE *fp = fopen(st->paths[0], "rb");
   const uint64_t m = (uint64_t)f->lsa_in * LSA_DIM;
   float *buf = malloc(m * F);
-  bool ok = j && buf;
+  bool ok = fp && buf;
+  if (!ok)
+    osmos_fail(err, "LSA: %s", fp ? "out of memory" : "the maps file not opened");
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     if (g->kind[l] != LFM3_FULL)
@@ -155,28 +151,24 @@ static bool lsa_load(Lfm3Forward *f, const char *path, char *err)
     {
       char name[64];
       snprintf(name, sizeof name, "layers.%d.W_%c_idx", l, w ? 'K' : 'Q');
-      const Json *t = json_get(j, name), *dt = json_get(t, "dtype"), *sh = json_get(t, "shape"),
-                 *off = json_get(t, "data_offsets");
-      ok = t && dt && dt->type == JSON_STRING && !strcmp(dt->s, "F32") && sh && sh->type == JSON_ARRAY && sh->n == 2 &&
-           sh->item[0]->type == JSON_INT && strtoull(sh->item[0]->s, NULL, 10) == f->lsa_in &&
-           sh->item[1]->type == JSON_INT && strtoull(sh->item[1]->s, NULL, 10) == LSA_DIM && off &&
-           off->type == JSON_ARRAY && off->n == 2 && off->item[0]->type == JSON_INT;
-      if (!ok)
+      const GgufTensor *t = gguf_tensor(st, name);
+      if (!t || t->type != QTYPE_F32 || t->n_dims != 2 || t->dims[0] != LSA_DIM || t->dims[1] != f->lsa_in)
       {
-        snprintf(err, OSMOS_ERR, "LSA: %s missing, or not F32 [%u x %u]", name, f->lsa_in, LSA_DIM);
+        ok = osmos_fail(err, "LSA: %s missing, or not F32 [%u x %u]", name, f->lsa_in, LSA_DIM);
         break;
       }
       float **dst = w ? &f->wk[l] : &f->wq[l];
-      ok = fseeko(fp, (off_t)(8 + hn + strtoull(off->item[0]->s, NULL, 10)), SEEK_SET) == 0 &&
-           fread(buf, F, m, fp) == m && lfm3_alloc(&f->bufs, dst, m * F) &&
-           hipMemcpy(*dst, buf, m * F, hipMemcpyHostToDevice) == hipSuccess;
+      ok = fseeko(fp, (off_t)t->offset, SEEK_SET) == 0 && fread(buf, F, m, fp) == m &&
+           lfm3_alloc(&f->bufs, dst, m * F) && hipMemcpy(*dst, buf, m * F, hipMemcpyHostToDevice) == hipSuccess;
       if (!ok)
         osmos_fail(err, "LSA: a map not read (its bytes, or GPU memory)");
     }
   }
-  fclose(fp), free(head), free(buf), json_free(j);
+  if (fp)
+    fclose(fp);
+  free(buf), gguf_destroy(st);
   if (!ok)
-    return err && !*err ? osmos_fail(err, "LSA: the maps not read") : false;
+    return false;
   ok = (f->lsa_s = lsa_scratch_create(f->ledger, f->max_ctx / LSA_WINDOW * LSA_BUCKETS + 1)) && lfm3_alloc(&f->bufs, &f->iq, LSA_DIM * F) &&
        lfm3_alloc(&f->bufs, &f->list, LSA_READ_MAX * 4) && lfm3_alloc(&f->bufs, &f->list_n, 4) &&
        (f->close_max = f->max_tokens / LSA_WINDOW + 2) &&
@@ -310,7 +302,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
                   f->yarn_from * table[s].factor, Q4X_THETA_HF, &f->rope_full[s]);
   ok = ok && q4x_rope((uint32_t)g->head_dim, (uint32_t)g->head_dim / 2, g->rope_base_swa, g->native_ctx, g->native_ctx,
                      Q4X_THETA_HF, &f->rope_swa);
-  if (!ok && !err[0]) /* a refusal before keeps its own message */
+  if (!ok && (!err || !err[0])) /* a refusal before keeps its own message */
     osmos_fail(err, "the ropes refused (their shape, or a context past YaRN's reach)");
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));

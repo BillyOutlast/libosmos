@@ -98,14 +98,6 @@ static bool on_membrane(const Q4xForward *f, const GgufTensor *t)
   return false;
 }
 
-/* a promotion's copy, the stream's slot to the pool's (both pinned host memory the GPU reads in place) */
-static bool host_copy(void *dst, const void *src, uint64_t bytes, void *ctx)
-{
-  (void)ctx;
-  memcpy(dst, src, bytes);
-  return true;
-}
-
 /* the experts as a membrane's units, sized to the budget (experts_plan: 0 every one, all read at once into memory the
    GPU reads in place; else what the rest of the build leaves, the warm set an expert of every layer at a time), their
    files O_DIRECT; every one resident: the device table of their addresses (q4x_expert_tiles'). nothing where the
@@ -119,7 +111,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (!n)
     return true;
   PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *warm = malloc(n * sizeof *warm);
+  uint32_t *warm = experts_order(L, E, NULL, false);
   bool ok = units && warm && (f->exp_fds = malloc((size_t)m->n_files * sizeof *f->exp_fds));
   for (int i = 0; ok && i < m->n_files; i++)
     f->exp_fds[i] = -1;
@@ -128,8 +120,6 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (!ok)
     osmos_fail(err, "out of memory, or a model file not opened O_DIRECT (the experts' reads)");
   ok = ok && q4x_weights_experts(w, f->exp_fds, units, n) == n;
-  for (size_t u = 0; ok && u < n; u++) /* expert 0 of every layer, then 1, ... */
-    warm[u] = (uint32_t)((u % L) * E + u / L);
   ExpertsPlan plan;
   Experts ex;
   char merr[OSMOS_ERR] = "";
@@ -143,26 +133,18 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (ok && !experts_plan(units, L, E, warm, 0, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
   plan.huge_pages = huge_pages;
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, Q4X_EXPERT_READERS, host_copy, NULL, 0, true, &ex,
-                            merr))
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, Q4X_EXPERT_READERS, experts_host_copy,
+                            NULL, 0, true, &ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)
     f->mem = ex.mem, f->exp_slots = ex.slots, f->exp_stream = ex.stream,
     f->pinned_bytes = host_slots_bytes(ex.slots) + host_slots_bytes(ex.stream);
   if (ok && membrane_whole(f->mem))
   {
-    const void **tab = malloc(tab_bytes);
-    ok = tab != NULL;
-    for (size_t u = 0; ok && u < n; u++) /* [layer][tensor][expert]: a layer's tensor's E addresses side by side */
-    {
-      const void *dev[POOL_PARTS];
-      ok = membrane_ready(f->mem, (uint32_t)u, dev) || osmos_fail(err, "an expert not in memory");
-      for (int k = 0; ok && k < Q4X_GROUP_TENSORS; k++)
-        tab[((u / E) * Q4X_GROUP_TENSORS + (size_t)k) * E + u % E] = dev[k];
-    }
-    ok = ok && ((alloc(f, &f->exp_tab, tab_bytes) &&
-                 hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess) ||
-                osmos_fail(err, "GPU memory refused (the experts' table)"));
+    const void **tab = experts_ready_tab(f->mem, L, E, Q4X_GROUP_TENSORS);
+    ok = (tab && alloc(f, &f->exp_tab, tab_bytes) &&
+          hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess) ||
+         osmos_fail(err, "GPU memory refused (the experts' table)");
     free(tab);
   }
   else if (ok) /* streamed: a step's tables the host's (q4x_moe), staged compact via MoeStage */

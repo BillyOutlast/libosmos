@@ -366,7 +366,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     }
   }
   if (kept)
-    GPU(ink2_softcap(f->logits + (uint64_t)slot0 * V, (uint64_t)kept * V, g->logit_softcap, f->st));
+    GPU(ops_softcap(f->logits + (uint64_t)slot0 * V, (uint64_t)kept * V, g->logit_softcap, f->st));
 #undef GPU
   ink2_pf(f, PF_HEAD);
   const int kind = n > MV_MAX_TOKENS;
@@ -394,8 +394,8 @@ void ink2_forward_tap(Ink2Forward *f, ink2_tap_fn fn, void *arg)
 bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                char err[OSMOS_ERR])
 {
-  if (!f || !runs || runs > INK2_MAX_RUNS)
-    return osmos_fail(err, "a step's runs 1 .. INK2_MAX_RUNS");
+  if (!f || !seqs || !lens || !tokens || !runs || runs > INK2_MAX_RUNS)
+    return osmos_fail(err, "no forward, sequences or tokens, or a step's runs not 1 .. INK2_MAX_RUNS");
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   uint64_t total = 0, kept = 0;
@@ -419,6 +419,9 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
     return osmos_fail(err, "a step's tokens past max_tokens");
   if (kept > f->logit_rows)
     return osmos_fail(err, "a step's kept rows past the logits' (Ink2Options' logit_rows)");
+  for (uint64_t i = 0; i < total; i++)
+    if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
+      return osmos_fail(err, "a token outside the vocabulary");
   f->n = 0;
   for (uint32_t r = 0; r < f->max_tokens; r++) /* (no row kept until the step keeps it) */
     f->slot[r] = -1;

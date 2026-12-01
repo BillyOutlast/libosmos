@@ -1,5 +1,6 @@
-/* the families' shared engine glue (engine_impl.h): a batch's runs, the GPU's room - each family's step its own */
+/* the families' shared engine glue (engine_impl.h): a batch's runs, the GPU's room, picks files */
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -37,4 +38,16 @@ bool osmos_gpu_room(uint64_t *bytes)
     return false;
   *bytes = free_b;
   return true;
+}
+
+uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR])
+{
+  FILE *pf = fopen(path, "rb");
+  uint64_t *p = malloc(n * sizeof *p);
+  const bool ok = pf && p && fread(p, sizeof *p, n, pf) == n && fgetc(pf) == EOF;
+  if (pf)
+    fclose(pf);
+  if (!ok)
+    return free(p), osmos_fail(err, "the picks file could not be read, or is not this model's"), NULL;
+  return p;
 }

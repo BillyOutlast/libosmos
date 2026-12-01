@@ -11,7 +11,7 @@
 #include "osmos/gpu/ops.h"
 #include "lfm3_impl.h"
 
-#include "../q4x/dflash_core.h"
+#include "osmos/dflash/dflash_core.h"
 #include "osmos/err.h"
 
 static const void *ddev(const Lfm3Forward *f, const GgufTensor *t) { return f->df_dev[t - f->df->model->tensors]; }
@@ -59,8 +59,7 @@ bool lfm3_dflash_seed(Lfm3Forward *f, Lfm3Seq *s, int32_t from, int32_t to, char
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, (uint32_t)(to - from)))
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
-  s->df_lo = from > s->df_pos ? from : from < s->df_lo ? from : s->df_lo; /* past a gap: the context starts over */
-  s->df_pos = to;
+  df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
   return true;
 }
 
@@ -95,14 +94,11 @@ int lfm3_dflash_draft(Lfm3Forward *f, Lfm3Seq *s, int32_t y, uint32_t max, float
     return osmos_fail(err, "a token not of the vocabulary"), -1;
   if (s->df_pos != s->pos)
     return osmos_fail(err, "the drafter's context not seeded to the sequence's position"), -1;
-  const int32_t pos0 = s->pos, room = (int32_t)f->max_ctx - 1 - pos0; /* a draft's position below max_ctx */
-  uint32_t n = (uint32_t)g->block - 1 < max ? (uint32_t)g->block - 1 : max;
-  n = room <= 0 ? 0 : (uint32_t)room < n ? (uint32_t)room : n;
-  const uint32_t reach = round_room(f, s);
-  n = reach < n ? reach : n;
+  const int32_t pos0 = s->pos;
+  const uint32_t n = df_draft_count((uint32_t)g->block, f->max_ctx, pos0, max, round_room(f, s));
   if (!n)
     return 0;
-  const int32_t lo = pos0 - (int32_t)g->window, ctx_from = lo > s->df_lo ? lo : s->df_lo; /* (the ring past it) */
+  const int32_t ctx_from = df_ctx_from(pos0, (uint32_t)g->window, s->df_lo);
   const DfHost h = host(f);
   const DfRings r = rings(f, s);
   return df_draft(&h, f->df, &f->d, &r, y, pos0, ctx_from, n, conf_min, cum_min, drafts, conf, err);

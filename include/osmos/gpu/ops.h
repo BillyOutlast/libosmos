@@ -193,6 +193,7 @@ bool ops_gather_sum(float *y, const float *src, const int32_t *idx, uint32_t m, 
 bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                         const float *add, void *stream);
 bool ops_scale(float *x, uint64_t n, float s, void *stream);
+bool ops_softcap(float *x, uint64_t n, float cap, void *stream);
 bool ops_add(float *y, const float *a, uint64_t n, void *stream);
 bool ops_add_strided(float *y, uint32_t y_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
                      void *stream);
@@ -399,6 +400,9 @@ ops_gather_sum
 
 ops_scale
   x *= s.
+
+ops_softcap
+  x[i] = cap * tanh(x[i] / cap), in place (false for no x, no n, or non-positive/NaN cap).
 
 ops_add
   y += a.

@@ -31,8 +31,9 @@ typedef struct Config
   double npu_share;   /* its share of a layer's pairs (--npu-share): 0 osmos-serve's own */
   unsigned max_context, parallel;
   unsigned max_tokens; /* a prompt step's tokens (osmos-serve's --max-tokens); 0: osmos-serve's own */
-  /* osmos-serve's slots options: kept unless keep false; each 0 / "" its own */
+  /* osmos-serve's slots options: kept unless keep false; each 0 / "" its own (ram_gb / days: 0 allowed via *_set) */
   bool slots_off;
+  bool slot_ram_gb_set, slot_days_set;
   char slot_dir[PATH_MAX];
   double slot_cap, slot_gb, slot_ram_gb, slot_min, slot_days;
   bool stats; /* osmos-serve's --stats (the engine's counters at its end: a bench's) */

@@ -80,22 +80,12 @@ static const GgufTensor *claim(const Gguf *g, bool *taken, const Q4xDflashGeomet
   const GgufTensor *t = gguf_tensor(g, name);
   if (!t)
     return osmos_fail(err, "%s: %s", name, "missing"), NULL;
+  uint64_t want[3];
   int n = 0;
-  while (n < 3 && r->dims[n] != D_NONE)
-    n++;
-  if (t->n_dims != (uint32_t)n)
-    return osmos_fail(err, "%s: %s", name, "of another number of dims"), NULL;
-  uint64_t values = 1;
-  for (int i = 0; i < n; i++)
-  {
-    if (t->dims[i] != dim(geo, r->dims[i]))
-      return osmos_fail(err, "%s: %s", name, "of another shape"), NULL;
-    values *= t->dims[i];
-  }
-  if (r->path == F32 ? t->type != T_F32 : (qtype_paths(t->type) & r->path) != r->path)
-    return osmos_fail(err, "%s: %s", name, "a type its reader does not take"), NULL;
-  if (t->bytes != gguf_bytes(t->type, values))
-    return osmos_fail(err, "%s: %s", name, "its bytes not its type's for its shape"), NULL;
+  for (; n < 3 && r->dims[n] != D_NONE; n++)
+    want[n] = dim(geo, r->dims[n]);
+  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, 1ull << T_F32, err))
+    return NULL;
   taken[t - g->tensors] = true;
   return t;
 }

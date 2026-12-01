@@ -1,5 +1,5 @@
 /* osmos-serve's shared shapes: the server (the engine, its drafter and slots), a conversation (a sequence and the
-   tokens it holds), a GEN's fields. one conversation (single.c) or several at once (multi.c) over the same ones */
+   tokens it holds), a GEN's fields. one conversation or --parallel N over the same loop (multi.c, round.c) */
 #pragma once
 
 #include <stdbool.h>
@@ -87,8 +87,7 @@ bool conv_read(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t
 
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);
 void serve_unbuild(Server *sv, Conv *conv, int lanes);
-int serve_single(Server *sv, Conv *c);
-int serve_multi(Server *sv, Conv *lanes, int n);
+int serve_multi(Server *sv, Conv *lanes, int n, bool framed);
 
 /*
 conv_reach

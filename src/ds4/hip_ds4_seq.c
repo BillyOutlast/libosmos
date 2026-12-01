@@ -67,18 +67,26 @@ static int32_t pend_from(const Seq *s, int r)
   return back / r * r;
 }
 
-/* each of the state's parts, in order: a device range of rows (at most two runs: a ring's wrap) and its bytes */
-typedef struct Part
+/* a range of rows (contiguous, or a ring wrapping once at most) appended as 1-2 StateParts */
+static void add_part(StatePart *p, int *n, uint8_t *dev, uint64_t row, uint64_t cap, uint64_t from, uint64_t cnt)
 {
-  uint8_t *dev;     /* the buffer */
-  uint64_t row;     /* a row's bytes */
-  uint64_t cap;     /* the buffer's rows (a ring's: positions at p % cap); 0: rows at their index */
-  uint64_t from, n; /* positions (or indices) from, n of them */
-} Part;
+  if (!cnt)
+    return;
+  if (!cap)
+  {
+    p[(*n)++] = (StatePart){dev + from * row, cnt * row};
+    return;
+  }
+  const uint64_t at = from % cap;
+  const uint64_t first = cnt <= cap - at ? cnt : cap - at;
+  p[(*n)++] = (StatePart){dev + at * row, first * row};
+  if (first < cnt)
+    p[(*n)++] = (StatePart){dev, (cnt - first) * row};
+}
 
-/* the state's parts for s at its position (n_parts out); false for more than the table holds */
-#define MAX_PARTS (WEIGHTS_MAX_LAYERS * 5 + 1)
-static int parts(const Seq *s, Part *p)
+/* the state's parts for s at its position (at most 2 parts per ring + 1 per contiguous buffer) */
+#define MAX_PARTS (WEIGHTS_MAX_LAYERS * 8 + 1)
+static int parts(const Seq *s, StatePart *p)
 {
   const Forward *f = s->f;
   const Geometry *g = f->g;
@@ -87,23 +95,23 @@ static int parts(const Seq *s, Part *p)
   const int32_t rf = ring_from(s);
   for (int l = 0; l < f->n_layers; l++)
   {
-    p[n++] = (Part){s->ring[l], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf)};
+    add_part(p, &n, s->ring[l], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf));
     if (!g->kv_source[l])
       continue;
     const int r = g->compress[l];
     const uint64_t rows = (uint64_t)s->pos / (uint64_t)r;
-    p[n++] = (Part){s->ckv[l], kv_row_bytes(KV_FP4_E4M3, (uint32_t)hd), 0, 0, rows};
+    add_part(p, &n, s->ckv[l], kv_row_bytes(KV_FP4_E4M3, (uint32_t)hd), 0, 0, rows);
     if (g->ix_source[l])
-      p[n++] = (Part){s->ik[l], kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim), 0, 0, rows};
+      add_part(p, &n, s->ik[l], kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim), 0, 0, rows);
     if (r >= 2)
     {
       const uint64_t pend = FWD_PEND_ROWS(f->step, r), pf = (uint64_t)pend_from(s, r);
-      p[n++] = (Part){(uint8_t *)s->pend_kvc[l], hd * F, pend, pf, (uint64_t)s->pos - pf};
-      p[n++] = (Part){(uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf};
+      add_part(p, &n, (uint8_t *)s->pend_kvc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
+      add_part(p, &n, (uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
     }
   }
   if (s->dring && s->dseeded) /* (rings not this sequence's: not its state) */
-    p[n++] = (Part){s->dring, kv_row_bytes(KV_FP8, (uint32_t)hd), 0, 0, (uint64_t)DRAFTER_BLOCKS * g->window};
+    add_part(p, &n, s->dring, kv_row_bytes(KV_FP8, (uint32_t)hd), 0, 0, (uint64_t)DRAFTER_BLOCKS * g->window);
   return n;
 }
 
@@ -111,70 +119,22 @@ uint64_t seq_state_bytes(const Seq *s)
 {
   if (!s)
     return 0;
-  Part p[MAX_PARTS];
-  const int n = parts(s, p);
-  uint64_t bytes = sizeof(Header) + sizeof(uint64_t);
-  for (int i = 0; i < n; i++)
-    bytes += p[i].n * p[i].row;
-  return bytes;
-}
-
-/* a part's rows between the device and a sink or source, in pieces through bounce (STATE_CHUNK bytes): its positions
-   in at most two contiguous runs, each in pieces of whole rows; sum the FNV-1a of every byte moved, in order */
-static bool move_part(const Part *p, uint8_t *bounce, bool out, StateSink sink, StateSource src, void *ctx,
-                      uint64_t *sum)
-{
-  const uint64_t per = STATE_CHUNK / p->row ? STATE_CHUNK / p->row : 1; /* (a row is a few KB: never past a piece) */
-  for (uint64_t done = 0; done < p->n;)
-  {
-    const uint64_t at = p->cap ? (p->from + done) % p->cap : p->from + done;
-    uint64_t run = p->n - done;
-    if (p->cap && at + run > p->cap)
-      run = p->cap - at;
-    if (run > per)
-      run = per;
-    uint8_t *dev = p->dev + at * p->row;
-    const uint64_t n = run * p->row;
-    if (out)
-    {
-      if (hipMemcpy(bounce, dev, n, hipMemcpyDeviceToHost) != hipSuccess)
-        return false;
-      *sum = fnv(bounce, n, *sum);
-      if (!sink(ctx, bounce, n))
-        return false;
-    }
-    else
-    {
-      if (!src(ctx, bounce, n))
-        return false;
-      *sum = fnv(bounce, n, *sum);
-      if (hipMemcpy(dev, bounce, n, hipMemcpyHostToDevice) != hipSuccess)
-        return false;
-    }
-    done += run;
-  }
-  return true;
+  StatePart p[MAX_PARTS];
+  return state_parts_bytes(sizeof(Header), p, parts(s, p));
 }
 
 bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
   if (!s || !sink)
     return osmos_fail(err, "no sequence, or no sink");
-  if (hipDeviceSynchronize() != hipSuccess) /* the stream's writes of its rows done */
-    return osmos_fail(err, "a GPU call failed (before the save)");
+  if (s->broken)
+    return osmos_fail(err, "a sequence after a failed step (its history past its position): no save of it");
   Header h = {STATE_MAGIC, SEQ_STATE_VERSION, forward_identity(s->f), s->pos, s->prompt_end, s->dec_from, s->n_last,
               {0}, s->dring && s->dseeded, (uint32_t)(s->hi - s->pos)};
   memcpy(h.last, s->last, sizeof h.last);
-  uint8_t *bounce = malloc(STATE_CHUNK);
-  uint64_t sum = fnv(&h, sizeof h, FNV_SEED);
-  bool ok = bounce && sink(ctx, &h, sizeof h);
-  Part p[MAX_PARTS];
-  const int n = parts(s, p);
-  for (int i = 0; ok && i < n; i++)
-    ok = move_part(&p[i], bounce, true, sink, NULL, ctx, &sum);
-  ok = ok && sink(ctx, &sum, sizeof sum);
-  free(bounce);
-  return ok || osmos_fail(err, "%s", bounce ? "a GPU copy or the sink failed (the save)" : "out of memory (the save)");
+  StatePart p[MAX_PARTS];
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx);
+  return !why || osmos_fail(err, "%s", why);
 }
 
 /* a sequence at position 0, as seq_create made it (its rows are rewritten before they are read: a position's
@@ -206,8 +166,7 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
     return osmos_fail(err, "no sequence, or no source");
   const Forward *f = s->f;
   Header h;
-  uint64_t sum = 0;
-  if (bytes < sizeof h + sizeof sum)
+  if (bytes < sizeof h + sizeof(uint64_t))
     return refuse(s, err, "a state shorter than its header");
   if (!src(ctx, &h, sizeof h))
     return refuse(s, err, "the source failed (the state's header)");
@@ -223,27 +182,13 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   /* (the drafter's rings the sequence's from its making: a state's rings read into them) */
   s->pos = h.pos;
   s->dseeded = h.has_dring; /* the rings the state's, or none (not read until drafter_seed) */
-  Part p[MAX_PARTS];
+  StatePart p[MAX_PARTS];
   const int n = parts(s, p);
-  uint64_t want = sizeof h + sizeof sum;
-  for (int i = 0; i < n; i++)
-    want += p[i].n * p[i].row;
-  if (want != bytes)
+  if (state_parts_bytes(sizeof h, p, n) != bytes)
     return refuse(s, err, "a state whose size does not agree with its position");
-  if (hipDeviceSynchronize() != hipSuccess) /* the sequence's rows not still being read by the stream */
-    return refuse(s, err, "a GPU call failed (before the load)");
-  uint8_t *bounce = malloc(STATE_CHUNK);
-  if (!bounce)
-    return refuse(s, err, "out of memory (the load)");
-  uint64_t got = fnv(&h, sizeof h, FNV_SEED);
-  bool ok = true;
-  for (int i = 0; ok && i < n; i++)
-    ok = move_part(&p[i], bounce, false, NULL, src, ctx, &got);
-  free(bounce);
-  if (!ok || !src(ctx, &sum, sizeof sum))
-    return refuse(s, err, "a GPU copy or the source failed (the load)");
-  if (got != sum) /* (its rows already on the GPU: the reset makes them a fresh sequence's, rewritten before read) */
-    return refuse(s, err, "a damaged state (its checksum)");
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
+  if (why) /* (its rows already on the GPU: the reset makes them a fresh sequence's, rewritten before read) */
+    return refuse(s, err, why);
   /* a state saved part-way through its prompt (osmos-serve's points) loads with its prompt's end at its
      position: the next prompt's end told again (seq_prompt), nothing behind it to roll back into */
   s->prompt_end = h.prompt_end < h.pos ? h.prompt_end : h.pos;

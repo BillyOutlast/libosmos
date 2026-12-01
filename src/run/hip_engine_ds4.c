@@ -11,8 +11,6 @@
 /* DeepSeek-V4.1-Flash behind the engine: each call the forward's and the drafter's own - its decode in the lane's
    order (ForwardOptions' lane, cpu_threads 0: every expert on the GPU) */
 
-_Static_assert(OSMOS_ERR == OSMOS_ERR && OSMOS_ERR >= OSMOS_ERR && OSMOS_ERR >= OSMOS_ERR,
-               "one error buffer for the engine and the family's calls");
 _Static_assert(DRAFTER_BLOCK <= OSMOS_MAX_BLOCK, "DSpark's block within the engine's");
 
 typedef struct Model
@@ -23,13 +21,12 @@ typedef struct Model
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
-  uint64_t draft_passes; /* the drafter\'s passes (OsmosStats\' draft_passes) */
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   Forward *f;
   Drafter *d;      /* or NULL */
   uint64_t *picks; /* or NULL: held while the forward is */
   Seq **seqs;      /* a batch's sequences, FORWARD_MAX_TOKENS of them */
-  uint32_t rows;    /* the forward's logit_rows: a decode step's most tokens (the facts' round_tokens) */
+  uint32_t rows;   /* the forward's logit_rows: a decode step's most tokens (the facts' round_tokens) */
 } Eng;
 
 static void m_close(void *p)
@@ -79,28 +76,14 @@ static void e_destroy(void *p)
   free(e);
 }
 
-/* a picks file: the router's picks [layer][expert] as uint64, n_layers x n_experts of them, nothing after */
-static uint64_t *read_picks(const char *path, const Geometry *geo, char err[OSMOS_ERR])
-{
-  const size_t n = (size_t)geo->n_layers * geo->n_experts;
-  FILE *pf = fopen(path, "rb");
-  uint64_t *p = malloc(n * sizeof *p);
-  const bool ok = pf && p && fread(p, sizeof *p, n, pf) == n && fgetc(pf) == EOF;
-  if (pf)
-    fclose(pf);
-  if (!ok)
-    return free(p), osmos_fail(err, "the picks file could not be read, or is not this model's"), NULL;
-  return p;
-}
-
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
 {
   const Model *m = pm;
   Eng *e = calloc(1, sizeof *e);
   if (!e || !(e->seqs = malloc(FORWARD_MAX_TOKENS * sizeof *e->seqs)))
     return free(e), osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
-  if (o->picks && !(e->picks = read_picks(o->picks, &m->w->geo, err)))
+  const size_t n_picks = (size_t)m->w->geo.n_layers * (size_t)m->w->geo.n_experts;
+  if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
     return e_destroy(e), NULL;
   e->rows = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used); /* m_open's round_tokens */
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */

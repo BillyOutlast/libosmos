@@ -61,6 +61,10 @@ int main(void)
   assert(o && json_get(o, "a") && strcmp(json_get(o, "a")->s, "2") == 0 && strcmp(json_str(o, "s"), "x") == 0);
   assert(!json_get(o, "zz") && !json_str(o, "a") && o->n == 2);
   json_free(o);
+  o = json_parse("{\"ok\":true}", 11, NULL); /* NULL err allowed (osmos/err.h) */
+  assert(o && json_get(o, "ok") && json_get(o, "ok")->type == JSON_TRUE);
+  json_free(o);
+  assert(!json_parse("{bad", 4, NULL));
   char deep[2 * JSON_MAX_DEPTH + 8];
   memset(deep, '[', JSON_MAX_DEPTH + 1), memset(deep + JSON_MAX_DEPTH + 1, ']', JSON_MAX_DEPTH + 1);
   assert(!json_parse(deep, 2 * JSON_MAX_DEPTH + 2, err) && strstr(err, "deep"));

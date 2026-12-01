@@ -247,11 +247,16 @@ void conv_set_aside(Conv *c, const Server *sv)
   bool kept = false, ok;
   void *st = slots_room(sv->slots, bytes, serr) ? malloc(bytes) : NULL;
   c->err[0] = '\0';
-  if (st && oseq_save(c->s, st, bytes, c->err))
-    ok = slots_put(sv->slots, c->held.v, c->held.n, st, bytes, &kept, serr); /* (put: st the store's) */
+  if (st)
+  {
+    if (oseq_save(c->s, st, bytes, c->err))
+      ok = slots_put(sv->slots, c->held.v, c->held.n, st, bytes, &kept, serr); /* (put: st the store's) */
+    else
+      free(st), ok = false; /* GPU save failed: fail closed rather than silently streaming */
+  }
   else
   {
-    free(st), serr[0] = '\0';
+    serr[0] = '\0';
     ok = slots_put_stream(sv->slots, c->held.v, c->held.n, bytes, conv_save, c, &kept, serr);
   }
   if (!ok)

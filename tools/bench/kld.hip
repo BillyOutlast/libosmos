@@ -41,22 +41,12 @@ extern "C" {
     }                                                                            \
   } while (0)
 
-// the reference's file: this header, then a row of vocab F32 log-probabilities for each scored row, in order
-struct RefHead {
-  char magic[8];  // "osmosref"
-  uint32_t vocab, n, step, rows;  // the vocabulary, the text's tokens, the step, the rows written
-};
-struct Rec {
-  float kl, nll;
-  int32_t top, ref_top;
-};
+using RefHead = BenchRefHead;
+using Rec = BenchRec;
 
 static std::vector<int32_t> read_list(const char* path) {
   std::vector<int32_t> v;
-  FILE* f = std::fopen(path, "r");
-  CHECK(f);
-  for (long x; std::fscanf(f, "%ld,", &x) == 1;) v.push_back((int32_t) x);
-  std::fclose(f);
+  CHECK(bench_read_list(path, v));
   return v;
 }
 
@@ -187,15 +177,8 @@ int main(int argc, char** argv) {
     for (uint32_t r = 0; r < k && at + r + 1 < n; r++) {  // row r predicts token at + r + 1
       if (!mask[at + r + 1]) continue;
       const float* x = &lg[(size_t) r * V];
-      double mx = x[0], sum = 0;
-      int32_t top = 0;
-      for (uint32_t v = 1; v < V; v++)
-        if (x[v] > x[top]) top = (int32_t) v;
-      mx = x[top];
-      for (uint32_t v = 0; v < V; v++) sum += std::exp((double) x[v] - mx);
-      CHECK(std::isfinite(sum));
-      const double lse = mx + std::log(sum);
-      for (uint32_t v = 0; v < V; v++) lp[v] = (double) x[v] - lse;
+      const int32_t top = bench_log_softmax(x, V, lp.data());
+      CHECK(top >= 0);
       Rec rec = {0.0f, (float) -lp[ids[at + r + 1]], top, -1};
       nll -= lp[ids[at + r + 1]];
       if (ro) {
@@ -204,14 +187,8 @@ int main(int argc, char** argv) {
       }
       if (ri) {
         CHECK(std::fread(rl.data(), 4, V, ri) == V);
-        double kl = 0;
         int32_t rt = 0;
-        for (uint32_t v = 0; v < V; v++) {
-          if (rl[v] > rl[rt]) rt = (int32_t) v;
-          const double p = std::exp((double) rl[v]);
-          if (p > 0) kl += p * ((double) rl[v] - lp[v]);
-        }
-        rec.kl = (float) std::max(kl, 0.0), rec.ref_top = rt;
+        rec.kl = (float) bench_kl_row(rl.data(), lp.data(), V, &rt), rec.ref_top = rt;
         agree += rt == top;
         kls.push_back(rec.kl);
       }
@@ -223,16 +200,7 @@ int main(int argc, char** argv) {
   }
   std::printf("ppl %.4f over %u scored rows (mean log-prob %.5f), steps of %u\n", std::exp(nll / scored), scored,
               -nll / scored, step);
-  if (ri && !kls.empty()) {
-    double m = 0;
-    for (float v : kls) m += v;
-    m /= (double) kls.size();
-    std::vector<double> sorted(kls.begin(), kls.end());
-    std::sort(sorted.begin(), sorted.end());
-    std::printf("kld mean %.6f median %.6f p99 %.6f, top-1 agreement %.2f%%\n", m, bench_quantile(sorted, 0.5),
-                bench_quantile(sorted, 0.99),
-                100.0 * agree / (double) kls.size());
-  }
+  if (ri) bench_print_kld(kls, agree);
   if (ro) std::fclose(ro);
   if (ri) std::fclose(ri);
   if (dp) std::fclose(dp);

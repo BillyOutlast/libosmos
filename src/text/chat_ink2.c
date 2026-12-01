@@ -137,7 +137,7 @@ static bool tools_block(const Json *tools, JsonBuf *out, char *err)
   if (specs)
     free(specs->item);
   free(specs);
-  return ok || (err[0] ? false : osmos_fail(err, "out of memory"));
+  return ok || ((err && err[0]) ? false : osmos_fail(err, "out of memory"));
 }
 
 /* a tool result's header name: the name of each call (of every assistant's) whose id is its tool_call_id */

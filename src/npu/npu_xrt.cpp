@@ -43,7 +43,9 @@ double now_us() {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void say(char* err, const char* what, const char* why) { std::snprintf(err, OSMOS_ERR, "npu: %s%s%s", what, why ? ": " : "", why ? why : ""); }
+void say(char* err, const char* what, const char* why) {
+  if (err) std::snprintf(err, OSMOS_ERR, "npu: %s%s%s", what, why ? ": " : "", why ? why : "");
+}
 
 }  // namespace
 
@@ -285,6 +287,12 @@ extern "C" bool npu_wait(Npu* n, char err[OSMOS_ERR]) {
     for (xrt::run& r : n->runs)
       if (r.wait() != ERT_CMD_STATE_COMPLETED) ok = false;
   } catch (const std::exception& e) {
+    for (xrt::run& r : n->runs) {
+      try {
+        (void) r.wait();
+      } catch (...) {
+      }
+    }
     n->runs.clear(), n->prep.clear(), n->inflight = false;
     return say(err, "wait", e.what()), false;
   }

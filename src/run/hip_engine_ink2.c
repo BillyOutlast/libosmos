@@ -44,7 +44,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
-  char werr[OSMOS_ERR > OSMOS_ERR ? OSMOS_ERR : OSMOS_ERR] = "";
+  char werr[OSMOS_ERR] = "";
   if (!(m->g = gguf_create(files->model, werr)) || !(m->w = ink2_weights_create(m->g, werr)))
   {
     if (err)
@@ -108,7 +108,6 @@ static void rp_print(const Rounds *rp)
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   uint32_t round_tokens; /* a decode round's most tokens: INK2_LOGIT_ROWS when whole, else (E - 1) / K */
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
@@ -139,19 +138,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
   e->rp.on = o->profile;
-  if (o->picks) /* a picks file: the router's picks [layer][expert] as uint64, nothing after (DeepSeek's layout) */
-  {
-    const size_t n = (size_t)m->w->geo.n_layers * m->w->geo.n_experts;
-    FILE *pf = fopen(o->picks, "rb");
-    const bool ok = pf && (e->picks = malloc(n * sizeof *e->picks)) && fread(e->picks, sizeof *e->picks, n, pf) == n &&
-                    fgetc(pf) == EOF;
-    if (pf)
-      fclose(pf);
-    if (!ok)
-      return osmos_fail(err, "the picks file could not be read, or is not this model's"), e_destroy(e), NULL;
-  }
+  const size_t n_picks = (size_t)m->w->geo.n_layers * (size_t)m->w->geo.n_experts;
+  if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
+    return e_destroy(e), NULL;
   /* the drafter: DSpark MTP (ink2_mtp_gguf.py) or DFlash2 (dflash2_gguf.py) - a directory holding ink2-mtp.gguf, or the file */
   if (o->drafter)
   {

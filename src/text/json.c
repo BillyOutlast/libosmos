@@ -389,7 +389,7 @@ static Json *value(Cur *c)
 
 Json *json_parse_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR])
 {
-  err[0] = 0;
+  osmos_clear(err);
   Cur c = {text, text, text + len, err, 0, budget, 0};
   Json *j = text ? value(&c) : NULL;
   if (used)

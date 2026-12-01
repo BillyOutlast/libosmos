@@ -459,6 +459,21 @@ int main() {
           osmos_clear(err);
           CHECK(!lfm3_forward_create(w, &ob, err));
         }
+        // NULL err on refused create + malformed LSA safetensors (negative/truncated data_offsets) refused cleanly
+        {
+          const Lfm3Options ob = {T, T, last, LFM3_HEAD_FILE, nullptr, 1024, zero, 1, 0, 0};
+          CHECK(!lfm3_forward_create(w, &ob, nullptr));
+          const char* bad_lsa = "/tmp/test_lfm3_bad_lsa.safetensors";
+          const char* hdr = "{\"layers.2.W_Q_idx\":{\"dtype\":\"F32\",\"shape\":[256,64],\"data_offsets\":[-8,65528]}}";
+          FILE* bf = std::fopen(bad_lsa, "wb");
+          const uint64_t hl = std::strlen(hdr);
+          CHECK(bf && std::fwrite(&hl, 8, 1, bf) == 1 && std::fwrite(hdr, 1, hl, bf) == hl && !std::fclose(bf));
+          const Lfm3Options ol = {T, T, last, LFM3_HEAD_FILE, bad_lsa, 0, nullptr, 0, 0, 1024};
+          osmos_clear(err);
+          CHECK(!lfm3_forward_create(w, &ol, err) && err[0]);
+          CHECK(!lfm3_forward_create(w, &ol, nullptr));
+          std::remove(bad_lsa);
+        }
         // lfm3_stages_parse (osmos-serve's --rope-stages: a table without a build): a well-formed one taken and
         // built, any malformed refused (0.11.2: a bad string used whatever parsed before it)
         Lfm3Stage parsed[LFM3_MAX_STAGES];

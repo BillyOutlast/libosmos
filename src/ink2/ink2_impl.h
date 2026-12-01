@@ -15,7 +15,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/gpu/overflow.h"
-#include "../q4x/dflash_core.h"
+#include "osmos/dflash/dflash_core.h"
 
 /* a conv tail's rows past its 2 keep: a step of at most these appended in place (a decode's, a drafted round's); a
    larger step's inputs read from the step's buffer, the tail keeping their last keep rows (ink2_tail_put) */

@@ -83,25 +83,6 @@ static int cmp_u64(const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
-/* one role's experts (their tables in ascending count): a launch a run of the same column tiles (mm_col_tiles), so
-   a one-tile expert is not run in a hot one's many-tile kernel. each expert's rows its own: the order of the
-   launches changes no bit */
-static bool group(uint32_t type, const void *const *dtab, const int32_t *cnt, const int32_t *dcnt, uint32_t nd,
-                  uint32_t rows, uint32_t cols, const void *x16, const uint32_t *dxo, float *y, const uint32_t *dyo,
-                  uint32_t ys)
-{
-  bool ok = true;
-  for (uint32_t a = 0, z = 0; ok && a < nd; a = z)
-  {
-    const uint32_t ct = mm_col_tiles(type, (uint32_t)cnt[a]);
-    for (z = a + 1; z < nd && mm_col_tiles(type, (uint32_t)cnt[z]) == ct;)
-      z++;
-    ok = mm_group(type, dtab + a, dcnt + a, z - a, (uint32_t)cnt[z - 1], rows, cols, x16, dxo + a, cols, y, dyo + a,
-                  ys, NULL);
-  }
-  return ok;
-}
-
 /* a matrix's GPU entries past each distinct expert's first nq[j] x NPU_TOKENS rows (the NPU's: forward_npu), in parts
    of MM_MAX_TOKENS sorted as the layer's (count, expert, part); nmat matrices' tables a part (gate and up share their
    rows), x at its slots' xs, y at its rows' ys. the host's count (group()'s tiles) and the device's tables */
@@ -321,15 +302,15 @@ bool fwd_moe(Forward *f, int l, char *err)
   ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL) &&
        mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, b->overflow, NULL) &&
        (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, cnt_j, nd, base, slot0, gidx, ex_g, ex_u)) &&
-       group(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF) &&
-       group(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy, FF) &&
+       mm_group_runs(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF, NULL) &&
+       mm_group_runs(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy, FF, NULL) &&
        (!gu_on || fwd_npu_run(f, NPU_GATE_UP, l, parts, err)) &&
        (dn_on ? ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
                     fwd_npu_pack(f, NPU_DOWN, parts, nq, cnt_j, nd, base, slot0, gidx, ex_d, NULL) &&
                     mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, b->overflow, NULL)
               : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, b->overflow,
                                     NULL)) &&
-       group(L->exp_down->type, dn.dtab, dn.cnt, dn.dcnt, dn.n, D, FF, b->xe16, dn.dx, b->ye, dn.dy, D) &&
+       mm_group_runs(L->exp_down->type, dn.dtab, dn.cnt, dn.dcnt, dn.n, D, FF, b->xe16, dn.dx, b->ye, dn.dy, D, NULL) &&
        (!dn_on || fwd_npu_run(f, NPU_DOWN, l, parts, err)) &&
        ops_gather_sum_add(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);
   if (!ok)

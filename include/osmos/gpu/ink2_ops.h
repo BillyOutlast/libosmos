@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "osmos/gpu/attn_core.h"
+#include "osmos/gpu/ops.h"
 
 /* Inkling-2-Small's own steps (DESIGN.md, "the forward, op by op"), F32 on the GPU, queued on `stream`: each held to
    transformers' own module (tools/convert/ink2_cases.py's files) */
@@ -16,7 +17,6 @@
 #define INK2_RES_SPLIT_TOKENS 64 /* attn_res's steps of at most these split (its scratch's) */
 #define INK2_RES_SCRATCH (INK2_RES_SPLIT_TOKENS * (1 + INK2_MAX_QUERIES) * INK2_MAX_RES) /* its floats */
 
-bool ink2_softcap(float *x, uint64_t n, float cap, void *stream);
 /* a whole membrane's MoE tables' scales (q4x_expert_tiles the rest): n picks (ids, their weights w, their places
    where), scale [gate, up, down][n_exp] - sg[place], su[place] the pick's expert's gate and up scales, a[pick] its
    weight times the down's; picks[expert] counted (a layer's n_exp counters) */
@@ -35,12 +35,7 @@ bool ink2_loop_ctrl(const float *x, const float *m, const float *gain, const flo
                     void *stream);
 /* several controls of n values each in one launch (a decode's q, k and v): each part ink2_loop_ctrl's, its bits */
 #define INK2_LOOP_CTRL_PARTS 4
-typedef struct Ink2LoopCtrlPart
-{
-  const float *x, *m, *gain, *forget;
-  float *out;
-} Ink2LoopCtrlPart;
-bool ink2_loop_ctrl_many(const Ink2LoopCtrlPart *parts, uint32_t count, uint64_t n, void *stream);
+bool ink2_loop_ctrl_many(const OpsCtrl *parts, uint32_t count, uint64_t n, void *stream);
 bool ink2_swiglu(const float *g, const float *u, uint32_t n, float gcap, float ucap, uint32_t n_tok, float *h,
                  void *stream);
 bool ink2_swiglu_rows(const float *g, const float *u, const float *sg, const float *su, uint32_t n, float gcap,
@@ -65,7 +60,6 @@ bool ink2_conv_dyn_keep(const float *x, uint32_t n_tok, uint32_t ch, uint32_t ta
 bool ink2_attn_res(const float *query, uint32_t queries, const float *blocks, uint32_t n_blocks, uint32_t b_stride,
                    const float *partial, uint32_t n_tok, uint32_t dim, float eps, float scale, float *out, float *scratch,
                    void *stream);
-bool ink2_scale(float *x, uint64_t n, float s, void *stream);
 bool ink2_axpy(float *y, const float *x, uint64_t n, float a, void *stream);
 #define INK2_MAX_HEAD 128   /* attention's head dim at most (Inkling's 128) */
 #define INK2_MAX_EXTENT 1024 /* the relative bias's extent at most (Inkling's 1,024) */
@@ -180,16 +174,13 @@ bool ink2_transpose_q8_0(const float *in, uint32_t rows, uint32_t cols, void *ou
 #endif
 
 /*
-ink2_softcap
-  x[i] = cap tanh(x[i] / cap), in place: the logits' (final_logit_softcapping, 30).
-
 ink2_swiglu
   h = gcap tanh(g / gcap) sigmoid(g) . ucap tanh(u / ucap) for n_tok rows of n (the experts' softcapped SwiGLU: 4 and
   25) - sigmoid of the raw gate, not the capped one.
 
 ink2_swiglu_rows
   ink2_swiglu over rows of n with row r's gate times sg[r] and its up times su[r] first (each pick's expert's scales:
-  ink2_scale then ink2_swiglu, the same bits).
+  ops_scale then ink2_swiglu, the same bits).
 
 ink2_swiglu_x16
   ink2_swiglu_rows's values straight to f16 as mm_x16_rows puts them: slot s the row idx[s] (-1: zeros) of the rows
@@ -230,8 +221,8 @@ ink2_attn_res
   b_stride (the buffer's blocks a token: the block states so far, its room for more). scratch (INK2_RES_SCRATCH floats,
   or NULL): a step of at most INK2_RES_SPLIT_TOKENS a block a sum, not a block a token - the same bits.
 
-ink2_scale, ink2_axpy
-  x *= s; y += a x - an NVFP4 expert's scale on its gate and up rows, a routed expert's weighted sum.
+ink2_axpy
+  y += a x - a routed expert's weighted sum.
 
 ink2_clip_rows
   attention's rows before it, in place: n_tok tokens of per_tok rows of dim (row j of a token its head j's) - each

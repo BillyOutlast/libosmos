@@ -708,6 +708,10 @@ class Api(Served, unittest.TestCase):
 
     def test_6a2_lenient_limits(self):  # 0.11.2: a huge max_tokens the room; tool_choice none with no tools asks nothing
         self.ready()
+        for bad in ("not-a-list", {}, 42):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": bad})
+            self.assertEqual(r.status, 400, bad)
+            self.assertIn("tools", r.read().decode())
         for extra in ({"max_tokens": 4294967295}, {"max_completion_tokens": 10 ** 12}, {"tool_choice": "none"},
                       {"tool_choice": "none", "tools": []}):
             self.reply("ok</think>fine" + EOS)
@@ -833,6 +837,14 @@ class Browser(Served, unittest.TestCase):
         self.ready()
         with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:  # HTTP/1.1 requires Host (RFC 9112)
             s.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+            self.assertIn(b" 400 ", s.recv(4096).split(b"\r\n")[0] + b" ")
+
+    def test_5_duplicate_origin_refused(self):
+        self.ready()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            req = (f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                   "Origin: http://evil.example\r\nOrigin: http://localhost:5173\r\n\r\n").encode()
+            s.sendall(req)
             self.assertIn(b" 400 ", s.recv(4096).split(b"\r\n")[0] + b" ")
 
 
@@ -1063,6 +1075,17 @@ class NoSlots(Served, unittest.TestCase):
     def test_0_passed_on(self):
         self.ready()
         self.assertIn("--no-slots", self.log()[0].split())
+
+
+class SlotsZero(Served, unittest.TestCase):
+    """slots.ram_gb = 0 and slots.days = 0 match osmos-serve's --slot-ram-gb 0 / --slot-days 0"""
+    settings = {"slots": {"ram_gb": 0, "days": 0}}
+
+    def test_0_zero_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertEqual(args[args.index("--slot-ram-gb") + 1], "0")
+        self.assertEqual(args[args.index("--slot-days") + 1], "0")
 
 
 class Npu(Served, unittest.TestCase):
@@ -1551,7 +1574,7 @@ class Lfm3Api(Served, unittest.TestCase):
 
     def test_1_other_levels_refused(self):
         self.ready()
-        for level in ("low", "medium", "xhigh", "max"):
+        for level in ("low", "medium", "xhigh", "max", 123, True, {}):
             r = self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": level})
             self.assertEqual(r.status, 400, level)
             self.assertIn("reasoning_effort", r.read().decode())

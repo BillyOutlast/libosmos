@@ -1,8 +1,82 @@
 /* the experts' plan (osmos/mem/experts.h): room, stream and warm set for a budget, every family's */
+#define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
 
 #include "osmos/mem/experts.h"
+
+static int rank_cmp_u32(const void *a, const void *b, void *ctx)
+{
+  const uint64_t *picks = ctx;
+  const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+  const uint64_t px = picks[x], py = picks[y];
+  return px != py ? (px < py) - (px > py) : (x > y) - (x < y); /* more picks first, then the lower id */
+}
+
+uint32_t *experts_order(uint32_t layers, uint32_t experts, const uint64_t *picks, bool per_layer)
+{
+  const size_t n = (size_t)layers * experts;
+  if (!n)
+    return NULL;
+  uint32_t *order = malloc(n * sizeof *order);
+  if (!order)
+    return NULL;
+  if (!picks)
+  {
+    for (size_t u = 0; u < n; u++)
+      order[u] = (uint32_t)((u % layers) * experts + u / layers);
+    return order;
+  }
+  if (!per_layer)
+  {
+    for (size_t u = 0; u < n; u++)
+      order[u] = (uint32_t)u;
+    qsort_r(order, n, sizeof *order, rank_cmp_u32, (void *)picks);
+    return order;
+  }
+  uint32_t *rank = malloc(n * sizeof *rank);
+  if (!rank)
+    return free(order), NULL;
+  for (uint32_t l = 0; l < layers; l++)
+  {
+    uint32_t *o = rank + (size_t)l * experts;
+    for (uint32_t e = 0; e < experts; e++)
+      o[e] = e;
+    qsort_r(o, experts, sizeof *o, rank_cmp_u32, (void *)(picks + (size_t)l * experts));
+  }
+  size_t k = 0;
+  for (uint32_t r = 0; r < experts; r++)
+    for (uint32_t l = 0; l < layers; l++)
+      order[k++] = l * experts + rank[(size_t)l * experts + r];
+  free(rank);
+  return order;
+}
+
+bool experts_host_copy(void *dst, const void *src, uint64_t bytes, void *ctx)
+{
+  (void)ctx;
+  memcpy(dst, src, bytes);
+  return true;
+}
+
+const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t experts, uint32_t parts)
+{
+  const size_t n = (size_t)layers * experts;
+  if (!mem || !n || !parts || parts > POOL_PARTS)
+    return NULL;
+  const void **tab = malloc(n * parts * sizeof *tab);
+  if (!tab)
+    return NULL;
+  for (size_t u = 0; u < n; u++)
+  {
+    const void *dev[POOL_PARTS];
+    if (!membrane_ready(mem, (uint32_t)u, dev))
+      return free(tab), NULL;
+    for (uint32_t k = 0; k < parts; k++)
+      tab[((u / experts) * parts + k) * experts + u % experts] = dev[k];
+  }
+  return tab;
+}
 
 uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t experts, const bool *warm,
                              uint64_t grain)

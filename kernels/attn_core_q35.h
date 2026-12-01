@@ -63,16 +63,15 @@ __device__ inline uint32_t token_len(uint32_t pos, uint32_t window, uint32_t lis
 }
 
 template <int HD, int G>
-__global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
-                                                             uint32_t heads, uint32_t kv_heads, uint32_t pos0,
-                                                             uint32_t window, uint32_t slots, float scale,
-                                                             uint32_t list_max, uint32_t parts, const uint32_t* list,
-                                                             const uint32_t* list_len, float* ml, float* po) {
+__device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
+                                   uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots, float scale,
+                                   uint32_t list_max, uint32_t parts, const uint32_t* list, const uint32_t* list_len,
+                                   uint32_t ti, float* ml, float* po) {
   constexpr int L = HD / 32;
-  const uint32_t lane = threadIdx.x % 32, kvh = blockIdx.x, t = blockIdx.z;
+  const uint32_t lane = threadIdx.x % 32, kvh = blockIdx.x;
   const uint32_t part = blockIdx.y * kWarps + threadIdx.x / 32;
-  const Keys keys = keys_of(pos0 + t, window, list ? list_len : nullptr);
-  const uint32_t len_t = token_len(pos0 + t, window, list ? list_max : 0), per = part_keys(len_t);
+  const Keys keys = keys_of(pos, window, list ? list_len : nullptr);
+  const uint32_t len_t = token_len(pos, window, list ? list_max : 0), per = part_keys(len_t);
   const uint32_t parts_t = (len_t + per - 1) / per;  // (parts: the stride, the call's most)
   if (part >= parts_t) return;
   const uint32_t k0 = part * per, k1 = k0 + per < keys.n ? k0 + per : keys.n;
@@ -81,7 +80,7 @@ __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, con
   float qv[G][L], o[G][L], m[G], l[G];
 #pragma unroll
   for (int h = 0; h < G; h++) {
-    const float* qh = q + ((uint64_t) t * heads + kvh * G + h) * HD + lane * L;
+    const float* qh = q_tok + (uint64_t) (kvh * G + h) * HD + lane * L;
 #pragma unroll
     for (int j = 0; j < L; j++) qv[h][j] = qh[j] * scale, o[h][j] = 0.0f;
     m[h] = -INFINITY, l[h] = 0.0f;
@@ -105,7 +104,7 @@ __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, con
     }
   }
   // a part past the keys (k0 >= its count) writes (-inf, 0): the merge weighs it 0
-  const uint64_t base = ((uint64_t) t * heads + kvh * G) * parts + part;
+  const uint64_t base = ((uint64_t) ti * heads + kvh * G) * parts + part;
 #pragma unroll
   for (int h = 0; h < G; h++) {
     const uint64_t at = base + (uint64_t) h * parts;
@@ -115,14 +114,25 @@ __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, con
   }
 }
 
+template <int HD, int G>
+__global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                                             uint32_t heads, uint32_t kv_heads, uint32_t pos0,
+                                                             uint32_t window, uint32_t slots, float scale,
+                                                             uint32_t list_max, uint32_t parts, const uint32_t* list,
+                                                             const uint32_t* list_len, float* ml, float* po) {
+  const uint32_t t = blockIdx.z;
+  decode_body<HD, G>(q + (uint64_t) t * heads * HD, kc, vc, heads, kv_heads, pos0 + t, window, slots, scale, list_max,
+                     parts, list, list_len, t, ml, po);
+}
+
 // a block a (token, query head), a thread a dim: the parts in order, the gate's sigmoid on the result - a gate a
 // value (span 1) or a head (span HD)
 template <int HD>
-__global__ __launch_bounds__(HD) void merge_kernel(const float* ml, const float* po, const float* gate, uint32_t heads,
-                                                   uint32_t parts, uint32_t gate_span, uint32_t pos0, uint32_t window,
-                                                   uint32_t list_max, float* out) {
-  const uint32_t th = blockIdx.x, d = threadIdx.x;  // th: token t's query head h, t heads + h
-  const uint32_t len_t = token_len(pos0 + th / heads, window, list_max), per = part_keys(len_t);
+__device__ inline void merge_body(const float* ml, const float* po, const float* gate_tok, uint32_t th, uint32_t h_idx,
+                                  uint32_t parts, uint32_t gate_span, uint32_t pos, uint32_t window, uint32_t list_max,
+                                  float* out_tok) {
+  const uint32_t d = threadIdx.x;
+  const uint32_t len_t = token_len(pos, window, list_max), per = part_keys(len_t);
   const uint32_t parts_t = (len_t + per - 1) / per;  // its own parts, at the call's stride
   const uint64_t base = (uint64_t) th * parts;
   float mx = -INFINITY;
@@ -134,8 +144,16 @@ __global__ __launch_bounds__(HD) void merge_kernel(const float* ml, const float*
     const float w = expf(mp - mx);
     sum += ml[(base + p) * 2 + 1] * w, acc += po[(base + p) * HD + d] * w;
   }
-  const uint64_t i = (uint64_t) th * HD + d;
-  out[i] = acc / sum * sigmoid(gate[i / gate_span]);
+  const uint64_t i = (uint64_t) h_idx * HD + d;
+  out_tok[i] = acc / sum * sigmoid(gate_tok[i / gate_span]);
+}
+
+template <int HD>
+__global__ __launch_bounds__(HD) void merge_kernel(const float* ml, const float* po, const float* gate, uint32_t heads,
+                                                   uint32_t parts, uint32_t gate_span, uint32_t pos0, uint32_t window,
+                                                   uint32_t list_max, float* out) {
+  const uint32_t th = blockIdx.x;  // th: token t's query head h, t heads + h
+  merge_body<HD>(ml, po, gate, th, th, parts, gate_span, pos0 + th / heads, window, list_max, out);
 }
 
 
@@ -230,72 +248,18 @@ template <int HD, int G, uint32_t N>
 __global__ __launch_bounds__(32 * kWarps) void decode_many_kernel(Q35Batch<N> b, uint32_t heads, uint32_t kv_heads,
                                                                   uint32_t window, uint32_t slots, float scale,
                                                                   uint32_t parts, float* ml, float* po) {
-  constexpr int L = HD / 32;
-  const uint32_t lane = threadIdx.x % 32, kvh = blockIdx.x, ti = blockIdx.z;
-  const uint32_t part = blockIdx.y * kWarps + threadIdx.x / 32;
+  const uint32_t ti = blockIdx.z;
   const Q35Tok& tk = b.tok[ti];
-  const Keys keys = keys_of(tk.pos, window, tk.list ? tk.list_len : nullptr);
-  const uint32_t len_t = token_len(tk.pos, window, tk.list ? tk.list_max : 0), per = part_keys(len_t);
-  const uint32_t parts_t = (len_t + per - 1) / per;
-  if (part >= parts_t) return;
-  const uint32_t k0 = part * per, k1 = k0 + per < keys.n ? k0 + per : keys.n;
-  const uint64_t row = (uint64_t) kv_heads * HD / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
-  const uint32_t c = kvh * HD + lane * L;
-  float qv[G][L], o[G][L], m[G], l[G];
-#pragma unroll
-  for (int h = 0; h < G; h++) {
-    const float* qh = tk.q + (uint64_t) (kvh * G + h) * HD + lane * L;
-#pragma unroll
-    for (int j = 0; j < L; j++) qv[h][j] = qh[j] * scale, o[h][j] = 0.0f;
-    m[h] = -INFINITY, l[h] = 0.0f;
-  }
-  for (uint32_t k = k0; k < k1; k++) {
-    float kv[L], vv[L];
-    const uint64_t p = tk.list ? tk.list[k] : keys.lo + k, at = slots ? p % slots : p;
-    row_vals<L>(tk.kc, row, at, c, kv);
-    row_vals<L>(tk.vc, row, at, c, vv);
-#pragma unroll
-    for (int h = 0; h < G; h++) {
-      float s = 0.0f;
-#pragma unroll
-      for (int j = 0; j < L; j++) s = __fmaf_rn(qv[h][j], kv[j], s);
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
-      const float mn = fmaxf(m[h], s), a = expf(m[h] - mn), p = expf(s - mn);
-      l[h] = l[h] * a + p, m[h] = mn;
-#pragma unroll
-      for (int j = 0; j < L; j++) o[h][j] = __fmaf_rn(p, vv[j], o[h][j] * a);
-    }
-  }
-  const uint64_t base = ((uint64_t) ti * heads + kvh * G) * parts + part;
-#pragma unroll
-  for (int h = 0; h < G; h++) {
-    const uint64_t at = base + (uint64_t) h * parts;
-    if (lane == 0) ml[at * 2] = m[h], ml[at * 2 + 1] = l[h];
-#pragma unroll
-    for (int j = 0; j < L; j++) po[at * HD + lane * L + j] = o[h][j];
-  }
+  decode_body<HD, G>(tk.q, tk.kc, tk.vc, heads, kv_heads, tk.pos, window, slots, scale, tk.list ? tk.list_max : 0,
+                     parts, tk.list, tk.list_len, ti, ml, po);
 }
 
 template <int HD, uint32_t N>
 __global__ __launch_bounds__(HD) void merge_many_kernel(Q35Batch<N> b, const float* ml, const float* po, uint32_t heads,
                                                         uint32_t parts, uint32_t gate_span, uint32_t window) {
-  const uint32_t th = blockIdx.x, ti = th / heads, h = th % heads, d = threadIdx.x;
+  const uint32_t th = blockIdx.x, ti = th / heads, h = th % heads;
   const Q35Tok& tk = b.tok[ti];
-  const uint32_t len_t = token_len(tk.pos, window, tk.list ? tk.list_max : 0), per = part_keys(len_t);
-  const uint32_t parts_t = (len_t + per - 1) / per;
-  const uint64_t base = (uint64_t) th * parts;
-  float mx = -INFINITY;
-  for (uint32_t p = 0; p < parts_t; p++) mx = fmaxf(mx, ml[(base + p) * 2]);
-  float sum = 0.0f, acc = 0.0f;
-  for (uint32_t p = 0; p < parts_t; p++) {
-    const float mp = ml[(base + p) * 2];
-    if (mp == -INFINITY) continue;
-    const float w = expf(mp - mx);
-    sum += ml[(base + p) * 2 + 1] * w, acc += po[(base + p) * HD + d] * w;
-  }
-  const uint64_t i = (uint64_t) h * HD + d;
-  tk.out[i] = acc / sum * sigmoid(tk.gate[i / gate_span]);
+  merge_body<HD>(ml, po, tk.gate, th, h, parts, gate_span, tk.pos, window, tk.list ? tk.list_max : 0, tk.out);
 }
 
 template <int HD, uint32_t N>

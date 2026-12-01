@@ -116,6 +116,15 @@ static bool one(const SmallPack& p) {
   // the engine's own refusal since 0.16.0 (its kept view, osmos/gpu/kept.h, every family's): no family named
   std::printf("    a pick of a row not kept (the engine's): %s\n", err);
   CHECK(std::strstr(err, "kept no logits") && !std::strstr(err, arch));
+  // osmos_greedy_except / osmos_sample_except: NULL except with n > 0 refused; invalid sampling refused before GPU work
+  CHECK(osmos_greedy(e, 15, 1, &id, err));
+  const OsmosSampling good_s = {1.0f, 1.0f, 0, 42}, bad_s = {INFINITY, 1.0f, 0, 42};
+  err[0] = 0;
+  CHECK(!osmos_greedy_except(e, 15, nullptr, 1, &id, err) && err[0] && !std::strstr(err, "not kept"));
+  err[0] = 0;
+  CHECK(!osmos_sample_except(e, 15, &good_s, 1, nullptr, 1, &id, err) && err[0] && !std::strstr(err, "not kept"));
+  err[0] = 0;
+  CHECK(!osmos_sample_except(e, 15, &bad_s, 1, &id, 0, &id, err) && err[0] && !std::strstr(err, "not kept"));
   const int32_t out[1] = {-1};
   err[0] = 0;
   CHECK(!osmos_batch(e, ss.data(), out, 1, err) && !std::strstr(err, arch));  // the engine's own: no family's

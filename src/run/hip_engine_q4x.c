@@ -31,7 +31,6 @@ typedef struct Model
 
 typedef struct Eng
 {
-  OsmosLedger *ledger; /* the engine's (borrowed: osmos_create's, destroyed after this) */
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   uint32_t round_tokens; /* a decode round's most tokens: full round when whole, else (E - 1) / K */
   Q4xForward *f;
@@ -92,7 +91,6 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  e->ledger = ledger;
   if (o->drafter && !(e->mg = gguf_create(o->drafter, err)))
     return e_destroy(e), NULL;
   const bool dflash = e->mg && gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2"); /* (else its MTP head) */

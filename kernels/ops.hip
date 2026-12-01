@@ -682,6 +682,11 @@ __global__ void scale_kernel(float* x, uint64_t n, float s) {
   if (i < n) x[i] = x[i] * s;
 }
 
+__global__ void softcap_kernel(float* x, uint64_t n, float cap) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i < n) x[i] = cap * tanhf(x[i] / cap);
+}
+
 // a copy: a 16-byte word a thread, then the last bytes (fewer than 16) a byte a thread
 __global__ void copy_kernel(uint4* dst, const uint4* src, uint64_t words, uint8_t* dst_tail, const uint8_t* src_tail,
                             uint32_t tail) {
@@ -1721,8 +1726,14 @@ extern "C" bool ops_gather_sum_add(float* y, const float* src, const int32_t* id
 }
 
 extern "C" bool ops_scale(float* x, uint64_t n, float s, void* stream) {
-  if (!n) return false;
+  if (!x || !n) return false;
   scale_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, s);
+  return ok();
+}
+
+extern "C" bool ops_softcap(float* x, uint64_t n, float cap, void* stream) {
+  if (!x || !n || !(cap > 0.0f)) return false;
+  softcap_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, cap);
   return ok();
 }
 
@@ -1838,8 +1849,8 @@ extern "C" uint64_t ops_sample_scratch(uint32_t rows) {
 
 extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t* out,
                            void* stream) {
-  if (!x || !out || !n || n >= (uint32_t) INT32_MAX || !(temperature > 0) || !(top_p > 0 && top_p <= 1) ||
-      !(u >= 0 && u < 1))
+  if (!x || !out || !n || n >= (uint32_t) INT32_MAX || !(temperature > 0) || !std::isfinite(temperature) ||
+      !(top_p > 0 && top_p <= 1) || !(u >= 0 && u < 1))
     return false;
   sample_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, temperature, top_p, top_k, u, out);
   return ok();
@@ -1849,7 +1860,7 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
                                  float top_p, uint32_t top_k, const float* u, int32_t* out, void* scratch,
                                  void* stream) {
   if (!x || !out || !u || !scratch || !n || n >= (uint32_t) INT32_MAX || !rows || stride < n || !(temperature > 0) ||
-      !(top_p > 0 && top_p <= 1))
+      !std::isfinite(temperature) || !(top_p > 0 && top_p <= 1))
     return false;
   for (uint32_t r = 0; r < rows; r++)
     if (!(u[r] >= 0.0f && u[r] < 1.0f)) return false;

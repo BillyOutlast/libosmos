@@ -1,8 +1,8 @@
-/* DFlash2's drafter for any target (dflash_core.h): z-lab/dflash's DFlash2DraftModel - the context's taps through fc
-   and a norm into each layer's keys and values; a block (the anchor and masks, the target's embedding) through its
-   layers (a dynamic convolution before and after the attention and the MLP), a norm, the target's output head, the
-   candidate selector's greedy path. the target's calls through its DfHost (q4x's, LFM3's: each its own matrices'
-   path and stream) */
+/* DFlash2's drafter for any target (osmos/dflash/dflash_core.h): z-lab/dflash's DFlash2DraftModel - the context's
+   taps through fc and a norm into each layer's keys and values; a block (the anchor and masks, the target's embedding)
+   through its layers (a dynamic convolution before and after the attention and the MLP), a norm, the target's output
+   head, the candidate selector's greedy path. the target's calls through its DfHost (q4x's, Ink2's, LFM3's: each its
+   own matrices' path and stream) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,12 +10,12 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include "osmos/dflash/dflash_core.h"
+#include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
-#include "osmos/run/gpu.h"
-#include "dflash_core.h"
 #include "osmos/run/draft.h"
-#include "osmos/err.h"
+#include "osmos/run/gpu.h"
 
 #define F sizeof(float)
 
@@ -162,13 +162,13 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
     h->seen(h->ctx, d->hn, (uint64_t)B * D);
   ok = ok && h->head(h->ctx, d->hn + D, D, n, d->logits);
   if (ok && g->softcap > 0.0f && !g->softcap_after)
-    ok = q4x_df_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
+    ok = ops_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
   ok = ok && q4x_df_topk(d->logits, n, V, K, d->val, d->idx, s) &&
        h->mat(h->ctx, df->sel_proj, R, D, d->hn + D, D, n, d->hp, R) &&
-       q4x_df_select(d->val, d->idx, n, K, d->hp, R, h->dev(h->ctx, df->sel_pred), h->dev(h->ctx, df->sel_succ), y,
-                     g->softcap_after ? g->softcap : 0.0f, d->path, s);
+       q4x_df_select(d->val, d->idx, n, K, d->hp, R, h->dev(h->ctx, df->sel_pred), h->dev(h->ctx, df->sel_succ),
+                     (uint32_t)g->n_vocab, y, g->softcap_after ? g->softcap : 0.0f, d->path, s);
   if (ok && g->softcap > 0.0f && g->softcap_after)
-    ok = q4x_df_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
+    ok = ops_softcap(d->logits, (uint64_t)n * V, g->softcap, s);
   ok = ok && q4x_top_fast(d->logits, V, n, V, d->top_id, d->top_p, d->top_part, s) &&
        hipMemcpyAsync(d->pin_path, d->path, n * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_idx, d->idx, n * K * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
@@ -187,6 +187,8 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
   {
     const int32_t *ids = d->pin_idx + (uint64_t)kept * K;
     const float *val = d->pin_val + (uint64_t)kept * K;
+    if (d->pin_path[kept] < 0)
+      return osmos_fail(err, "the selector's pick not one of its candidates"), -1;
     uint32_t c = 0;
     while (c < K && ids[c] != d->pin_path[kept])
       c++;

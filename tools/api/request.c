@@ -22,7 +22,11 @@ bool request_tools(const Json *body, Json **out, char err[OSMOS_ERR])
 {
   *out = NULL;
   const Json *tools = json_get(body, "tools");
-  if (!tools || tools->type != JSON_ARRAY || !tools->n)
+  if (!tools || tools->type == JSON_NULL)
+    return true;
+  if (tools->type != JSON_ARRAY)
+    return osmos_fail(err, "tools: an array");
+  if (!tools->n)
     return true;
   JsonBuf b = {0};
   json_puts(&b, "[");
@@ -54,13 +58,13 @@ bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR])
   if (!rf || rf->type == JSON_NULL || (type && !strcmp(type, "text")))
     return true;
   if (type && !strcmp(type, "json_object"))
-    return json_puts(out, "{\"type\": \"object\"}"), true;
+    return json_puts(out, "{\"type\": \"object\"}"), !out->oom || osmos_fail(err, "out of memory");
   const Json *schema = type && !strcmp(type, "json_schema") ? json_get(json_get(rf, "json_schema"), "schema") : NULL;
   if (!schema || schema->type != JSON_OBJECT)
     return osmos_fail(err, "%s", type && !strcmp(type, "json_schema") ? "response_format: json_schema needs its schema (an "
                                                                     "object)"
                                                                   : "response_format: text, json_object or json_schema");
-  return json_dump(out, schema), true;
+  return json_dump(out, schema), !out->oom || osmos_fail(err, "out of memory");
 }
 
 void request_free(Request *r)

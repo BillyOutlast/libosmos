@@ -94,7 +94,7 @@ int http_read(Http *h, char err[OSMOS_ERR])
   if (sscanf(head, "%7s %255s %15s", h->method, h->path, version) != 3 || strncmp(version, "HTTP/1.", 7))
     return free(head), osmos_fail(err, "not an HTTP/1.x request line"), 400;
   size_t length = 0;
-  bool has_length = false, cont = false;
+  bool has_length = false, has_origin = false, cont = false;
   for (char *l = strstr(head, "\r\n") + 2; l < end; l = strstr(l, "\r\n") + 2)
   {
     if (!strncasecmp(l, "Content-Length:", 15))
@@ -112,7 +112,11 @@ int http_read(Http *h, char err[OSMOS_ERR])
       length = (size_t)v, has_length = true;
     }
     else if (!strncasecmp(l, "Origin:", 7))
-    { /* its value, spaces around it dropped; one longer than the buffer kept as unmatchable (refused: a browser's) */
+    { /* its value, spaces around it dropped; one longer than the buffer kept as unmatchable (refused: a browser's);
+         two refused (never let a second Origin shadow the first) */
+      if (has_origin)
+        return free(head), osmos_fail(err, "two Origin headers"), 400;
+      has_origin = true;
       const char *v = l + 7, *e = strstr(l, "\r\n");
       while (v < e && (*v == ' ' || *v == '\t'))
         v++;

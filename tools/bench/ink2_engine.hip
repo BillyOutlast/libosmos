@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include "bench_common.h"
+
 extern "C" {
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
@@ -189,12 +191,8 @@ int main(int argc, char** argv) {
     }
     for (uint32_t r = 0; r < n && at + r + 1 < T; r++) {
       const float* x = &lg[(size_t) r * V];
-      int32_t top = 0;
-      for (uint32_t v = 1; v < V; v++) top = x[v] > x[top] ? (int32_t) v : top;
-      double sum = 0;
-      for (uint32_t v = 0; v < V; v++) sum += std::exp((double) x[v] - x[top]);
-      const double lse = x[top] + std::log(sum);
-      for (uint32_t v = 0; v < V; v++) lp[v] = (double) x[v] - lse;
+      const int32_t top = bench_log_softmax(x, V, lp.data());
+      CHECK(top >= 0);
       if (dump) {  // the row's logits' FNV-1a 64: two splits' dumps the same bytes when their rows are the same bits
         uint64_t h = 1469598103934665603ull;
         const uint8_t* b = (const uint8_t*) x;
@@ -203,14 +201,8 @@ int main(int argc, char** argv) {
       }
       if (!ref) continue;
       CHECK(std::fread(rl.data(), 4, V, ref) == V);
-      double kl = 0;
       int32_t rt = 0;
-      for (uint32_t v = 0; v < V; v++) {
-        rt = rl[v] > rl[rt] ? (int32_t) v : rt;
-        const double p = std::exp((double) rl[v]);
-        if (p > 0) kl += p * ((double) rl[v] - lp[v]);
-      }
-      kl = kl > 0 ? kl : 0;
+      const double kl = bench_kl_row(rl.data(), lp.data(), V, &rt);
       bool eq = true;  // the reference's row bit for bit: its log-probabilities from the same logits
       for (uint32_t v = 0; eq && v < V; v++) eq = (float) lp[v] == rl[v];
       same += eq;

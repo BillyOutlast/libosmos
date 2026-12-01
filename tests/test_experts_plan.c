@@ -155,6 +155,27 @@ int main(void)
     free(u), free(order), free(warm);
   }
   printf("  %d plans: 0.12.3's room, stream and warm set (every unit warm: 3 units); DeepSeek's stream rule\n", checked);
+  {
+    /* experts_order: round-robin (picks NULL), per-layer ranked (DS4), global ranked (Ink2), ties to lower id */
+    const uint64_t pk[6] = {10, 50, 50, /* layer 0: e1==e2==50, e0==10 */
+                            30, 5, 90}; /* layer 1: e2==90, e0==30, e1==5 */
+    uint32_t *rr = experts_order(2, 3, NULL, false);
+    const uint32_t want_rr[6] = {0, 3, 1, 4, 2, 5};
+    assert(rr && memcmp(rr, want_rr, sizeof want_rr) == 0);
+    uint32_t *pl = experts_order(2, 3, pk, true);
+    /* layer 0 rank: [1, 2, 0]; layer 1 rank: [2, 0, 1] -> interleaved: (0,1)=1, (1,2)=5, (0,2)=2, (1,0)=3, (0,0)=0, (1,1)=4 */
+    const uint32_t want_pl[6] = {1, 5, 2, 3, 0, 4};
+    assert(pl && memcmp(pl, want_pl, sizeof want_pl) == 0);
+    uint32_t *gl = experts_order(2, 3, pk, false);
+    /* global descending: u5(90), u1(50), u2(50), u3(30), u0(10), u4(5) */
+    const uint32_t want_gl[6] = {5, 1, 2, 3, 0, 4};
+    assert(gl && memcmp(gl, want_gl, sizeof want_gl) == 0);
+    assert(!experts_order(0, 3, NULL, false) && !experts_order(2, 0, pk, true));
+    char src[4] = "abc", dst[4] = {0};
+    assert(experts_host_copy(dst, src, 4, NULL) && memcmp(dst, src, 4) == 0);
+    free(rr), free(pl), free(gl);
+    printf("  experts_order (round-robin, per-layer, global, ties) & experts_host_copy ok\n");
+  }
   printf("[test_experts_plan] ok\n");
   return 0;
 }

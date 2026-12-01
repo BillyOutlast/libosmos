@@ -39,25 +39,7 @@ static void on_read(uint32_t unit, bool ok, void *arg)
   pthread_mutex_unlock(&r->mu);
 }
 
-typedef struct FdSize
-{
-  int fd;
-  uint64_t size;
-} FdSize;
-
-static bool fd_size(int fd, FdSize *cache, size_t *n_cache, size_t cap, uint64_t *out)
-{
-  for (size_t i = 0; i < *n_cache; i++)
-    if (cache[i].fd == fd)
-      return *out = cache[i].size, true;
-  struct stat st;
-  if (fstat(fd, &st) != 0 || st.st_size < 0)
-    return false;
-  if (*n_cache < cap)
-    cache[(*n_cache)++] = (FdSize){fd, (uint64_t)st.st_size};
-  *out = (uint64_t)st.st_size;
-  return true;
-}
+#include "fd_size.h"
 
 static bool check(const PoolUnit *u, size_t i, uint64_t *size, FdSize *cache, size_t *n_cache, size_t cap, char *err)
 {

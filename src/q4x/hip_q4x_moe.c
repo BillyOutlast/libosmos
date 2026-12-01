@@ -23,15 +23,8 @@ static bool experts(const GgufTensor *t, const void **ptr, const int32_t *cnt, c
                     const Q4xExpertBounds *bd, uint32_t n, uint32_t rows, uint32_t cols, const uint32_t *xo, float *y,
                     const uint32_t *yo)
 {
-  bool ok = true;
-  for (int r = 0; ok && r < Q4X_TILE_RUNS; r++)
-    if (bd->count[r] && (r == 0 || n > (uint32_t)MM_TILE << (r - 1)))
-    {
-      const uint32_t at = bd->first[r];
-      ok = mm_group(TY(t), ptr + at, cnt + at, bd->count[r], MM_TILE << r, rows, cols, b->xe16, xo + at, cols, y,
-                    yo + at, rows, NULL);
-    }
-  return ok;
+  return mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo, y, yo,
+                            NULL);
 }
 
 /* a streamed layer's tables on the host, q4x_expert_tiles' layout (its bounds' runs: an entry a part of at most 128

@@ -65,18 +65,13 @@ __global__ void loop_ctrl_kernel(const float* x, const float* m, const float* ga
 }
 
 struct LoopCtrlParts {
-  Ink2LoopCtrlPart p[INK2_LOOP_CTRL_PARTS];
+  OpsCtrl p[INK2_LOOP_CTRL_PARTS];
 };
 __global__ void loop_ctrl_many_kernel(LoopCtrlParts ps, uint64_t n) {  // part blockIdx.y: loop_ctrl_kernel's expression
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= n) return;
-  const Ink2LoopCtrlPart& p = ps.p[blockIdx.y];
+  const OpsCtrl& p = ps.p[blockIdx.y];
   p.out[i] = (p.x[i] - tanhf(p.forget[i]) * p.x[i]) + tanhf(p.gain[i]) * p.m[i];
-}
-
-__global__ void softcap_kernel(float* x, uint64_t n, float cap) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
 
 __device__ inline float swiglu_of(float gv, float uv, float gcap, float ucap) {
@@ -697,21 +692,15 @@ extern "C" bool ink2_loop_ctrl(const float* x, const float* m, const float* gain
   return ok();
 }
 
-extern "C" bool ink2_loop_ctrl_many(const Ink2LoopCtrlPart* parts, uint32_t count, uint64_t n, void* stream) {
+extern "C" bool ink2_loop_ctrl_many(const OpsCtrl* parts, uint32_t count, uint64_t n, void* stream) {
   if (!parts || !count || count > INK2_LOOP_CTRL_PARTS || !n) return false;
   LoopCtrlParts ps = {};
   for (uint32_t c = 0; c < count; c++) {
-    const Ink2LoopCtrlPart& p = parts[c];
+    const OpsCtrl& p = parts[c];
     if (!p.x || !p.m || !p.gain || !p.forget || !p.out) return false;
     ps.p[c] = p;
   }
   loop_ctrl_many_kernel<<<dim3(grid(n), count), kThreads, 0, st(stream)>>>(ps, n);
-  return ok();
-}
-
-extern "C" bool ink2_softcap(float* x, uint64_t n, float cap, void* stream) {
-  if (!x || !n || !(cap > 0)) return false;
-  softcap_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, cap);
   return ok();
 }
 
@@ -864,20 +853,9 @@ extern "C" bool ink2_attn_res(const float* query, uint32_t queries, const float*
   return ok();
 }
 
-__global__ void ink2_scale_kernel(float* x, uint64_t n, float s) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  if (i < n) x[i] *= s;
-}
-
 __global__ void ink2_axpy_kernel(float* y, const float* x, uint64_t n, float a) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i < n) y[i] += a * x[i];
-}
-
-extern "C" bool ink2_scale(float* x, uint64_t n, float s, void* stream) {
-  if (!x || !n) return false;
-  ink2_scale_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, s);
-  return ok();
 }
 
 extern "C" bool ink2_axpy(float* y, const float* x, uint64_t n, float a, void* stream) {

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "gguf_meta.h"
+#include "osmos/model/qtype.h"
 #include "osmos/err.h"
 
 bool meta_fail(GgufMeta *m, const char *key, const char *why) { return osmos_fail(m->err, "%s: %s", key, why); }
@@ -176,5 +177,26 @@ bool meta_flags(GgufMeta *m, const char *key, size_t n, bool *out)
     return meta_fail(m, kv->key, "not one a layer");
   for (size_t i = 0; i < n; i++)
     out[i] = ((const uint8_t *)kv->v.items)[i] != 0;
+  return true;
+}
+
+bool gguf_check_tensor(const GgufTensor *t, const char *name, const uint64_t *want_dims, int n_dims, int min_dim_idx,
+                       const char *min_dim_err, uint32_t path, uint64_t types_mask, char *err)
+{
+  if (t->n_dims != (uint32_t)n_dims)
+    return osmos_fail(err, "%s: %s", name, "of another number of dims");
+  uint64_t values = 1;
+  for (int i = 0; i < n_dims; i++)
+  {
+    const bool bad = i == min_dim_idx ? t->dims[i] < want_dims[i] : t->dims[i] != want_dims[i];
+    if (bad)
+      return osmos_fail(err, "%s: %s", name, i == min_dim_idx && min_dim_err ? min_dim_err : "of another shape");
+    values *= t->dims[i];
+  }
+  const uint32_t paths = qtype_paths(t->type);
+  if (path == 0 ? !(t->type < 64 && (types_mask >> t->type & 1ull)) : (paths & path) != path)
+    return osmos_fail(err, "%s: %s", name, "a type its reader does not take");
+  if (t->bytes != gguf_bytes(t->type, values))
+    return osmos_fail(err, "%s: %s", name, "its bytes not its type's for its shape");
   return true;
 }

@@ -61,6 +61,38 @@ bool mm_x16_heads(const float *x, uint32_t xs, uint32_t n, uint32_t heads, uint3
 bool mm_group(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
               uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts, float *y, const uint32_t *yoff,
               uint32_t ys, void *stream);
+/* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
+static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
+                                 uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
+                                 float *y, const uint32_t *yo, uint32_t ys, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group(type, w + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a, cols, y, yo + a, ys,
+                  stream);
+  }
+  return ok;
+}
+/* one role's experts over fixed power-of-two tile runs (q4x_expert_tiles' Q4X_TILE_RUNS): one mm_group per non-empty run */
+static inline bool mm_group_tile_runs(uint32_t type, const void *const *ptr, const int32_t *cnt, const uint32_t *first,
+                                      const uint32_t *count, uint32_t n_runs, uint32_t limit, uint32_t rows,
+                                      uint32_t cols, const void *x16, const uint32_t *xo, float *y, const uint32_t *yo,
+                                      void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo + at, cols, y,
+                    yo + at, rows, stream);
+    }
+  return ok;
+}
 
 #ifdef __cplusplus
 extern "C" {

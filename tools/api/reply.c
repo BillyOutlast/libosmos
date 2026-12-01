@@ -85,6 +85,13 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     }
   }
   const size_t from = *seen, to = r->n;
+  if (s->gone) /* draining after client disconnect or OOM: wait for r->done without allocating or decoding */
+  {
+    const bool done = r->done;
+    pthread_mutex_unlock(&r->mu);
+    *seen = to;
+    return !done;
+  }
   int32_t *tok = to > from ? malloc((to - from) * sizeof *tok) : NULL;
   if (tok)
     memcpy(tok, r->tok + from, (to - from) * sizeof *tok);

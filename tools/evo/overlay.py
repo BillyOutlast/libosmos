@@ -18,28 +18,8 @@ for name, (p, dims, ty, off, nb) in T.items():
     m = re.fullmatch(r'blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight', name)
     if m and int(m[1]) in layers and m[2] in kinds:
         keep.append((name, p, dims, ty, off, nb))
-s = A.s
-kv = [s("general.alignment") + struct.pack("<II", 4, 32)]
-hd = b"GGUF" + struct.pack("<IQQ", 3, len(keep), len(kv)) + b"".join(kv)
-info_len = sum(len(s(n)) + 4 + 8 * len(d) + 12 for n, _, d, _, _, _ in keep)
-data0 = (len(hd) + info_len + 31) // 32 * 32
-rel, cur = [], 0
-for n, p, d, t, off, nb in keep:
-    r = (cur + 31) // 32 * 32
-    r += ((off - data0) % A.BLOCK - r) % A.BLOCK
-    rel.append(r)
-    cur = r + nb
-info = b"".join(s(n) + struct.pack("<I", len(d)) + struct.pack(f"<{len(d)}Q", *d) + struct.pack("<IQ", t, r)
-                for (n, _, d, t, _, _), r in zip(keep, rel))
-head = hd + info + b"\0" * (data0 - len(hd) - len(info))
-cloned = 0
-with open(out + ".part", "wb") as w:
-    w.write(head)
-    w.truncate(data0 + cur)
-    w.flush()
-    fds = {}
-    for (n, p, d, t, off, nb), r in zip(keep, rel):
-        fds.setdefault(p, os.open(p, os.O_RDONLY))
-        cloned += A.clone_or_copy(fds[p], off, w.fileno(), data0 + r, nb)
+kv = [A.s("general.alignment") + struct.pack("<II", 4, 32)]
+entries = [(n, d, t, p, off, nb) for n, p, d, t, off, nb in keep]
+total, cloned = A.write_cloned_gguf(out + ".part", 3, len(kv), b"".join(kv), 32, entries)
 os.rename(out + ".part", out)
-print(f"{out}: {len(keep)} tensors, layers {spec}, {sum(x[5] for x in keep) / 1e9:.1f} GB ({cloned / 1e9:.1f} cloned)")
+print(f"{out}: {len(keep)} tensors, layers {spec}, {total / 1e9:.1f} GB ({cloned / 1e9:.1f} cloned)")

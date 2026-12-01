@@ -60,7 +60,18 @@ int main(void)
   printf("  two tensors and the metadata: names, ggml's dims, types, offsets past the header\n");
   printf("  refused:\n");
   assert(!st_create("/nonexistent/x.safetensors", err) && strstr(err, "cannot open"));
-  g = st_create(file("empty.safetensors", "{}", 0), err); /* (no tensors: a file, read) */
+  assert(!st_create("/nonexistent/x.safetensors", NULL)); /* NULL err allowed (osmos/err.h) */
+  { /* file shorter than the 8-byte header length: refused without uint64 underflow */
+    char shortp[512];
+    snprintf(shortp, sizeof shortp, "%s/short.safetensors", dir);
+    FILE *sf = fopen(shortp, "wb");
+    assert(sf && fwrite("abc", 1, 3, sf) == 3 && !fclose(sf));
+    err[0] = 0;
+    assert(!st_create(shortp, err) && strstr(err, "shorter"));
+    assert(!st_create(shortp, NULL));
+    remove(shortp);
+  }
+  g = st_create(file("empty.safetensors", "{}", 0), NULL); /* (no tensors, NULL err) */
   assert(g && g->n_tensors == 0);
   gguf_destroy(g);
   remove(file("empty.safetensors", "{}", 0));

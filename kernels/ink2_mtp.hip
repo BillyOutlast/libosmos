@@ -71,71 +71,8 @@ __global__ void kv_put_kernel(_Float16* ring, uint32_t ring_rows, const float* x
   ring[(uint64_t) ((uint32_t) (pos0 + (int32_t) t) % ring_rows) * row + c] = (_Float16) x[i];
 }
 
-// [state | markov_w1[prev]]: the Markov step's own input (prev on the device: the last step's pick, or the anchor)
-__global__ void markov_in_kernel(const float* state, const uint16_t* w1, const int32_t* prev, uint32_t rank, float* vec) {
-  const uint32_t i = threadIdx.x + blockIdx.x * kThreads;
-  if (i >= 2 * rank) return;
-  if (i < rank) {
-    vec[i] = state[i];
-  } else {
-    const uint32_t b = (uint32_t) w1[(uint64_t) (*prev) * rank + (i - rank)] << 16;
-    float f;
-    __builtin_memcpy(&f, &b, 4);
-    vec[i] = f;
-  }
-}
-
-// the GRU-like step: g, c, o from the step's two projections and the bias; state <- g state + (1 - g) tanh(c)
-__global__ void markov_gru_kernel(const float* p, const float* inv, const float* bias, uint32_t rank, float* state,
-                                  float* latent) {
-  const uint32_t i = threadIdx.x + blockIdx.x * kThreads;
-  if (i >= rank) return;
-  const float g = sigmoid(p[i] + inv[i] + bias[i]);
-  const float c = p[rank + i] + inv[rank + i] + bias[rank + i], o = p[2 * rank + i] + inv[2 * rank + i] + bias[2 * rank + i];
-  state[i] = g * state[i] + (1.0f - g) * tanhf(c);
-  latent[i] = tanhf(o);
-}
-
-// a block's slice of the step's logits (cap tanh((base + corr + fold_b) / cap)): its greatest (the lowest id among
-// equals), and the sum of exp(x - that) - each thread's running (its max, its sum rescaled as the max grows), then the
-// block's - into part[block] = {max, id's bits, sum}
-__global__ void pick_part_kernel(const float* base, const float* corr, const float* fold_b, float cap, uint32_t n,
-                                 float* part) {
-  __shared__ float lds[kThreads];
-  __shared__ int ldi[kThreads];
-  const uint32_t per = (n + gridDim.x - 1) / gridDim.x, lo = blockIdx.x * per, hi = lo + per < n ? lo + per : n;
-  float m = -INFINITY, sum = 0.0f;
-  int id = INT_MAX;
-  for (uint32_t i = lo + threadIdx.x; i < hi; i += kThreads) {
-    const float x = cap * tanhf((base[i] + corr[i] + fold_b[i]) / cap);
-    if (x > m)
-      sum = sum * expf(m - x) + 1.0f, m = x, id = (int) i;
-    else
-      sum += expf(x - m);
-  }
-  float bm = m;
-  const int bid = block_argmax<kThreads>(&bm, id, lds, ldi);
-  sum = block_sum<kThreads>(m == -INFINITY ? 0.0f : sum * expf(m - bm), lds);
-  if (!threadIdx.x) {
-    part[3 * blockIdx.x] = bm, part[3 * blockIdx.x + 2] = sum;
-    __builtin_memcpy(&part[3 * blockIdx.x + 1], &bid, 4);
-  }
-}
-
 // the blocks' parts merged: the greatest (the lowest id among equals) and its probability, 1 / sum exp(x - max)
 constexpr uint32_t kPickBlocks = 80;  // gfx1151's 40 CUs, two blocks each: every CU's bandwidth on the logits
-__global__ void pick_merge_kernel(const float* part, uint32_t blocks, int32_t* id, float* p) {
-  __shared__ float lds[kThreads];
-  __shared__ int ldi[kThreads];
-  const uint32_t b = threadIdx.x;
-  float m = b < blocks ? part[3 * b] : -INFINITY, s = b < blocks ? part[3 * b + 2] : 0.0f;
-  int i = INT_MAX;
-  if (b < blocks) __builtin_memcpy(&i, &part[3 * b + 1], 4);
-  float bm = m;
-  const int best = block_argmax<kThreads>(&bm, i, lds, ldi);
-  const float sum = block_sum<kThreads>(m == -INFINITY ? 0.0f : s * expf(m - bm), lds);
-  if (!threadIdx.x) *id = best, *p = 1.0f / sum;
-}
 static_assert(kPickBlocks <= kThreads, "a merge thread a block");
 
 // an output row's block of 32 (row c, values r0 .. r0 + 31 of in's column c) as ggml's Q8_0 reference quantizes it:
@@ -150,6 +87,7 @@ __global__ void transpose_q8_0_kernel(const float* in, uint32_t rows, uint32_t c
   __builtin_memcpy(b, &dh, 2);
 }
 
+// [state | markov_w1[prev]]: the Markov step's own input (prev on the device: the last step's pick, or the anchor)
 __global__ void markov_in_many_kernel(const float* state, const uint16_t* w1, const int32_t* prev, uint32_t prev_stride,
                                       uint32_t rank, float* vec) {
   const uint32_t lane = blockIdx.y, i = threadIdx.x + blockIdx.x * kThreads;
@@ -166,6 +104,7 @@ __global__ void markov_in_many_kernel(const float* state, const uint16_t* w1, co
   }
 }
 
+// the GRU-like step: g, c, o from the step's two projections and the bias; state <- g state + (1 - g) tanh(c)
 __global__ void markov_gru_many_kernel(const float* p, const float* inv, uint32_t inv_stride, const float* bias,
                                        uint32_t rank, float* state, float* latent) {
   const uint32_t lane = blockIdx.y, i = threadIdx.x + blockIdx.x * kThreads;
@@ -180,6 +119,9 @@ __global__ void markov_gru_many_kernel(const float* p, const float* inv, uint32_
   latent[(uint64_t) lane * rank + i] = tanhf(o);
 }
 
+// a block's slice of the step's logits (cap tanh((base + corr + fold_b) / cap)): its greatest (the lowest id among
+// equals), and the sum of exp(x - that) - each thread's running (its max, its sum rescaled as the max grows), then the
+// block's - into part[lane][block] = {max, id's bits, sum}
 __global__ void pick_part_many_kernel(const float* base, uint32_t base_stride, const float* corr, uint32_t corr_stride,
                                       const float* fold_b, float cap, uint32_t n, float* part) {
   __shared__ float lds[kThreads];
@@ -270,44 +212,32 @@ extern "C" bool ink2_mtp_kv_put(uint16_t* ring, uint32_t ring_rows, const float*
   return ok();
 }
 
-extern "C" bool ink2_mtp_markov_in(const float* state, const uint16_t* w1, const int32_t* prev, uint32_t rank, float* vec,
-                                   void* stream) {
-  markov_in_kernel<<<grid(2 * rank), kThreads, 0, st(stream)>>>(state, w1, prev, rank, vec);
-  return ok();
-}
-
 extern "C" bool ink2_mtp_markov_in_many(const float* state, const uint16_t* w1, const int32_t* prev,
                                         uint32_t prev_stride, uint32_t lanes, uint32_t rank, float* vec, void* stream) {
   if (!state || !w1 || !prev || !lanes || !rank || !vec) return false;
-  if (lanes == 1) return ink2_mtp_markov_in(state, w1, prev, rank, vec, stream);
   markov_in_many_kernel<<<dim3(grid(2 * rank), lanes), kThreads, 0, st(stream)>>>(state, w1, prev, prev_stride, rank, vec);
   return ok();
 }
 
-extern "C" bool ink2_mtp_markov_gru(const float* p, const float* inv, const float* bias, uint32_t rank, float* state,
-                                    float* latent, void* stream) {
-  markov_gru_kernel<<<grid(rank), kThreads, 0, st(stream)>>>(p, inv, bias, rank, state, latent);
-  return ok();
+extern "C" bool ink2_mtp_markov_in(const float* state, const uint16_t* w1, const int32_t* prev, uint32_t rank, float* vec,
+                                   void* stream) {
+  return ink2_mtp_markov_in_many(state, w1, prev, 0, 1, rank, vec, stream);
 }
 
 extern "C" bool ink2_mtp_markov_gru_many(const float* p, const float* inv, uint32_t inv_stride, const float* bias,
                                          uint32_t lanes, uint32_t rank, float* state, float* latent, void* stream) {
   if (!p || !inv || !bias || !lanes || !rank || !state || !latent || inv_stride < 3 * rank) return false;
-  if (lanes == 1) return ink2_mtp_markov_gru(p, inv, bias, rank, state, latent, stream);
   markov_gru_many_kernel<<<dim3(grid(rank), lanes), kThreads, 0, st(stream)>>>(p, inv, inv_stride, bias, rank, state,
                                                                                latent);
   return ok();
 }
 
-extern "C" uint64_t ink2_mtp_pick_scratch(void) { return 3ull * kPickBlocks * sizeof(float); }
-
-extern "C" bool ink2_mtp_markov_pick(const float* base, const float* corr, const float* fold_b, float cap, uint32_t n,
-                                     float* scratch, int32_t* id, float* p, void* stream) {
-  if (!base || !corr || !fold_b || !scratch || !id || !p || !n || n > (uint32_t) INT_MAX || !(cap > 0)) return false;
-  pick_part_kernel<<<kPickBlocks, kThreads, 0, st(stream)>>>(base, corr, fold_b, cap, n, scratch);
-  pick_merge_kernel<<<1, kThreads, 0, st(stream)>>>(scratch, kPickBlocks, id, p);
-  return ok();
+extern "C" bool ink2_mtp_markov_gru(const float* p, const float* inv, const float* bias, uint32_t rank, float* state,
+                                    float* latent, void* stream) {
+  return ink2_mtp_markov_gru_many(p, inv, 3 * rank, bias, 1, rank, state, latent, stream);
 }
+
+extern "C" uint64_t ink2_mtp_pick_scratch(void) { return 3ull * kPickBlocks * sizeof(float); }
 
 extern "C" bool ink2_mtp_markov_pick_many(const float* base, uint32_t base_stride, const float* corr,
                                           uint32_t corr_stride, const float* fold_b, float cap, uint32_t n,
@@ -316,12 +246,16 @@ extern "C" bool ink2_mtp_markov_pick_many(const float* base, uint32_t base_strid
   if (!base || !corr || !fold_b || !scratch || !id || !p || !n || n > (uint32_t) INT_MAX || !(cap > 0) || !lanes ||
       base_stride < n || corr_stride < n)
     return false;
-  if (lanes == 1) return ink2_mtp_markov_pick(base, corr, fold_b, cap, n, scratch, id, p, stream);
   pick_part_many_kernel<<<dim3(kPickBlocks, lanes), kThreads, 0, st(stream)>>>(base, base_stride, corr, corr_stride,
                                                                                fold_b, cap, n, scratch);
   if (!ok()) return false;
   pick_merge_many_kernel<<<lanes, kThreads, 0, st(stream)>>>(scratch, kPickBlocks, id, id_stride, p, p_stride);
   return ok();
+}
+
+extern "C" bool ink2_mtp_markov_pick(const float* base, const float* corr, const float* fold_b, float cap, uint32_t n,
+                                     float* scratch, int32_t* id, float* p, void* stream) {
+  return ink2_mtp_markov_pick_many(base, n, corr, n, fold_b, cap, n, 1, scratch, id, 0, p, 0, stream);
 }
 
 extern "C" bool ink2_transpose_q8_0(const float* in, uint32_t rows, uint32_t cols, void* out, void* stream) {

@@ -216,7 +216,7 @@ int main() {
   {  // the logits' softcap, in place
     Ref x = in("softcap", "x");
     float* d = dev_from(x.v);
-    CHECK(ink2_softcap(d, x.v.size(), 30.0f, nullptr));
+    CHECK(ops_softcap(d, x.v.size(), 30.0f, nullptr));
     held("softcap (30 tanh(x / 30))", host_of(d, x.v.size()), in("softcap", "out"), 1.0, kExactRel);
     hipFree(d);
   }
@@ -713,13 +713,13 @@ int main() {
   {  // the loop's controls in one launch (a decode's q, k and v): each part ink2_loop_ctrl's bits; out may be x
     const uint64_t n = 3 * 2304 + 5;  // a token's rows and a few past a block
     std::vector<float*> dx, dm, dg, df, d1, dn;
-    Ink2LoopCtrlPart parts[INK2_LOOP_CTRL_PARTS];
+    OpsCtrl parts[INK2_LOOP_CTRL_PARTS];
     for (uint32_t c = 0; c < 3; c++) {
       dx.push_back(dev_from(normals(n, 11 + c, 1.0f))), dm.push_back(dev_from(normals(n, 21 + c, 1.0f)));
       dg.push_back(dev_from(normals(n, 31 + c, 2.0f))), df.push_back(dev_from(normals(n, 41 + c, 2.0f)));
       d1.push_back(dev_alloc<float>(n)), dn.push_back(dev_alloc<float>(n));
       CHECK(ink2_loop_ctrl(dx[c], dm[c], dg[c], df[c], n, d1[c], nullptr));
-      parts[c] = Ink2LoopCtrlPart{dx[c], dm[c], dg[c], df[c], dn[c]};
+      parts[c] = OpsCtrl{dx[c], dm[c], dg[c], df[c], dn[c]};
     }
     CHECK(ink2_loop_ctrl_many(parts, 3, n, nullptr));
     for (uint32_t c = 0; c < 3; c++) CHECK(same_bits(host_of(d1[c], n), host_of(dn[c], n)));

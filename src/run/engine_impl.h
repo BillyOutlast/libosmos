@@ -101,6 +101,7 @@ bool osmos_runs_consecutive(OsmosSeq *const *seqs, uint32_t n, char err[OSMOS_ER
 uint32_t osmos_runs(OsmosSeq *const *seqs, uint32_t n, uint32_t at, uint32_t first[OSMOS_FAMILY_RUNS],
                     uint32_t len[OSMOS_FAMILY_RUNS], uint32_t *runs);
 bool osmos_gpu_room(uint64_t *bytes);
+uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR]);
 
 extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_q35, osmos_lfm3, osmos_hy4;
 

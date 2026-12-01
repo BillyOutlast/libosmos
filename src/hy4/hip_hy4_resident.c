@@ -56,14 +56,6 @@ static bool not_resident(const GgufTensor *t, void *arg)
   return !resident(w, t) || routed_expert(w, t) || (f->skip_output && t == w->output);
 }
 
-/* a promotion's copy, the stream's slot to the pool's (both pinned host memory the GPU reads in place) */
-static bool copy_host(void *dst, const void *src, uint64_t bytes, void *ctx)
-{
-  (void)ctx;
-  memcpy(dst, src, bytes);
-  return true;
-}
-
 /* the routed experts behind the membrane: the MoE layers' units (expert_units), the warm set an expert of every layer
    at a time, sized to the budget (experts_plan: 0 every one), read in (experts_create); every one resident: their
    addresses' device table for the decode's GPU tables (route_tok) */
@@ -82,7 +74,7 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
   }
   const size_t n = (size_t)ML * E;
   PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *order = malloc(n * sizeof *order);
+  uint32_t *order = experts_order(ML, E, NULL, false);
   bool ok = units && order && (f->xfds = malloc((size_t)m->n_files * sizeof *f->xfds));
   for (int i = 0; ok && i < m->n_files; i++)
     f->xfds[i] = -1;
@@ -90,29 +82,19 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     ok = (f->xfds[i] = open(m->paths[i], O_RDONLY | O_DIRECT)) >= 0;
   ok = (ok && expert_units(t, ML, E, f->xfds, units, n) == n) ||
        osmos_fail(err, "out of memory, a model file not opened O_DIRECT, or the experts not n_experts equal slices");
-  for (size_t u = 0; ok && u < n; u++) /* expert 0 of every layer, then 1, ... */
-    order[u] = (uint32_t)((u % ML) * E + u / ML);
   ExpertsPlan plan;
   char merr[OSMOS_ERR] = "";
   ok = ok && (experts_plan(units, ML, E, order, 0, budget, f->fixed_bytes, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan refused"));
-  ok = ok && (experts_create(f->ledger, units, ML, E, order, &plan, ARENA_GRAIN, HY4_EXPERT_READERS, copy_host, NULL, 0, true,
-                             &f->ex, merr) ||
+  ok = ok && (experts_create(f->ledger, units, ML, E, order, &plan, ARENA_GRAIN, HY4_EXPERT_READERS, experts_host_copy,
+                             NULL, 0, true, &f->ex, merr) ||
               osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused"));
   if (ok)
     f->pinned_bytes = host_slots_bytes(f->ex.slots) + host_slots_bytes(f->ex.stream);
   if (ok && (f->whole = membrane_whole(f->ex.mem)))
   {
-    const void **tab = malloc(n * 3 * sizeof *tab);
-    ok = tab != NULL;
-    for (size_t u = 0; ok && u < n; u++)
-    {
-      const void *dev[POOL_PARTS];
-      ok = membrane_ready(f->ex.mem, (uint32_t)u, dev);
-      for (int k = 0; ok && k < 3; k++)
-        tab[((u / E) * 3 + (size_t)k) * E + u % E] = dev[k];
-    }
-    ok = (ok && hy4_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
+    const void **tab = experts_ready_tab(f->ex.mem, ML, E, 3);
+    ok = (tab && hy4_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
           hipMemcpy(f->exp_tab, tab, n * 3 * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess) ||
          osmos_fail(err, "the experts' address table not made");
     f->h_tab = tab;

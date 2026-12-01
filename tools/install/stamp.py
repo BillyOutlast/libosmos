@@ -6,9 +6,8 @@ is the parse's, and an integer's width is its type's."""
 import hashlib
 import struct
 
-_INT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
-_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-_STRING, _ARRAY = 8, 9
+from gguf_scan import GgufScanError, INT_FMTS, scan_header
+
 _HEAD = 1 << 24          # the most of a header read: unsloth's are ~6 MB with the tokenizer
 _CHUNK = 1 << 24         # a hash's read
 
@@ -19,53 +18,18 @@ class StampError(Exception):
 
 def _fields(path):
     """{'split.no': (offset, fmt), 'split.count': (offset, fmt)} - each value's place and width"""
-    with open(path, "rb") as f:
-        b = f.read(_HEAD)
-    o = 0
-
-    def take(fmt):
-        nonlocal o
-        if o + struct.calcsize(fmt) > len(b):
-            raise StampError(f"{path}: a header longer than this reads, or truncated")
-        v = struct.unpack_from(fmt, b, o)[0]
-        o += struct.calcsize(fmt)
-        return v
-
-    def skip_string():
-        nonlocal o
-        o += take("<Q")
-
-    if b[:4] != b"GGUF":
-        raise StampError(f"{path}: not a GGUF")
-    o = 4
-    if take("<I") != 3:
-        raise StampError(f"{path}: not GGUF version 3")
-    take("<Q")
     found = {}
-    for _ in range(take("<Q")):
-        n = take("<Q")
-        key = b[o:o + n].decode("utf-8", "replace")
-        o += n
-        t = take("<I")
+
+    def on_kv(key, t, off, _buf):
         if key in ("split.no", "split.count"):
-            if t not in _INT:
+            if t not in INT_FMTS:
                 raise StampError(f"{path}: {key} is not an integer")
-            found[key] = (o, _INT[t])
-        if t == _STRING:
-            skip_string()
-        elif t == _ARRAY:
-            it, cnt = take("<I"), take("<Q")
-            if it == _STRING:
-                for _ in range(cnt):
-                    skip_string()
-            elif it in _FIXED:
-                o += _FIXED[it] * cnt
-            else:
-                raise StampError(f"{path}: an array of a type this does not walk")
-        elif t in _FIXED:
-            o += _FIXED[t]
-        else:
-            raise StampError(f"{path}: a value of a type this does not walk")
+            found[key] = (off, INT_FMTS[t])
+
+    try:
+        scan_header(path, max_head=_HEAD, need_tensors=False, on_kv=on_kv)
+    except GgufScanError as e:
+        raise StampError(str(e)) from None
     if set(found) != {"split.no", "split.count"}:
         raise StampError(f"{path}: no split stamp")
     return found
