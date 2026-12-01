@@ -21,6 +21,8 @@ typedef struct Hy4KvRun
   const int32_t *pos;
   void *cache;
   uint32_t n_tok;
+  const int32_t *block_table; /* NULL: contiguous (or sliding ring when slots > 0) */
+  uint32_t page_size;         /* power-of-2 tokens/page when block_table != NULL */
 } Hy4KvRun;
 
 typedef struct Hy4RowsAtRun
@@ -37,6 +39,8 @@ typedef struct Hy4IxPoolRun
   const int32_t *pos;
   float *groups;
   uint32_t n_tok;
+  const int32_t *block_table; /* NULL: contiguous groups */
+  uint32_t page_size;         /* power-of-2 tokens/page (>= pool, pool power-of-2) when block_table != NULL */
 } Hy4IxPoolRun;
 
 typedef struct Hy4IxSelectRun
@@ -46,6 +50,8 @@ typedef struct Hy4IxSelectRun
   int32_t *sel, *n_sel;
   uint32_t n_tok;
   uint32_t max_groups;
+  const int32_t *block_table; /* NULL: contiguous groups */
+  uint32_t page_size;         /* power-of-2 tokens/page (>= pool, pool power-of-2) when block_table != NULL */
 } Hy4IxSelectRun;
 
 uint64_t hy4_hc_scratch(uint32_t n_tok); /* hy4_hc_pre's scratch: floats for n_tok tokens */
@@ -66,6 +72,9 @@ uint64_t hy4_mla_row_bytes(uint32_t latent, uint32_t rope_dim, bool q8); /* a ca
 bool hy4_mla_kv(const float *kva, const float *norm_w, uint32_t latent, uint32_t rope_dim, float eps,
                 const float *freqs, const int32_t *pos, uint32_t n_tok, void *cache, uint32_t slots, bool q8,
                 void *stream);
+bool hy4_mla_kv_paged(const float *kva, const float *norm_w, uint32_t latent, uint32_t rope_dim, float eps,
+                      const float *freqs, const int32_t *pos, uint32_t n_tok, void *cache, const int32_t *block_table,
+                      uint32_t page_size, bool q8, void *stream);
 bool hy4_mla_kv_runs(const Hy4KvRun *runs, uint32_t n_runs, const float *norm_w, uint32_t latent, uint32_t rope_dim,
                      float eps, const float *freqs, uint32_t slots, bool q8, void *stream);
 uint64_t hy4_mla_table_bytes(uint32_t n_tok, uint32_t heads); /* hy4_mla_q's and hy4_mla_out's table: bytes */
@@ -82,6 +91,10 @@ bool hy4_ix_pool(const float *keys, const void *w_value, const void *w_gate, con
 bool hy4_ix_pool_at(const float *keys, uint32_t slots, const void *w_value, const void *w_gate, const float *ape,
                     const float *norm_w, uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps, const float *freqs,
                     const int32_t *pos, uint32_t n_tok, float *groups, void *stream);
+bool hy4_ix_pool_at_paged(const float *keys, uint32_t slots, const void *w_value, const void *w_gate, const float *ape,
+                          const float *norm_w, uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps,
+                          const float *freqs, const int32_t *pos, uint32_t n_tok, float *groups,
+                          const int32_t *block_table, uint32_t page_size, void *stream);
 bool hy4_ix_pool_at_runs(const Hy4IxPoolRun *runs, uint32_t n_runs, uint32_t slots, const void *w_value,
                          const void *w_gate, const float *ape, const float *norm_w, uint32_t dim, uint32_t pool,
                          uint32_t rope_dim, float eps, const float *freqs, void *stream);
@@ -93,6 +106,10 @@ bool hy4_ix_query(float *q, float *w, uint32_t heads, uint32_t dim, uint32_t rop
 bool hy4_ix_select(const float *q, const float *w, const float *groups, uint32_t heads, uint32_t dim, uint32_t pool,
                    uint32_t top, const int32_t *pos, uint32_t n_tok, uint32_t max_groups, float *scores, int32_t *sel,
                    int32_t *n_sel, bool read, void *spread_scratch, void *stream);
+bool hy4_ix_select_paged(const float *q, const float *w, const float *groups, uint32_t heads, uint32_t dim,
+                         uint32_t pool, uint32_t top, const int32_t *pos, uint32_t n_tok, uint32_t max_groups,
+                         float *scores, int32_t *sel, int32_t *n_sel, bool read, void *spread_scratch,
+                         const int32_t *block_table, uint32_t page_size, void *stream);
 bool hy4_ix_select_runs(const Hy4IxSelectRun *runs, uint32_t n_runs, uint32_t heads, uint32_t dim, uint32_t pool,
                         uint32_t top, float *scores, uint64_t score_floats, bool read, void *spread_scratch,
                         void *stream);

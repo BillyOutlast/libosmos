@@ -91,7 +91,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Hy4Options' 0,
      every expert resident) */
   const Hy4Options ho = {steps, o->max_ctx, HY4_LOGIT_ROWS, false, true,
-                         o->budget, ledger, o->drafter, true, o->no_int8}; /* (DFly2 Q8_0: half its reads) */
+                         o->budget, ledger, o->drafter, true, o->no_int8, o->kv_tokens}; /* (DFly2 Q8_0: half its reads) */
   if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
     return e_destroy(e), NULL;
   e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
@@ -135,6 +135,16 @@ static bool s_save_to(const void *s, StateSink sink, void *ctx, char err[OSMOS_E
 static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
   return hy4_seq_load_from(s, bytes, src, ctx, err);
+}
+
+static uint64_t s_mark_bytes(const void *s) { return hy4_seq_mark_bytes(s); }
+static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return hy4_seq_mark_save(s, out, bytes, err);
+}
+static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return hy4_seq_mark_load(s, in, bytes, err);
 }
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -194,7 +204,7 @@ const OsmosFamily osmos_hy4 = {
     e_step,       e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,       s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (hy4_step_read)  */
-    NULL, NULL, NULL, /* no marks: the whole state */
+    s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (sliding + sparse key rings; trims sparse KV pages) */
     NULL, /* (its reads apart always) */
     e_whole,
     NULL,

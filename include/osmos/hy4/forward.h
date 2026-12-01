@@ -40,6 +40,7 @@ typedef struct Hy4Options
   bool dfly_q8;     /* its matrices and the drafts' head Q8_0 (ggml's rounding of the BF16): half the reads */
   bool no_int8;     /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  uint32_t kv_tokens; /* shared sparse-layer KV+groups pool capacity in tokens (0: max_ctx) */
 } Hy4Options;
 
 /* the weights to the GPU (every tensor but the Engram table, read from `fds`' files as the step needs its rows: the
@@ -50,11 +51,17 @@ void hy4_forward_destroy(Hy4Forward *f);
    is resident (decode's tables then the GPU's) */
 uint64_t hy4_forward_bytes(const Hy4Forward *f);
 bool hy4_forward_whole(const Hy4Forward *f);
+uint64_t hy4_forward_kv_bytes(const Hy4Forward *f);
+uint32_t hy4_forward_kv_pages(const Hy4Forward *f);
+uint32_t hy4_forward_kv_used(const Hy4Forward *f);
+bool hy4_forward_kv_full(const Hy4Forward *f);
+void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed);
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR]);
 void hy4_seq_destroy(Hy4Seq *s);
 bool hy4_seq_reset(Hy4Seq *s, char err[OSMOS_ERR]); /* oseq_reset's contract (osmos/run/engine.h) */
 int32_t hy4_seq_position(const Hy4Seq *s);
+uint32_t hy4_seq_pages(const Hy4Seq *s);
 
 /* runs sequences' tokens in one step (seqs[i] the next lens[i] tokens, consecutive; each once): every matrix read once
    for all of them, each sequence's caches, keys, rings and n-grams its own - a token's bits the same however the
@@ -128,5 +135,12 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
 uint64_t hy4_seq_state_bytes(const Hy4Seq *s);
 bool hy4_seq_save_to(const Hy4Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
+
+/* a lightweight mark of the same sequence: only its O(1) sliding rings and sparse key rings (skipping the sparse
+   layers' paged MLA cache and pooled groups, which only grow past pos). hy4_seq_mark_load rewinds to h.pos <= s->pos
+   and trims any physical KV pages past h.pos back to the shared pool */
+uint64_t hy4_seq_mark_bytes(const Hy4Seq *s);
+bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 #endif

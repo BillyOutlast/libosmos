@@ -68,6 +68,7 @@ void hy4_forward_destroy(Hy4Forward *f)
   free((void *)f->h_tab), free(f->h_ex);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   rowread_destroy(f->eg_read); /* (its pending reads into the pinned stage waited for, before the record frees it) */
+  kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);     /* every GPU and pinned buffer the forward made: from the record (before the joints'
                                   table, whose slots it NULLs) */
   free(f->joints), free(f->in_joint);
@@ -94,7 +95,8 @@ static AttnCoreDesc mla_desc(const Hy4Forward *f, int l)
                         .scaling = 1.0f / sqrtf((float)qk), .term = ATTN_TERM_NONE, .sink = ATTN_SINK_HEAD,
                         .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_HEADS, .ratio = sw ? 0 : (uint32_t)g->ix_pool,
                         .unit = 32, .slots = sw ? f->ring : 0, .apart = true,
-                        .max_tokens = f->max_tokens, .max_keys = HY4_MLA_MAX_KEYS};
+                        .max_tokens = f->max_tokens, .max_keys = HY4_MLA_MAX_KEYS,
+                        .page_size = sw ? 0 : KV_PAGE_TOKENS};
 }
 /* the cores' scratch: the most heads' (every layer's core borrows it, a step's alone) */
 static uint64_t mla_scratch(const Hy4Forward *f, uint32_t heads)
@@ -149,6 +151,8 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
     return osmos_fail(err, "no weights, files or options, or a step past the context"), NULL;
   if (w->geo.engram_ngram - 1 > HY4_STATE_HISTORY)
     return osmos_fail(err, "an n-gram longer than a saved state's history keeps"), NULL;
+  if (!w->geo.ix_pool || (w->geo.ix_pool & (w->geo.ix_pool - 1)) || KV_PAGE_TOKENS % w->geo.ix_pool)
+    return osmos_fail(err, "hy4: ix_pool must be a power of two dividing KV_PAGE_TOKENS"), NULL;
   Hy4Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
@@ -262,6 +266,27 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
     const AttnCoreDesc d = mla_desc(f, l);
     ok = (f->mla[l] = attn_core_create(&d, f->attn_part, mla_scratch(f, (uint32_t)H), err)) != NULL;
   }
+  /* shared paged KV + indexer-group pool for sparse layers, allocated before f->fixed_bytes / hy4_experts so expert
+     budgeting accounts for the pool */
+  if (ok)
+  {
+    f->kv_tokens = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+    f->kv_pages = kv_pages_for(f->kv_tokens, KV_PAGE_TOKENS);
+    f->kv_pool = kv_pool_create(f->kv_pages, KV_PAGE_TOKENS, err);
+    ok = f->kv_pool != NULL;
+    const uint64_t mla_row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
+    const uint64_t cache_slab = (uint64_t)f->kv_pages * KV_PAGE_TOKENS * mla_row;
+    const uint64_t groups_slab = (uint64_t)f->kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * F;
+    for (int l = 0; ok && l < g->n_layers; l++)
+      if (!g->sliding[l])
+      {
+        ok = (hy4_alloc(&f->bufs, &f->cache_pool[l], cache_slab) &&
+              hy4_alloc(&f->bufs, &f->groups_pool[l], groups_slab)) ||
+             osmos_fail(err, "GPU memory refused (the shared KV pool)");
+        if (ok)
+          f->kv_bytes += cache_slab + groups_slab;
+      }
+  }
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err)); /* (whole: its drafter part of the build) */
   /* the fixed part, counted (experts_plan's): the table read, the records' buffers, DFly2's - not the GPU's free
      memory before and after, which anything else moves (DFly2 loaded after the experts: outside the budget) */
@@ -276,6 +301,16 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
 uint64_t hy4_forward_bytes(const Hy4Forward *f) { return f ? f->fixed_bytes + f->pinned_bytes : 0; }
 
 bool hy4_forward_whole(const Hy4Forward *f) { return f && f->whole; }
+
+uint64_t hy4_forward_kv_bytes(const Hy4Forward *f) { return f ? f->kv_bytes : 0; }
+uint32_t hy4_forward_kv_pages(const Hy4Forward *f) { return f ? f->kv_pages : 0; }
+uint32_t hy4_forward_kv_used(const Hy4Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
+bool hy4_forward_kv_full(const Hy4Forward *f) { return f && f->kv_full; }
+void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
+}
 
 uint64_t hy4_identity(const Hy4Forward *f)
 {

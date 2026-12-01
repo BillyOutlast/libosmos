@@ -2,6 +2,7 @@
    layer's blocks; hip_hy4_seq.c: a sequence) */
 #pragma once
 #include "osmos/mem/ledger_hip.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
@@ -149,6 +150,12 @@ struct Hy4Forward
   void *tap_arg;
   struct Hy4Dfly *dfly;                /* DFly2, when loaded (hip_hy4_draft.c) */
   int dfly_slot[HY4_MAX_LAYERS];       /* a target layer's draft layer reading it, -1 none */
+  KvPool *kv_pool;                     /* shared physical page pool for sparse layers' MLA cache & indexer groups */
+  uint32_t kv_tokens, kv_pages;
+  uint64_t kv_bytes;
+  bool kv_full;
+  void *cache_pool[HY4_MAX_LAYERS];    /* sparse layers (!g->sliding[l]): kv_pages * KV_PAGE_TOKENS * row_bytes */
+  float *groups_pool[HY4_MAX_LAYERS];  /* sparse layers (!g->sliding[l]): kv_pages * (KV_PAGE_TOKENS / ix_pool) * ix_dim */
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made (hy4_alloc, the step's want[]) -
                    freed from the record at its destroy, the last made first */
 };
@@ -157,12 +164,13 @@ struct Hy4Seq
 {
   GpuBufs bufs; /* its GPU buffers, recorded as made (its forward's ledger's) */
   Hy4Forward *f;
+  KvSeqPages kv; /* logical-to-physical page map into f->kv_pool (sparse layers' MLA cache & indexer groups) */
   int32_t pos;
   uint32_t back, prompt_end;
   bool broken;
-  int32_t *tokens;                                     /* host: every token so far (the n-grams' history) */
-  float *cache[HY4_MAX_LAYERS];                        /* MLA's rows: a sparse layer's by position, a sliding one's ring */
-  float *keys[HY4_MAX_LAYERS], *groups[HY4_MAX_LAYERS]; /* a sparse layer's token keys (a ring) and pooled groups */
+  int32_t *tokens;              /* host: every token so far (the n-grams' history) */
+  float *cache[HY4_MAX_LAYERS]; /* sliding layers' MLA rings only (NULL for sparse layers: f->cache_pool) */
+  float *keys[HY4_MAX_LAYERS];  /* sparse layers' token keys (O(1) ring of f->kring rows) */
   /* DFly2's snapshot of the last step's last rows (positions dpos0 .. dpos0 + dkeep - 1): each draft layer's target
      picks ([HY4_DFLY_LAYERS][HY4_DFLY_KEEP][top] and their counts) and the head's normed input (dhid_ok: kept) */
   int32_t *dsel, *dn;

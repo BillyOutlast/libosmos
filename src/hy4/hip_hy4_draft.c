@@ -471,6 +471,21 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     return false;
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t R = most + 1, D = (uint32_t)g->n_embd, ql = (uint32_t)g->q_lora, lat = (uint32_t)g->kv_lora;
+  { /* DFly2 writes temporary draft rows at s[k]->pos .. s[k]->pos + most into target sparse layers' cache_pool;
+       reserve any crossing tail page best-effort and trim back to s[k]->pos after sync before returning */
+    KvSeqPages *sp[HY4_DRAFT_LANES];
+    uint64_t need[HY4_DRAFT_LANES];
+    for (uint32_t k = 0; k < lanes; k++)
+      sp[k] = &s[k]->kv, need[k] = (uint64_t)s[k]->pos + R;
+    bool draft_full = false;
+    char derr[OSMOS_ERR] = "";
+    if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, lanes, f->st, &draft_full, derr))
+    {
+      if (draft_full)
+        return true; /* pool full for temporary draft scratch: 0 drafts this pass (counts[] already 0), non-fatal */
+      return osmos_fail(err, "%s", derr);
+    }
+  }
   const uint32_t nope = (uint32_t)g->nope_dim, rd = (uint32_t)g->rope_dim, vd = (uint32_t)g->v_dim, qk = nope + rd;
   const uint32_t row = lat + rd, H = (uint32_t)g->n_heads[TARGETS[0]], V = (uint32_t)g->n_vocab;
   const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool), pool = (uint32_t)g->ix_pool, n = lanes * R;
@@ -507,14 +522,14 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     {
       const uint64_t r0 = (uint64_t)k * R;
       const int32_t anchor = s[k]->pos, i = anchor - 1 - s[k]->dpos0;
-      kv_runs[k] = (Hy4KvRun){d->kva + r0 * row, d->pos + r0, s[k]->cache[tl], R};
+      kv_runs[k] = (Hy4KvRun){d->kva + r0 * row, d->pos + r0, f->cache_pool[tl], R, s[k]->kv.d_pages, KV_PAGE_TOKENS};
       sel_runs[k] = (Hy4DflySelRun){s[k]->dsel + ((uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i) * top,
                                     s[k]->dn + (uint64_t)li * HY4_DFLY_KEEP + (uint32_t)i, anchor,
                                     d->sel + r0 * d->cap, d->n_sel + r0};
       ast[k] = (AttnStep){.q = d->qa + r0 * H * row, .n_tok = R, .pos = d->pos + r0, .sink = L->sinks,
                           .out = d->olat + r0 * H * lat,
-                          .keys = {.k = s[k]->cache[tl], .v = s[k]->cache[tl], .sel = d->sel + r0 * d->cap,
-                                   .npick = d->n_sel + r0, .stride = d->cap}};
+                          .keys = {.k = f->cache_pool[tl], .v = f->cache_pool[tl], .sel = d->sel + r0 * d->cap,
+                                   .npick = d->n_sel + r0, .stride = d->cap, .block_table = s[k]->kv.d_pages}};
     }
     bool held_in = false, held_qb = false, held_o = false, held_ff = false, held_dn = false;
     ok = ops_rms(d->h, D, D, L->in_norm, eps, n, d->xn, D, f->st) &&
@@ -562,9 +577,13 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
        gpu_stream_wait(d->ev, f->st, true);
   if (!ok)
   {
-    (void)hipStreamSynchronize(f->st);
+    if (hipStreamSynchronize(f->st) == hipSuccess)
+      for (uint32_t k = 0; k < lanes; k++)
+        kv_pool_trim(f->kv_pool, &s[k]->kv, (uint64_t)s[k]->pos);
     return osmos_fail(err, "DFly2: a GPU call failed (a draft)");
   }
+  for (uint32_t k = 0; k < lanes; k++)
+    kv_pool_trim(f->kv_pool, &s[k]->kv, (uint64_t)s[k]->pos);
   if (*d->pin_overflow) /* past f16's range: no drafts this pass (a plain round: the answers the same), never the lanes' failure */
   {
     for (uint32_t k = 0; k < lanes; k++)
