@@ -49,6 +49,7 @@ typedef struct ForwardOptions
                             taps the forward's from its first step (forward_drafter) - or NULL: none */
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  uint32_t kv_tokens;    /* shared compressed-KV + indexer pool capacity in tokens (0: max_ctx) */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -57,6 +58,11 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
 Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err[OSMOS_ERR]);
 void forward_destroy(Forward *f);
 void forward_probe(Forward *f, forward_probe_fn fn, void *arg);
+uint64_t forward_kv_bytes(const Forward *f);
+uint32_t forward_kv_pages(const Forward *f);
+uint32_t forward_kv_used(const Forward *f);
+bool forward_kv_full(const Forward *f);
+void forward_kv_shuffle(Forward *f, uint64_t seed);
 
 Seq *seq_create(Forward *f, char err[OSMOS_ERR]);
 void seq_destroy(Seq *s);
@@ -65,10 +71,14 @@ bool seq_prompt(Seq *s, uint32_t end);
 bool seq_rollback(Seq *s, uint32_t n);
 uint32_t seq_reach(const Seq *s);
 int32_t seq_position(const Seq *s);
+uint32_t seq_pages(const Seq *s);
 uint64_t forward_identity(const Forward *f);
 uint64_t seq_state_bytes(const Seq *s);
 bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
+uint64_t seq_mark_bytes(const Seq *s);
+bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 void forward_reading(Forward *f, bool on);
 void forward_lane_mode(Forward *f, bool on); /* a decode's order: the lane's, or the matmul's (nothing made: a mode) */
 struct Drafter *forward_drafter(const Forward *f); /* ForwardOptions' drafter, the forward's (NULL: none) */

@@ -108,7 +108,9 @@ int main() {
   Weights* w = test_weights(path, which, &g, &eg);
   CHECK(w);
   osmos_clear(ferr);
-  Forward* f = forward_create(w, w->geo.n_layers, kCtx, kBudget, ferr);
+  ForwardOptions fo = {};
+  fo.n_layers = w->geo.n_layers, fo.max_ctx = kCtx, fo.budget = kBudget, fo.kv_tokens = 2 * kCtx;
+  Forward* f = forward_create_with(w, &fo, ferr);
   CHECK(f);
   CHECK(!seq_prompt(nullptr, 1));
   const size_t V = (size_t) w->geo.n_vocab;

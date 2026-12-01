@@ -104,7 +104,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->npu,
                              o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_DS,
                              o->drafter,
-                             o->no_int8};
+                             o->no_int8,
+                             o->kv_tokens};
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
@@ -168,6 +169,16 @@ static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, cha
   return seq_load_from(s, bytes, src, ctx, err);
 }
 
+static uint64_t s_mark_bytes(const void *s) { return seq_mark_bytes(s); }
+static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return seq_mark_save(s, out, bytes, err);
+}
+static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return seq_mark_load(s, in, bytes, err);
+}
+
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
   return drafter_seed(((Eng *)p)->d, s, from, to, err);
@@ -201,7 +212,7 @@ const OsmosFamily osmos_ds4 = {
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
     s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* its drafts one sequence at a time */
     true, /* a prompt's read: the large steps' math at any size (forward_reading) */
-    NULL,   NULL, NULL, /* a mark its whole state */
+    s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (window/pending/drafter rings; trims paged KV) */
     NULL, /* (its reads apart always) */
     e_whole,
     NULL,

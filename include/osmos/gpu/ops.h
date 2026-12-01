@@ -102,6 +102,8 @@ bool ops_kv_finish_runs(const OpsKvFinishRun *runs, uint32_t n_runs, uint32_t he
 bool ops_fp4_round(float *x, uint64_t n, uint32_t block, bool e4m3_scale, void *packed, uint32_t dim, void *stream);
 bool ops_kv_pack(uint32_t fmt, const float *src, uint64_t rows, uint32_t dim, void *dst, void *stream);
 bool ops_kv_unpack(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, float *dst, void *stream);
+bool ops_kv_unpack_paged(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, const int32_t *block_table,
+                         uint32_t page_rows, float *dst, void *stream);
 bool ops_round_bf16(float *x, uint64_t n, void *stream);
 bool ops_engram_gate(float *h, const float *kv, const float *gate, uint32_t hc, uint32_t dim, float eps,
                      uint32_t n_tok, void *stream);
@@ -118,12 +120,16 @@ bool ops_compress_runs(const OpsCompressRun *runs, uint32_t n_runs, uint32_t slo
                        void *stream);
 bool ops_put_rows(void *dst, uint32_t slots, const void *src, const int32_t *pos, uint32_t every, uint32_t fmt,
                   uint32_t dim, uint32_t n_tok, void *stream);
+bool ops_put_rows_paged(void *dst, const int32_t *block_table, uint32_t page_rows, const void *src, const int32_t *pos,
+                        uint32_t every, uint32_t fmt, uint32_t dim, uint32_t n_tok, void *stream);
 typedef struct OpsPutRun
 {
   void *dst;
   const void *src;
   const int32_t *pos;
   uint32_t n_tok;
+  const int32_t *block_table; /* NULL: contiguous/ring (modulo slots) */
+  uint32_t page_rows;         /* power-of-2 compressed rows/page when block_table != NULL (slots must be 0) */
 } OpsPutRun;
 bool ops_put_rows_runs(const OpsPutRun *runs, uint32_t n_runs, uint32_t slots, uint32_t every, uint32_t fmt,
                        uint32_t dim, void *stream);
@@ -134,14 +140,26 @@ bool ops_index_score(const float *q, const void *keys, uint32_t keys_fmt, const 
 bool ops_index_score_fp4(const float *q, const void *keys, const float *w, const int32_t *pos, uint32_t ratio,
                          uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
                          uint32_t stride, uint32_t *fallbacks, void *stream);
+bool ops_index_score_fp4_paged(const float *q, const void *keys, const float *w, const int32_t *pos, uint32_t ratio,
+                               uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
+                               uint32_t stride, uint32_t *fallbacks, const int32_t *block_table, uint32_t page_rows,
+                               void *stream);
 bool ops_index_score_dot4(const float *q, const void *keys, const float *w, const int32_t *pos, uint32_t ratio,
                           uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
                           uint32_t stride, uint32_t *fallbacks, void *stream);
+bool ops_index_score_dot4_paged(const float *q, const void *keys, const float *w, const int32_t *pos, uint32_t ratio,
+                                uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
+                                uint32_t stride, uint32_t *fallbacks, const int32_t *block_table, uint32_t page_rows,
+                                void *stream);
 void ops_index_score_dot4_four(bool on);
 bool ops_index_score_rows(const float *q, const void *keys, uint32_t keys_fmt, const float *w, const int32_t *pos,
                           uint32_t ratio, const uint32_t *list, const uint32_t *n_list, uint32_t list_stride,
                           uint32_t block, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
                           uint32_t stride, void *stream);
+bool ops_index_score_rows_paged(const float *q, const void *keys, uint32_t keys_fmt, const float *w, const int32_t *pos,
+                                uint32_t ratio, const uint32_t *list, const uint32_t *n_list, uint32_t list_stride,
+                                uint32_t block, uint32_t heads, uint32_t head_dim, uint32_t n_tok, float *score,
+                                uint32_t stride, const int32_t *block_table, uint32_t page_rows, void *stream);
 typedef struct OpsIndexRun
 {
   const float *q;
@@ -151,6 +169,8 @@ typedef struct OpsIndexRun
   const uint32_t *list, *n_list;
   float *score;
   uint32_t n_tok, max_n;
+  const int32_t *block_table; /* NULL: contiguous keys */
+  uint32_t page_rows;         /* power-of-2 compressed rows/page when block_table != NULL */
 } OpsIndexRun;
 bool ops_index_score_dot4_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_t ratio, uint32_t heads,
                                uint32_t head_dim, uint32_t stride, uint32_t *fallbacks, void *stream);

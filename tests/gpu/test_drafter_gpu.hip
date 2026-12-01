@@ -69,7 +69,7 @@ int main() {
   Forward* f = nullptr;
   Drafter* d = nullptr;
   ForwardOptions o = {(int) w->geo.n_layers, 4096, 0, nullptr, FORWARD_MAX_TOKENS};
-  o.drafter = ddir.c_str(); /* (the forward and its drafter, its own: everything the test holds) */
+  o.drafter = ddir.c_str(), o.kv_tokens = 8192; /* (the forward and its drafter, its own: everything the test holds) */
   TestFit fit = {[&](uint64_t b) {
                    o.budget = b;
                    return (f = forward_create_with(w, &o, ferr)) && (d = forward_drafter(f));

@@ -160,6 +160,7 @@ int main() {
                  [&] { d = nullptr, forward_destroy(g_f), g_f = nullptr; }};
   uint64_t budget = 0;
   CHECK(test_fit(fit, kBudget, &budget));
+  forward_kv_shuffle(g_f, 0xD545E0u);
   const std::vector<int32_t> pa = ids(kPromptA, 1017), pb = ids(kPromptB, 4242);
 
   for (int draft = 0; draft < (d ? 2 : 1); draft++) {
@@ -225,7 +226,80 @@ int main() {
       CHECK(!load_buf(seq_load_from, b, bad.data(), bad.size(), g_err) && seq_position(b) == 0);
       std::printf("  another identity: refused (%s), the sequence reset\n", g_err);
     }
+    // lightweight mark save/load: reload A into b, save mark at kPromptA (1 page), advance across 512 boundary (+2
+    // pages), load mark back -> pages trimmed to 1, continuation matches ref bit-for-bit (both greedy & drafted!)
+    {
+      osmos_clear(g_err);
+      CHECK(load_buf(seq_load_from, b, st.data(), st.size(), g_err) && seq_position(b) == (int32_t) kPromptA);
+      const uint64_t mbytes = seq_mark_bytes(b);
+      CHECK(mbytes > 0);
+      std::vector<uint8_t> mk(mbytes);
+      osmos_clear(g_err);
+      CHECK(seq_mark_save(b, mk.data(), mbytes, g_err));
+      const uint32_t p_at = seq_pages(b);
+      const std::vector<int32_t> extra = ids(600, 9001 + draft);
+      CHECK(seq_prompt(b, kPromptA + (uint32_t) extra.size()));
+      std::vector<Seq*> ss(extra.size(), b);
+      for (uint32_t at = 0; at < extra.size(); at += kMaxTokens) {
+        const uint32_t c = (uint32_t) extra.size() - at < kMaxTokens ? (uint32_t) extra.size() - at : kMaxTokens;
+        osmos_clear(g_err);
+        CHECK(forward_batch(g_f, ss.data(), extra.data() + at, c, g_err));
+      }
+      CHECK(seq_pages(b) > p_at);
+      osmos_clear(g_err);
+      CHECK(seq_mark_load(b, mk.data(), mbytes, g_err) && seq_position(b) == (int32_t) kPromptA);
+      CHECK(seq_pages(b) == p_at);
+      uint64_t mgot = 1469598103934665603ull;
+      // compare the post-prompt answer hash against ref's continuation (compute fresh ref from A's saved state)
+      osmos_clear(g_err);
+      Seq* b2 = seq_create(g_f, g_err);
+      CHECK(b2 && load_buf(seq_load_from, b2, st.data(), st.size(), g_err));
+      uint64_t mref = 1469598103934665603ull;
+      draft ? drafted(d, b2, t, kNew, &mref) : answer(b2, t, kNew, &mref);
+      seq_destroy(b2);
+      draft ? drafted(d, b, t, kNew, &mgot) : answer(b, t, kNew, &mgot);
+      CHECK(mgot == mref);
+      std::printf("  %s lightweight mark (%.1f MB): crossed 512 boundary, trimmed pages (%u -> %u), continuation bit-exact\n",
+                  draft ? "drafted" : "greedy", (double) mbytes / (1024.0 * 1024.0), p_at + 1, p_at);
+    }
     seq_destroy(b);
+  }
+  CHECK(forward_kv_used(g_f) == 0);
+  // tight-pool non-breaking refusal: fill all but 1 page of g_f (8 pages total), ask for 1024 tokens (2 pages) on
+  // a new seq -> refused with forward_kv_full == true, seq untouched and still usable for a 1-page step
+  {
+    const uint32_t total_p = forward_kv_pages(g_f);
+    CHECK(total_p >= 2);
+    const uint32_t fill_tok = (total_p - 1) * 512;
+    const std::vector<int32_t> fids = ids(fill_tok, 777);
+    osmos_clear(g_err);
+    Seq* holder = seq_create(g_f, g_err);
+    CHECK(holder && seq_prompt(holder, fill_tok));
+    for (uint32_t at = 0; at < fill_tok; at += kMaxTokens) {
+      const uint32_t c = fill_tok - at < kMaxTokens ? fill_tok - at : kMaxTokens;
+      std::vector<Seq*> ss(c, holder);
+      osmos_clear(g_err);
+      CHECK(forward_batch(g_f, ss.data(), fids.data() + at, c, g_err));
+    }
+    CHECK(forward_kv_used(g_f) == total_p - 1);
+    osmos_clear(g_err);
+    Seq* probe_s = seq_create(g_f, g_err);
+    CHECK(probe_s);
+    // step 512 tokens (uses last free page), then 1 more token (needs 2nd page -> must refuse non-breaking)
+    const std::vector<int32_t> p512 = ids(512, 888);
+    std::vector<Seq*> ss512(512, probe_s);
+    CHECK(seq_prompt(probe_s, 512) && forward_batch(g_f, ss512.data(), p512.data(), 512, g_err));
+    CHECK(forward_kv_used(g_f) == total_p && seq_pages(probe_s) == 1);
+    osmos_clear(g_err);
+    CHECK(!forward_step(g_f, probe_s, p512[0], g_err) && forward_kv_full(g_f));
+    CHECK(seq_position(probe_s) == 512 && seq_pages(probe_s) == 1);
+    seq_destroy(holder);
+    osmos_clear(g_err);
+    CHECK(forward_step(g_f, probe_s, p512[0], g_err) && seq_position(probe_s) == 513 && seq_pages(probe_s) == 2);
+    seq_destroy(probe_s);
+    CHECK(forward_kv_used(g_f) == 0);
+    std::printf("  tight-pool refusal (%u/%u pages used): refused non-breaking, recovered after holder freed\n",
+                total_p, total_p);
   }
   if (!d) std::printf("  drafted: skipped (no DSpark weights at %s)\n", ddir.c_str());
   // a drafter whose dspark.json names target layers other than the model's: the forward refused before its GPU memory

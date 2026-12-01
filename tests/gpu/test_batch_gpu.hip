@@ -253,6 +253,7 @@ int main() {
                  [&] { forward_destroy(f0), f0 = nullptr; }};
   uint64_t budget = 0;  // (test_fit: the test's own, or this machine's fill where it is smaller)
   CHECK(test_fit(fit, kBudget, &budget));
+  forward_kv_shuffle(f0, 0xD54BA7u);
   Run r{f0, (size_t) w->geo.n_vocab, {}, {}};
   for (int k = 0; k < kSeqs; k++)  // 4 windows of the real ids: different sequences, real text
     r.ids.push_back(std::vector<int32_t>(all.begin() + 5 * k, all.begin() + 5 * k + kLen));

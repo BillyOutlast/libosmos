@@ -20,19 +20,16 @@ Seq *seq_create(Forward *f, char err[OSMOS_ERR])
   const Geometry *g = f->g;
   const uint64_t F = sizeof(float), hd = (uint64_t)g->head_dim;
   /* the drafter's rings made with it, whole (a drafter's seed fills them, a state's load reads them) */
-  bool ok = fwd_alloc(&s->bufs, &s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * kv_row_bytes(KV_FP8, (uint32_t)hd));
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
+            fwd_alloc(&s->bufs, &s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * kv_row_bytes(KV_FP8, (uint32_t)hd));
   for (int l = 0; ok && l < f->n_layers; l++)
   {
-    /* the window's keys, the compressed rows and the indexer's keys as the model rounds them (kvfmt.h) */
+    /* the window's keys and compressor pending rows (compressed KV & indexer keys live in f->ckv_pool / f->ik_pool) */
     ok = fwd_alloc(&s->bufs, &s->ring[l], f->slots * kv_row_bytes(KV_FP8, (uint32_t)hd));
-    if (ok && g->kv_source[l])
+    if (ok && g->kv_source[l] && g->compress[l] >= 2)
     {
-      const uint64_t rows = f->max_ctx / (uint64_t)g->compress[l] + 1;
       const uint64_t pend = FWD_PEND_ROWS(f->step, g->compress[l]);
-      ok = fwd_alloc(&s->bufs, &s->ckv[l], rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)hd)) &&
-           (!g->ix_source[l] || fwd_alloc(&s->bufs, &s->ik[l], rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim))) &&
-           (g->compress[l] < 2 ||
-            (fwd_alloc(&s->bufs, &s->pend_kvc[l], pend * hd * F) && fwd_alloc(&s->bufs, &s->pend_sc[l], pend * hd * F)));
+      ok = fwd_alloc(&s->bufs, &s->pend_kvc[l], pend * hd * F) && fwd_alloc(&s->bufs, &s->pend_sc[l], pend * hd * F);
     }
   }
   if (!ok)
@@ -47,6 +44,8 @@ void seq_destroy(Seq *s)
 {
   if (!s)
     return;
+  if (s->f)
+    kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
   gpu_bufs_free(&s->bufs); /* every GPU buffer it made: from its record */
   free(s);
 }
@@ -207,8 +206,41 @@ static bool place(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   for (uint32_t i = 0; i < n; i++)
     if ((uint32_t)(seqs[i]->pos + seqs[i]->staged++) >= f->max_ctx)
       return osmos_fail(err, "a sequence past max_ctx");
-  for (uint32_t i = 0; i < n; i++)
-    seqs[i]->staged = 0;
+  { /* atomic page reservation before *placed = true: pool-full refusal leaves every sequence untouched */
+    KvSeqPages *sp_buf[64], **sp = sp_buf;
+    uint64_t need_buf[64], *need = need_buf;
+    uint32_t n_uniq = 0;
+    for (uint32_t i = 0; i < n; i++)
+      if (seqs[i]->staged > 0)
+        n_uniq++, seqs[i]->staged = -seqs[i]->staged;
+    if (n_uniq > 64)
+    {
+      sp = malloc((size_t)n_uniq * sizeof *sp);
+      need = malloc((size_t)n_uniq * sizeof *need);
+      if (!sp || !need)
+      {
+        free(sp), free(need);
+        for (uint32_t i = 0; i < n; i++)
+          seqs[i]->staged = 0;
+        return osmos_fail(err, "out of memory");
+      }
+    }
+    uint32_t u = 0;
+    for (uint32_t i = 0; i < n; i++)
+      if (seqs[i]->staged < 0)
+      {
+        sp[u] = &seqs[i]->kv;
+        need[u] = (uint64_t)seqs[i]->pos + (uint32_t)(-seqs[i]->staged);
+        u++;
+        seqs[i]->staged = 0;
+      }
+    f->kv_full = false;
+    const bool rok = kv_pool_reserve_gpu(f->kv_pool, sp, need, n_uniq, NULL, &f->kv_full, err);
+    if (sp != sp_buf)
+      free(sp), free(need);
+    if (!rok)
+      return false;
+  }
   *placed = true; /* from here a sequence's history moves (a refusal before: every sequence as it was) */
   f->n_sub = (n + FWD_MAX_BATCH - 1) / FWD_MAX_BATCH;
   for (uint32_t i = 0; i < n; i++)
@@ -272,8 +304,16 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
     return false;
   bool placed = false;
   const bool ok = batch(f, seqs, tokens, n, &placed, err);
-  for (uint32_t i = 0; !ok && placed && i < n; i++)
-    seqs[i]->broken = true;
+  if (!ok && placed)
+  {
+    const bool synced = hipDeviceSynchronize() == hipSuccess;
+    for (uint32_t i = 0; i < n; i++)
+    {
+      if (synced)
+        kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
+      seqs[i]->broken = true;
+    }
+  }
   return ok;
 }
 
@@ -390,6 +430,7 @@ bool seq_rollback(Seq *s, uint32_t n)
   const int cap = ENGRAM_MAX_NGRAM + SEQ_MAX_BACK;
   memmove(s->last, s->last + n, (size_t)(cap - (int)n) * sizeof *s->last);
   s->n_last -= (int)n, s->pos -= (int32_t)n;
+  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   return true;
 }
 
