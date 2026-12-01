@@ -93,6 +93,8 @@ static bool dma(Npu* n, Dma& m, uint64_t bytes, char* err) {
     (void) hsa_amd_portable_close_dmabuf(m.fd), m.fd = -1;
     return say(err, "a dma-buf export (offset past BO size)", nullptr), false;
   }
+  // flush any dirty CPU cachelines (kernel-zeroed fresh hipMalloc pages) before non-coherent NPU DMA
+  if (bytes) m.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t) bytes, (size_t) m.off);
   m.bytes = bytes;
   return true;
 }
@@ -201,7 +203,10 @@ extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR
       (void) hsa_amd_portable_close_dmabuf(o.fd);
       return say(err, "GPU memory's dma-buf export (offset past BO size)", nullptr), false;
     }
+    // flush any dirty CPU cachelines (e.g. kernel-zeroed fresh hipMalloc pages) before non-coherent NPU DMA
+    if (bytes) o.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t) bytes, (size_t) o.off);
   } catch (const std::exception& e) {
+    o.bo = xrt::bo();
     (void) hsa_amd_portable_close_dmabuf(o.fd);
     return say(err, "GPU memory's import", e.what()), false;
   }
@@ -211,7 +216,9 @@ extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR
 
 extern "C" bool npu_region(Npu* n, void* base, uint64_t bytes, char err[OSMOS_ERR]) {
   try {
-    n->regions.push_back({(const uint8_t*) base, bytes, xrt::bo(n->dev, base, bytes, xrt::bo::flags::host_only, n->kern[0].k.group_id(3))});
+    xrt::bo bo(n->dev, base, bytes, xrt::bo::flags::host_only, n->kern[0].k.group_id(3));
+    if (bytes) bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    n->regions.push_back({(const uint8_t*) base, bytes, std::move(bo)});
     return true;
   } catch (const std::exception& e) {
     return say(err, "a region", e.what()), false;
