@@ -13,7 +13,20 @@
   tier4     --kv-tokens 1024 (2 pages), --parallel 2: two 490-tok ANSWERING lanes both cross 512 with zero IDLE or
             READING lanes; Tier 4 refuses ONLY the youngest victim with `ERR <rid> KV cache pool full` (never
             FATAL), the older sibling finishes bit-exact, and a subsequent request succeeds cleanly
+  tier4_end --kv-tokens 2048 (4 pages), --parallel 2: a 490-token prompt answering 600 crosses 512 (its 3rd page
+            the last free one at 1024) while a 100-token one answers 534: the younger lane's last token pends in the
+            very round the older one needs its 3rd page - the ending lane is no victim: it ends whole, its pages the
+            older lane's, both bit-exact (0.22.0's first cut refused it, its last token lost)
   kv_gb     --kv-gb 0.02 + oversized prompt refusal (`past the KV cache pool`)
+  readers   --kv-tokens 3584 (7 pages, each prompt's whole), --parallel 3, --max-tokens 128: a 490-token prompt read
+            beside 1500- and 1400-token ones (marks at 700 and 600) - admitted together, no page held for its answer,
+            which crosses 512 on the readers' pages: a read whose own next piece does not fit pauses (another reads, or
+            the answers go on) - never refused, nor a sibling refused for it; all three bit-exact (0.22.0's first cut
+            read the piece that did not fit and refused the 1400-token lane once it answered)
+  storm     --kv-tokens 3072 (6 pages), --parallel 4, --max-tokens 64: 12 prompts (some with a mark mid-prompt, their
+            pieces stopping at it) in two bursts, answers crossing pages while others read: no lane is ever refused
+            while reading (a read pauses, or a younger read is preempted for an older one), only answering lanes may
+            take `KV cache pool full`, every answer bit-exact (a refused one's tokens a prefix of its reference)
 
     python3 tools/serve/kv_pool_test.py --model <first shard> [--exe bin/osmos-serve]
 
@@ -103,6 +116,15 @@ def main():
     q2 = [107] + calib[8000:8999]     # 1000 tok -> 2 pages
     s0 = [108] + calib[10000:10489]   # 490 tok -> 1 page, crosses 512 at decode token 23
     s1 = [109] + gpl[4000:4489]       # 490 tok -> 1 page, crosses 512 at decode token 23
+    e1 = [109] + gpl[4000:4099]       # 100 tok -> 1 page, crosses 512 at decode token 413
+
+    rd = [(0, [201] + calib[0:489], 60, 0), (1, [202] + calib[3000:4499], 8, 700), (2, [203] + calib[6000:7399], 8, 600)]
+    storm = []  # (rid, ids, max_new, mark): lengths across 1-3 pages, decodes crossing a page while others read
+    for i, (off, n, max_new, mark) in enumerate([(0, 505, 48, 0), (1000, 1100, 24, 700), (2500, 450, 80, 0),
+                                                  (3200, 980, 40, 600), (4300, 300, 64, 0), (4700, 1400, 16, 900),
+                                                  (6200, 510, 60, 0), (6800, 760, 32, 515), (7700, 1020, 24, 0),
+                                                  (8800, 640, 72, 400), (9500, 200, 40, 0), (9800, 1300, 20, 1100)]):
+        storm.append((100 + i, [110 + i] + calib[off:off + n - 1], max_new, mark))
 
     base = ["--model", a.model, "--max-context", "8192"]
     tmp = tempfile.mkdtemp(prefix="osmos-kvpool-")
@@ -120,9 +142,16 @@ def main():
             "q1": e.gen(q1, 32),
             "q2": e.gen(q2, 16),
             "s0": e.gen(s0, 40),
+            "s0_long": e.gen(s0, 600),
+            "e1": e.gen(e1, 534),  # (its 534th token printed in the round s0, fed at 1024, needs its 3rd page)
         }
         for k, v in ref.items():
             assert "err" not in v and len(v["tokens"]) > 0, f"reference {k} failed: {v}"
+        for rid, ids, max_new, mark in storm:
+            ref[rid] = e.gen(ids, max_new, extra=f" mark={mark}" if mark else "")
+            assert "err" not in ref[rid] and len(ref[rid]["tokens"]) > 0, f"reference {rid} failed: {ref[rid]}"
+        for rid, ids, max_new, mark in rd:
+            ref[f"rd{rid}"] = e.gen(ids, max_new, extra=f" mark={mark}" if mark else "")
         p0_turn = p0 + ref["p0"]["tokens"] + gpl[5000:5040]
         # reference for p0_turn from p0's prompt point (matching slot restore)
         e.gen(p0, 8)
@@ -213,7 +242,70 @@ def main():
               "err" not in rok and rok["tokens"] == ref["p3"]["tokens"])
         e.quit()
 
-        # 5. --kv-gb sizing
+        # 4b. Tier 4 never refuses a lane ending this round: its pages are the stepping lanes' after it ends
+        print("tier4_end: an ending lane is no victim (--kv-tokens 2048 = 4 pages, --parallel 2)", flush=True)
+        e = ObservedMulti(a.exe, base + ["--parallel", "2", "--kv-tokens", "2048", "--max-tokens", "512", "--no-slots"],
+                          env)
+        e.send_many([(0, s0, 600, 0), (1, e1, 534, 0)])
+        r0, r1 = e.wait(0), e.wait(1)
+        e.quit()
+        check(f"tier4_end: the ending lane (rid=1) finished whole ({r1.get('err', 'no ERR')})",
+              "err" not in r1 and r1["tokens"] == ref["e1"]["tokens"])
+        check(f"tier4_end: the older lane (rid=0) took its pages and finished bit-exact ({r0.get('err', 'no ERR')})",
+              "err" not in r0 and r0["tokens"] == ref["s0_long"]["tokens"])
+        check("tier4_end: no lane refused", not any("refusing lane" in n for n in e.notes))
+
+        # 4c. Tier 2: a read whose next piece does not fit pauses; no lane refused for it
+        print("readers: pacing reads past an answer's page (--kv-tokens 3584 = 7 pages, --parallel 3, --max-tokens 128)",
+              flush=True)
+        e = ObservedMulti(a.exe, base + ["--parallel", "3", "--kv-tokens", "3584", "--max-tokens", "128", "--no-slots"],
+                          env)
+        with e.cv:  # (registered before the lines go: their first tokens never dropped)
+            for rid, _, _, _ in rd:
+                e.req[rid] = {"tokens": [], "pp": [], "t0": 0}
+        e.p.stdin.write("".join(f"GEN {mx} rid={rid} spec=0{f' mark={mk}' if mk else ''} {','.join(map(str, ids))}\n"
+                                for rid, ids, mx, mk in rd))  # (one write: every line before the loop's next turn)
+        e.p.stdin.flush()
+        got = {rid: e.wait(rid) for rid, _, _, _ in rd}
+        e.quit()
+        check(f"readers: no lane refused ({[got[r].get('err') for r in got if 'err' in got[r]]})",
+              not any("err" in r for r in got.values()))
+        check("readers: all three bit-exact", all(got[rid]["tokens"] == ref[f"rd{rid}"]["tokens"] for rid in got))
+
+        # 5. storm: mixed reads (marks, several pages) beside answers crossing pages, a tight pool
+        print("storm: 12 prompts, marks, two bursts (--kv-tokens 3072 = 6 pages, --parallel 4, --max-tokens 64)",
+              flush=True)
+        e = ObservedMulti(a.exe, base + ["--parallel", "4", "--kv-tokens", "3072", "--max-tokens", "64", "--no-slots"],
+                          env)
+        e.send_many([(rid, ids, max_new, 0) for rid, ids, max_new, _ in storm[:1]])
+        for rid, ids, max_new, mark in storm[1:6]:  # (a burst: the lines together before the loop's next turn)
+            e.send(rid, ids, max_new, extra=f" mark={mark}" if mark else "")
+        e.wait(storm[0][0])
+        for rid, ids, max_new, mark in storm[6:]:
+            e.send(rid, ids, max_new, extra=f" mark={mark}" if mark else "")
+        got = {rid: e.wait(rid) for rid, _, _, _ in storm}
+        alive = e.p.poll() is None
+        e.quit()
+        bad_err, read_err, wrong = [], [], []
+        for rid, ids, _, _ in storm:
+            r, want = got[rid], ref[rid]["tokens"]
+            read_whole = any(int(f[2]) == len(ids) for f in r["pp"])
+            if "err" in r:
+                if "KV cache pool full" not in r["err"]:
+                    bad_err.append(r["err"])
+                elif not read_whole:
+                    read_err.append(rid)
+                if r["tokens"] != want[:len(r["tokens"])]:
+                    wrong.append(rid)
+            elif r["tokens"] != want:
+                wrong.append(rid)
+        refused = sum("err" in got[rid] for rid, _, _, _ in storm)
+        check(f"storm: engine alive, no error but KV cache pool full ({bad_err[:2]})", alive and not bad_err)
+        check(f"storm: no lane refused while reading ({read_err})", not read_err)
+        check(f"storm: every answer bit-exact or a refused one's prefix ({wrong}; {refused} refused)", not wrong)
+        e = None
+
+        # 6. --kv-gb sizing
         print("kv_gb: --kv-gb 0.02 pool sizing", flush=True)
         e = Engine(a.exe, base + ["--kv-gb", "0.02", "--no-slots", "--max-tokens", "512"], env)
         note = next((n for n in e.notes if n.startswith("NOTE kv-pool:")), "")

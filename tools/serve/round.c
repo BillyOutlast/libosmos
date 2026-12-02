@@ -108,10 +108,12 @@ static void ensure_decode_pages(Multi *m)
   const uint32_t pt = multi_kv_page_tokens(m);
   for (;;)
   {
-    uint32_t need = 0;
+    uint32_t need = 0, ending = 0; /* ending: the pages of lanes this round ends (their last token pending) */
     for (int i = 0; i < m->n; i++)
     {
       const Lane *ln = &m->lane[i];
+      if (ln->st == ANSWERING && !lane_will_step(m, ln))
+        ending += oseq_pages(ln->c.s);
       if (!lane_will_step(m, ln))
         continue;
       const uint32_t cur = oseq_pages(ln->c.s);
@@ -119,19 +121,18 @@ static void ensure_decode_pages(Multi *m)
       if (want > cur)
         need += want - cur;
     }
-    if (!need || multi_reclaim_idle(m, need, -1) >= need)
+    if (!need)
       return;
-    if (multi_preempt_reading(m, -1))
+    /* an ending lane goes IDLE in lanes_of, before the batch: its pages the batch's retry reclaims (Tier 1) */
+    if (multi_reclaim_idle(m, need, -1) + ending >= need)
+      return;
+    if (multi_preempt_reading(m, 0))
       continue;
-    int victim = -1;
+    int victim = -1; /* a stepping lane holding pages: one ending this round (its last token pending) ends whole */
     for (int i = 0; i < m->n; i++)
     {
       const Lane *ln = &m->lane[i];
-      if (ln->st != ANSWERING)
-        continue;
-      const uint32_t cur = oseq_pages(ln->c.s);
-      const uint32_t want = lane_will_step(m, ln) ? pages_for((uint32_t)oseq_position(ln->c.s) + 1, pt) : cur;
-      if (!cur && want <= cur)
+      if (!lane_will_step(m, ln) || !oseq_pages(ln->c.s))
         continue;
       if (victim < 0 || ln->used > m->lane[victim].used)
         victim = i;
@@ -299,7 +300,7 @@ void round_all(Multi *m)
     {
       const uint32_t before = multi_kv_free(m, NULL);
       uint32_t after = multi_reclaim_idle(m, before + 1, -1);
-      if (after <= before && multi_preempt_reading(m, -1))
+      if (after <= before && multi_preempt_reading(m, 0))
         after = multi_kv_free(m, NULL);
       if (after > before)
         continue;
