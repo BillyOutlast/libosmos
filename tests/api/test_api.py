@@ -10,6 +10,7 @@ import re
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -784,6 +785,193 @@ def qwen_template():
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import gen_chat_fixtures_qwen
     return gen_chat_fixtures_qwen.template(QWEN, GGUF_PY)
+
+
+sys.path.insert(0, os.path.join(ROOT, "tools", "install"))
+from gguf_scan import scan_header  # noqa: E402  (the installer's stdlib reader: an oracle apart from gguf.c)
+
+OSMOS17 = os.environ.get("OSMOS_TEST_LFM3") or os.path.expanduser("~/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf")
+ENGRAM_TABLE = "per_layer_token_embd.weight"
+
+
+def qtypes():
+    """{ggml id: (name, a block's values, a block's bytes)} as include/osmos/model/qtype.h's QTYPES rows state them"""
+    with open(os.path.join(ROOT, "include", "osmos", "model", "qtype.h")) as f:
+        rows = re.findall(r"X\((\w+), (0x[0-9A-Fa-f]+|\d+), (\d+), (\d+),", f.read())
+    return {int(i, 0): (n, int(v), int(b)) for n, i, v, b in rows}
+
+
+def shards(first):
+    m = re.match(r"(.*)-00001-of-(\d+)\.gguf$", first)
+    return [f"{m[1]}-{i:05d}-of-{m[2]}.gguf" for i in range(1, int(m[2]) + 1)] if m else [first]
+
+
+def quant_oracle(model, overlay=None):
+    """(weights, engram): each (types joined by '+', most values first, ties by name; bits a value to 2 places)"""
+    q, tensors = qtypes(), {}
+    for f in shards(model) + ([overlay] if overlay else []):
+        tensors.update(scan_header(f, need_tensors=True)[2])
+    parts = ({}, {})
+    for name, (dims, ty, _) in tensors.items():
+        values = 1
+        for d in dims:
+            values *= d
+        tn, bv, bb = q[ty]
+        by = parts[name == ENGRAM_TABLE].setdefault(tn, [0, 0])
+        by[0] += values
+        by[1] += values // bv * bb
+    out = []
+    for p in parts:
+        order = sorted(p, key=lambda t: (-p[t][0], t))
+        v, b = sum(x[0] for x in p.values()), sum(x[1] for x in p.values())
+        out.append(("+".join(order), round(8 * b / v, 2) if v else 0))
+    return out
+
+
+def overlay_file(path, tensors):
+    """a GGUF v3 overlay, no metadata: [(name, dims, ggml type, data bytes)] at alignment 32"""
+    def s(t):
+        return struct.pack("<Q", len(t)) + t.encode()
+    head, data = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0), b""
+    for name, dims, ty, raw in tensors:
+        head += s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        head += struct.pack("<IQ", ty, len(data))
+        data += raw + b"\0" * (-len(raw) % 32)
+    with open(path, "wb") as f:
+        f.write(head + b"\0" * (-len(head) % 32) + data)
+
+
+def a_norm(model):
+    """the model's first one-dimensional F32 tensor: (name, dims)"""
+    for f in shards(model):
+        for name, (dims, ty, _) in scan_header(f, need_tensors=True)[2].items():
+            if ty == 0 and len(dims) == 1:
+                return name, dims
+
+
+def whole(model):
+    return all(os.path.exists(f) for f in shards(model))
+
+
+@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+class Models(Served, unittest.TestCase):
+    """issue #88: GET /v1/models says the weights' quantization as stored, the Engram's table apart, the pack, the
+    file's own general.file_type - known from the headers before the engine is up"""
+    settings = {"pack": "ud-iq1_m"}
+
+    def test_quantization(self):
+        loading = json.loads(self.get("/v1/models")[1])["data"][0]
+        (weights, wbpw), (engram, ebpw) = quant_oracle(MODEL)
+        self.assertEqual(loading["quantization"], weights)
+        self.assertEqual(loading["osmos"], {"ready": False, "pack": "ud-iq1_m", "bpw": wbpw, "file_type": 7,
+                                            "engram": {"quantization": engram, "bpw": ebpw}})
+        self.assertTrue(engram)  # the table apart (this file's IQ4_NL; the installed pack's relinked MXFP8)
+        self.ready()
+        ready = json.loads(self.get("/v1/models")[1])["data"][0]
+        self.assertEqual((ready["id"], ready["quantization"], ready["context_length"]), ("osmos-ud-iq1_m", weights, 4096))
+        self.assertEqual(ready["osmos"], dict(loading["osmos"], ready=True))
+
+
+def serve_once(cfg):
+    """osmos-api started on cfg over the fake engine: (its exit code and stderr's text) once it ended, else (None, the
+    running process - the caller's to stop) once it listens; and the port"""
+    port = free_port()
+    d = os.path.dirname(cfg)
+    p = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
+                         env=dict(os.environ, FAKE_DIR=d), stderr=subprocess.PIPE, text=True)
+    for _ in range(200):
+        try:
+            socket.create_connection(("127.0.0.1", port)).close()
+            break
+        except OSError:
+            if p.poll() is not None:
+                return p.returncode, p.stderr.read(), port
+            time.sleep(0.05)
+    return None, p, port
+
+
+@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+class ModelsOverlay(unittest.TestCase):
+    """an overlay's types in place of the model's (an abliteration patch changes what is served); one that does not fit
+    the model: no report (its fields left out, the reason said) - osmos-serve refuses such a model itself"""
+
+    def run_with(self, tensors):
+        d = tempfile.mkdtemp()
+        ov, cfg = os.path.join(d, "patch.gguf"), os.path.join(d, "osmos.json")
+        overlay_file(ov, tensors)
+        with open(cfg, "w") as f:
+            json.dump({"pack": "patched", "model": MODEL, "overlay": ov, "max_context": 4096}, f)
+        return ov, serve_once(cfg)
+
+    def test_overlay_counted(self):
+        name, dims = a_norm(MODEL)
+        n = dims[0]
+        ov, (code, p, port) = self.run_with([(name, dims, 2, b"\0" * (n // 32 * 18))])  # F32 -> Q4_0 (none in the model)
+        self.assertIsNone(code, p if isinstance(p, str) else "")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/v1/models")
+            got = json.loads(c.getresponse().read())["data"][0]
+        finally:
+            p.kill(), p.communicate()
+        (weights, wbpw), _ = quant_oracle(MODEL, ov)
+        self.assertEqual((got["quantization"], got["osmos"]["bpw"]), (weights, wbpw))
+        self.assertIn("Q4_0", weights)
+        self.assertNotIn("Q4_0", quant_oracle(MODEL)[0][0])
+
+    def test_overlay_refused(self):
+        _, (code, p, port) = self.run_with([("blk.999.not_a_tensor.weight", [32], 0, b"\0" * 128)])
+        self.assertIsNone(code, p if isinstance(p, str) else "")
+        got, err = unreported(p, port)
+        self.assertEqual(got["osmos"], {"ready": False, "pack": "patched"})
+        self.assertIn("blk.999.not_a_tensor.weight: an overlay tensor the model does not have", err)
+
+
+def unreported(p, port):
+    """GET /v1/models's entry from a running osmos-api, which is then stopped: (the entry, its stderr) - the entry with
+    no report's fields"""
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/v1/models")
+        got = json.loads(c.getresponse().read())["data"][0]
+    finally:
+        p.kill()
+        err = p.communicate()[1]
+    assert "quantization" not in got, got
+    return got, err
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+class ModelsFirstShard(unittest.TestCase):
+    """CI's case: the first shard alone (the tokenizer's) - osmos-api serves, says why there is no report, and lists the
+    model without one (unknown, as before 0.22.1); the pack still named"""
+
+    def test_first_shard_alone(self):
+        d = tempfile.mkdtemp()
+        first = os.path.join(d, os.path.basename(MODEL))
+        os.symlink(MODEL, first)  # its siblings not beside it
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "partial", "model": first, "max_context": 4096}, f)
+        code, p, port = serve_once(cfg)
+        self.assertIsNone(code, p if isinstance(p, str) else "")
+        got, err = unreported(p, port)
+        self.assertEqual((got["id"], got["osmos"]), ("osmos-partial", {"ready": False, "pack": "partial"}))
+        self.assertIn("osmos-api: no quantization report", err)
+        self.assertIn("-00002-of-", err)  # the missing shard named
+
+
+@unittest.skipUnless(os.path.exists(OSMOS17), "no osmos1.7b GGUF")
+class ModelsNoEngram(Served, unittest.TestCase):
+    """a model with no Engram table: no osmos.engram"""
+    model = OSMOS17
+
+    def test_no_engram(self):
+        got = json.loads(self.get("/v1/models")[1])["data"][0]
+        (weights, wbpw), _ = quant_oracle(OSMOS17)
+        self.assertEqual((got["quantization"], got["osmos"]["bpw"]), (weights, wbpw))
+        self.assertTrue(weights.startswith("Q8_0"))
+        self.assertNotIn("engram", got["osmos"])
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")

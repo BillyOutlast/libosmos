@@ -7124,6 +7124,7 @@ The comment pass (phase 6, AGENTS.md's sparse comments): the history and measure
 - tools/api/engine.c (engine_quit): 0.7.1 - a stop killed the engine by PDEATHSIG before it set its conversations aside; now QUIT and a wait. the prompt's reuse line in the log came in 0.11.3.
 - tools/api/http.c (http_read): 0.7.1 - Content-Length "-1" read as huge (a 413) and "12xyz" as 12. 0.11.2 - without the 100 Continue curl (past 1 KB) waited a second and a request was lost. 0.7.1 - a close with bytes unread reset the connection, the client never saw the status (http_linger). 0.9.2 - OpenAI's param/code added (context_length_exceeded).
 - tools/api/loop.c, loop.h (call identity, LOOP_UNCHANGED, stuck): the loop signals came from issue #47 (0.7.3). 0.15.2 - arguments' keys sorted at every depth (before, a client reordering them made two calls of one); LOOP_UNCHANGED added (Inkling-2-Mini re-reading go.mod, 2026-11-22); stuck moved from repeat_count >= LOOP_REPEATS to LOOP_REPEAT_ANY (polling counted as a loop).
+- tools/api/models.c (GET /v1/models): 0.22.1 (#88) - quantization, osmos.pack / bpw / file_type / engram; split out of main.c.
 - tools/api/main.c: --allow-origin 0.16.0 (browser requests refused since 0.15.2); --ctx 0.7.3; /v1/models listed while loading 0.9.2; --keepalive-ms replaced OSMOS_API_KEEPALIVE_MS in 0.16.0; the idle close 0.7.1.
 - tools/api/reply.c, reply.h: 0.11.2 - the boot tag in ids (a conversation across a restart held two calls of one id); x-should-retry: false (a client generated a whole answer three times for one error); the SSE keep-alive (a long prompt's read timed out, the retry read it again and timed out again). 0.7.1 - a whole answer looks for its client's leaving as tokens land. #34: a refused completion goes back with the error. 0.16.0 split chat.c / reply.c.
 - tools/api/request.c (kFields, sampling, n, max_tokens): 0.16.0 - the fields became an allowlist (an unknown one was ignored: a misspelled max_token ran unbounded). 0.7.1 - n=2.0 was taken as one choice, and unknown sampling fields were ignored. 0.11.2 - max_tokens 4294967295 was refused as "a positive integer"; now as many as the context's room. sampling 0.14.0, top_k 0.15.2, loop signals 0.7.3 (#47).
@@ -7836,3 +7837,35 @@ Full architecture record in `docs/unified-kv.md`. Previously, every sequence pre
   - `osmos1.7b` @ 256K (`throughput_bench.py` `S=1/2/4/8`): **96.5 / 172.1 / 277.6 / 363.9 tok/s (3.77×)**, `S=8` wall **45.3 s** (`8/8` held, `8/8` slot, 0 diffs vs `v0.21.0`); @ 32K tight pool (`32K` shared across 8 × ~7K streams) Tier 1 gracefully evicted idle lanes (`slot 15`) with 0 errors and 0 diffs.
   - `session_bench.py --fast` (10 replays across all 6 core packs): `osmos1.7b` 92.5 greedy / 91.9 sampled (`10.5 s`), `inkling-2-mini` 86.7 greedy / 81.1 sampled (`29.2 s`), `qwen38-ud-iq3_xxs` 66.9 (`30.2 s`), `hy4-flash` 35.3 (`39.8 s`), `osmos-evo-1017` 42.8 greedy (`70.8 s`) / 37.0 sampled (`74.2 s`), `osmos-evo-inkling` 38.2 (`256K q8/q5`, `80.0 s`) and 33.1 drafted / 17.1 plain (`512K q8/q8` shipped, 8/8 `drafted == plain`) — 80/80 steps bit-exact, 0 loops, flat GPU memory.
 - **Final verification gate (`v0.22.0`):** **48/48** host tests (`make tests`), ASan/LSan/UBSan (`make asan`), TSan (`make tsan`), **114/114** API tests (`make api-test`), **80/80** installer tests (`test_install.py`), **120/120** GPU tests (`make NPU=0 gpu-tests`, 111 ran + 9 expected skips, **336/336** `attn_core` checks, 8/8 `test_engine_ledger_gpu`, 7/7 `test_engine_state_gpu`), live `NPU=1` XDNA 2 E2E tests (`test_npu_pack_gpu` + `test_npu_live_gpu` Qwen3.8 & LFM3), `kv_pool_test.py` (all 4 tiers + `--kv-gb`), `turn_test.py` (4 families), `parallel_test.py`, `slot_test.py`, `fill_test.py`, **10/10** `session_bench.py --fast` replays, and all multi-agent/long-context benchmarks above.
+
+
+### 0.22.1: what a pack serves in `GET /v1/models` (#88, 2026-12-02)
+
+Requested by @aic0d3r for the community benchmark matrix (aic0d3r/local-ai-harness, docs/COMMUNITY-BENCH.md), where every
+osmos row fell in a "?" quant line: llama.cpp (`/props` file_type), Ollama (`quantization_level`) and LM Studio
+(`quantization`) say it, osmos-api did not.
+
+- **The tensors, not `general.file_type`:** measured on the 8 installed packs, the stated file type is right for
+  osmos1.7b (7, Q8_0), Hy4 (15, Q4_K_M) and osmos-evo-inkling (24, IQ1_S) but wrong where it matters most: unsloth's
+  DeepSeek UD-IQ1_M / UD-IQ2_XXS and osmos-evo all state 7 (MOSTLY_Q8_0) on IQ1/IQ2 experts, Qwen's UD-IQ3_XXS states 23
+  (IQ3_XXS) where IQ2_S holds the most weights, Mini states none. So `quantization` is computed: every tensor type of
+  the served weights, by values held, most first, ties by name, joined by `+` - no top-N or share cutoff to justify. The
+  file's own `general.file_type` passes through raw as `osmos.file_type` (the operator: some clients want it).
+- **The Engram's table apart:** `per_layer_token_embd.weight` (`GGUF_ENGRAM_TABLE`, llama.cpp's per-layer embedding:
+  DeepSeek's and Hy4's Engram, Qwen's n-gram table) is a lookup table 26-50% of a pack's values - counted with the
+  weights it named the pack by its table (Qwen read `IQ4_NL+...`, its table's type). It is reported as
+  `osmos.engram.{quantization, bpw}`; its projections (`engram_q/k/wkv`) are matmuls and stay with the weights.
+- **`osmos.bpw`:** bytes x 8 / values of the weights (scales included), printed to two places as llama.cpp prints a
+  model's BPW - the one number that compares mixed packs (UD-IQ1_M 2.03, osmos-evo 2.13, Qwen UD-IQ3_XXS 3.49,
+  Hy4 Q3_K 4.62, Mini 5.92, osmos1.7b 8.51).
+- **What "served" means:** the model's files with the overlay's tensors in place of the model's of their names; the
+  drafter is another model, not counted. The overlay rule (each overlay tensor one of the model's, same dims) is one
+  function, `gguf_overlay_fits`, used by `weights_create` and `quant_report` alike (q4x's weights keep their own copy
+  of the rule, messages asserted by its tests - a later consolidation).
+- **Where:** `quant_report` (src/model, host C, pure over two `Gguf`s) runs in osmos-api at startup on the model's
+  headers (gguf_create: every shard's header, no data) - known while the engine loads, no protocol change.
+  Best-effort, the operator's call: a report not read (a shard or the overlay missing, an overlay that does not fit) is
+  said on stderr and its fields left out, and osmos-api serves on - the engine is the gate and refuses such a model
+  itself. Refusing at startup was the first cut: CI fetches each model's first shard only (the tokenizer's), so every
+  api test would have failed there. The engine sending the report over the protocol was the other option (one source,
+  no second header read) - a protocol line, the fake engine scripting it, for no fewer failure modes.

@@ -1,0 +1,62 @@
+/* GET /v1/models: the pack's one model - its id, what its weights are as stored (issue #88: a client tells a Q4 pack
+   from an FP8 one), and once the engine is up its context */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "api.h"
+#include "osmos/model/gguf.h"
+
+/* the model's headers and the overlay's, read for the report, then let go: osmos-serve opens the model itself. a
+   report not read (a shard or the overlay missing, an overlay that does not fit) is said and its fields left out -
+   unknown, as before 0.22.1; the engine refuses such a model on its own */
+void api_models_read(Api *a, const char *model, const char *overlay)
+{
+  char err[OSMOS_ERR] = "";
+  Gguf *m = gguf_create(model, err), *o = m && overlay[0] ? gguf_create(overlay, err) : NULL;
+  a->has_quant = m && (!overlay[0] || o) && quant_report(m, o, &a->quant, err);
+  gguf_destroy(o), gguf_destroy(m);
+  if (!a->has_quant)
+    fprintf(stderr, "osmos-api: no quantization report (GET /v1/models leaves it out): %s\n", err);
+}
+
+/* a part's bits a value as llama.cpp prints a model's BPW: two places */
+static void bpw(JsonBuf *b, const QuantPart *p)
+{
+  char t[48];
+  snprintf(t, sizeof t, "\"bpw\": %.2f", quant_bpw(p));
+  json_puts(b, t);
+}
+
+void api_models(Api *a, Http *h)
+{
+  JsonBuf b = {0};
+  char t[96];
+  unsigned ctx = 0;
+  const bool ready = engine_ready(&a->engine, &ctx); /* listed while loading, said so - and the context once known */
+  json_puts(&b, "{\"object\": \"list\", \"data\": [{\"id\": ");
+  json_dump_string(&b, a->model, strlen(a->model));
+  json_puts(&b, ", \"object\": \"model\", \"owned_by\": \"osmos\"");
+  if (a->has_quant)
+    json_puts(&b, ", \"quantization\": "), json_dump_string(&b, a->quant.weights.types, strlen(a->quant.weights.types));
+  if (ready)
+    snprintf(t, sizeof t, ", \"context_length\": %u", ctx), json_puts(&b, t);
+  json_puts(&b, ready ? ", \"osmos\": {\"ready\": true, \"pack\": " : ", \"osmos\": {\"ready\": false, \"pack\": ");
+  json_dump_string(&b, a->pack, strlen(a->pack));
+  if (a->has_quant)
+    json_puts(&b, ", "), bpw(&b, &a->quant.weights);
+  if (a->has_quant && a->quant.has_file_type)
+    snprintf(t, sizeof t, ", \"file_type\": %u", a->quant.file_type), json_puts(&b, t);
+  if (a->has_quant && a->quant.engram.values)
+  {
+    json_puts(&b, ", \"engram\": {\"quantization\": ");
+    json_dump_string(&b, a->quant.engram.types, strlen(a->quant.engram.types));
+    json_puts(&b, ", "), bpw(&b, &a->quant.engram), json_puts(&b, "}");
+  }
+  json_puts(&b, "}}]}");
+  if (!b.oom)
+    http_send(h, 200, "application/json", b.p, b.n);
+  else
+    http_error(h, 500, "out of memory");
+  free(b.p);
+}

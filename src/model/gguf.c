@@ -352,3 +352,24 @@ const char *gguf_arch(const Gguf *g)
   const GgufKv *a = gguf_kv(g, "general.architecture");
   return a && a->type == GGUF_STRING ? a->v.s : NULL;
 }
+
+uint64_t gguf_values(const GgufTensor *t)
+{
+  uint64_t v = 1;
+  for (uint32_t d = 0; d < t->n_dims; d++)
+    v *= t->dims[d];
+  return v;
+}
+
+bool gguf_overlay_fits(const Gguf *model, const Gguf *overlay, char err[OSMOS_ERR])
+{
+  for (size_t i = 0; overlay && i < overlay->n_tensors; i++)
+  {
+    const GgufTensor *t = &overlay->tensors[i], *mt = gguf_tensor(model, t->name);
+    if (!mt)
+      return osmos_fail(err, "%s: an overlay tensor the model does not have", t->name);
+    if (mt->n_dims != t->n_dims || memcmp(mt->dims, t->dims, t->n_dims * sizeof *t->dims) != 0)
+      return osmos_fail(err, "%s: an overlay tensor of other dims than the model's", t->name);
+  }
+  return true;
+}

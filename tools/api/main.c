@@ -125,21 +125,7 @@ static void answer(Http *h)
     http_send(h, ready ? 200 : 503, "application/json", b, strlen(b));
   }
   else if (!strcmp(h->path, "/v1/models") && get)
-  {
-    JsonBuf b = {0};
-    json_puts(&b, "{\"object\": \"list\", \"data\": [{\"id\": ");
-    json_dump_string(&b, api.model, strlen(api.model));
-    json_puts(&b, ", \"object\": \"model\", \"owned_by\": \"osmos\"");
-    char t[96];
-    unsigned ctx = 0;
-    const bool ready = engine_ready(&api.engine, &ctx); /* listed while loading, said so - and the context once known */
-    if (ready)
-      snprintf(t, sizeof t, ", \"context_length\": %u", ctx), json_puts(&b, t);
-    json_puts(&b, ready ? ", \"osmos\": {\"ready\": true}}]}" : ", \"osmos\": {\"ready\": false}}]}");
-    if (!b.oom)
-      http_send(h, 200, "application/json", b.p, b.n);
-    free(b.p);
-  }
+    api_models(&api, h);
   else if (!strcmp(h->path, "/metrics") && get)
     api_metrics(&api, h);
   else if (!strcmp(h->path, "/v1/chat/completions") && post)
@@ -269,6 +255,8 @@ int main(int argc, char **argv)
     c.kv_gb = gb, c.kv_tokens = 0;
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
+  snprintf(api.pack, sizeof api.pack, "%s", c.pack);
+  api_models_read(&api, c.model, c.overlay);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */
   const char *arch = gguf_arch(g);
   const GgufKv *tmpl = g ? gguf_kv(g, "tokenizer.chat_template") : NULL;

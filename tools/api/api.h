@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "osmos/model/quant_report.h"
 #include "osmos/text/chat.h"
 #include "osmos/text/json.h"
 #include "osmos/text/tokenizer.h"
@@ -158,6 +159,9 @@ typedef struct Api
   Tokenizer *tok;
   const struct Dialect *d; /* the model family's chat */
   char model[128];
+  char pack[64];      /* osmos.json's pack (GET /v1/models: osmos.pack) */
+  bool has_quant;     /* quant read: its headers all there (else the fields left out, the engine the gate) */
+  QuantReport quant;  /* the served weights as stored (GET /v1/models: quantization, osmos.bpw, osmos.engram) */
   int32_t eos;
   bool fill_orphans; /* the pack's fill_orphans: a request's osmos.fill_orphans unset, this */
   bool preserve_thinking; /* the pack's preserve_thinking: a request's unset, this (LFM3's reader) */
@@ -173,3 +177,5 @@ typedef struct Api
 
 void api_chat(Api *a, Http *h);
 void api_metrics(Api *a, Http *h);
+void api_models_read(Api *a, const char *model, const char *overlay);
+void api_models(Api *a, Http *h);

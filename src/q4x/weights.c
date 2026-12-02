@@ -46,7 +46,7 @@ static const Role tops[] = {
   {"output_hc_norm.weight", TOP(out_hc_norm), ALL, RAW, TY(F32), {D_HC_EMBD}},
   {"output_hc_down.weight", TOP(out_hc_down), ALL, MAT, 0, {D_HC_EMBD, D_HC_RANK}},
   {"output_hc_up.weight", TOP(out_hc_up), ALL, MAT, 0, {D_HC_RANK, D_HC_EMBD}},
-  {"per_layer_token_embd.weight", TOP(ple_table), ALL, RAW, Q4X_ROWS_TYPES, {D_PLE_DIM, D_PLE_ROWS}}, /* q4x_rows' types */
+  {GGUF_ENGRAM_TABLE, TOP(ple_table), ALL, RAW, Q4X_ROWS_TYPES, {D_PLE_DIM, D_PLE_ROWS}}, /* q4x_rows' types */
 };
 
 static const Role roles[] = {
