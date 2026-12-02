@@ -126,6 +126,7 @@ static bool engram(Hy4Forward *f, uint32_t n, int l)
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, dim = (uint32_t)g->engram_dim;
   const uint32_t cols = (uint32_t)((g->engram_ngram - 1) * g->engram_heads);
   return hy4_engram_layer(f, e, n) && hy4_engram_rows(f->eg_rows, hy4_fv(f, L->eg_lookup_norm), cols, dim, n, f->emb, f->st) &&
+         hy4_seen(f, "eg_x", l, f->emb, (uint64_t)n * cols * dim, false) &&
          hy4_mat(f, L->eg_kv, (hc + 1) * D, cols * dim, f->emb, n, f->ekv, false) && /* (both maths: see engram()) */
          hy4_engram_update(f->h, f->ekv, hy4_fv(f, L->eg_kv_b), hy4_fv(f, L->eg_gate), hy4_fv(f, L->eg_hc_scale),
                            hy4_fv(f, L->eg_pre_gamma), hc, D, n, f->st);
@@ -221,13 +222,15 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   float *ixw = joint1 ? f->jo_attn + J->off[4] : f->ixw;
   float *dsts[5] = {qr, kva, gt, ixk, ixw};
   bool on_xn = false, on_qres = false; /* (each input's f16 made once: hy4_mat_pair's ready) */
-  bool ok = joint1    ? hy4_joint(f, J, D, f->xn, f->jo_attn)
-            : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
-                      : hy4_mat_pair(f, L->q_a, ql, qr, L->kv_a, row, kva, f->xn, D, n, read, &on_xn) &&
-                            hy4_mat_pair(f, L->gate, H * vd, gt, sw ? NULL : L->ix_k, ID, ixk, f->xn, D, n, read, &on_xn) &&
-                            (sw || hy4_mat(f, L->ix_proj, IH, D, f->xn, n, ixw, read));
+  bool ok = hy4_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false) &&
+            (joint1    ? hy4_joint(f, J, D, f->xn, f->jo_attn)
+             : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
+                       : hy4_mat_pair(f, L->q_a, ql, qr, L->kv_a, row, kva, f->xn, D, n, read, &on_xn) &&
+                             hy4_mat_pair(f, L->gate, H * vd, gt, sw ? NULL : L->ix_k, ID, ixk, f->xn, D, n, read, &on_xn) &&
+                             (sw || hy4_mat(f, L->ix_proj, IH, D, f->xn, n, ixw, read)));
   ok = ok && hy4_part_done(f, 8, &t);
   ok = ok && ops_rms(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->qres, ql, f->st) &&
+       hy4_seen(f, "q_x", l, f->qres, (uint64_t)n * ql, false) &&
        hy4_mat_pair(f, L->q_b, H * qk, f->q, sw ? NULL : L->ix_q_b, IH * ID, f->ixq, f->qres, ql, n, read, &on_qres);
   if (ok && !sw)
     ok = hy4_ix_query(f->ixq, ixw, IH, ID, rd, f->freqs_sparse, f->pos, n, f->st);
@@ -265,7 +268,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
                          hy4_gate_mul(f->ao, gt, (uint64_t)n * H * vd, f->st)
                     : hy4_mla_out(f->olat, hy4_dev(f, L->v_b), gt, H, lat, vd, n, f->ao, f->table, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
-  return ok &&
+  return ok && hy4_seen(f, "attn_out_x", l, f->ao, (uint64_t)n * H * vd, false) &&
          hy4_mat(f, L->out, D, H * vd, f->ao, n, f->out, read) &&
          hy4_rms_hc_post(f->h, f->out, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D, n,
                          f->st) &&
@@ -282,10 +285,12 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read)
   float *ga = joint1 ? f->jo_ffn + f->j_ffn[l].off[0] : f->ga, *up = joint1 ? f->jo_ffn + f->j_ffn[l].off[1] : f->up;
   float *dsts[2] = {ga, up};
   bool on_xn = false;
-  return (joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_ffn)
+  return hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
+         (joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_ffn)
           : joint_n ? hy4_joint_n(f, &f->j_ffn[l], D, f->xn, n, dsts)
                     : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
          ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->act, f->st) &&
+         hy4_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
          hy4_mat(f, L->ffn_down, D, ff, f->act, n, f->out, read) &&
          hy4_rms_hc_post(f->h, f->out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D, n,
                          f->st);
