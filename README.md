@@ -80,6 +80,7 @@ Useful installer flags:
 - **Base URL:** `http://127.0.0.1:8091/v1`
 - **API Key:** `local` *(any non-empty string — no auth needed on localhost)*
 - **Model ID:** `osmos-<pack>` *(e.g. `osmos-inkling-2-mini`, `osmos-qwen38-ud-iq3_xxs`, `osmos-osmos-evo-inkling` — or query `GET /v1/models`)*
+- **What's served:** `GET /v1/models` reports the weights' `quantization` as stored (every tensor type by weight count, e.g. `IQ2_XXS+IQ1_S+Q2_K+…`) and `osmos.{pack, bpw, file_type, engram}` (bits a weight, the GGUF's own `general.file_type`, and the Engram / n-gram table's own types where a pack has one) — known before the model loads
 
 Works straight out of the box with **OpenCode**, **Cline**, **Roo Code**, **Aider**, **Continue**, **Open WebUI**, **[rig](https://github.com/mrsirg97-rgb/rig)**, or any OpenAI SDK:
 

@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define GGUF_MAX_DIMS 4
+#define GGUF_ENGRAM_TABLE "per_layer_token_embd.weight" /* llama.cpp's per-layer embedding: the Engram's rows */
 
 typedef enum GgufValueType
 {
@@ -73,6 +74,8 @@ const GgufKv *gguf_kv(const Gguf *g, const char *key);
    file's kind reads it here */
 const char *gguf_arch(const Gguf *g);
 uint64_t gguf_bytes(uint32_t type, uint64_t values);
+uint64_t gguf_values(const GgufTensor *t);
+bool gguf_overlay_fits(const Gguf *model, const Gguf *overlay, char err[OSMOS_ERR]);
 bool gguf_int(const GgufKv *kv, size_t i, int64_t *out);
 
 #endif
@@ -113,6 +116,18 @@ gguf_tensor / gguf_kv
 gguf_bytes
   the bytes `values` values take in `type` (a whole number of blocks); 0 for a type this build does not know or a
   count that is not whole blocks - which gguf_create refuses.
+
+gguf_values
+  the values a tensor holds: its dims multiplied (gguf_create has checked they fit its bytes).
+
+gguf_overlay_fits
+  an overlay (an abliteration patch) stands in for the model's tensors of its names: each of its tensors one of the
+  model's, of the same dims - else false, the tensor and why in `err`. the one rule: weights_create's and
+  quant_report's.
+
+GGUF_ENGRAM_TABLE
+  the Engram's table as llama.cpp names it (DeepSeek's, Hy4's Engram; Qwen's n-gram table): every Engram layer's
+  rows in one tensor.
 
 gguf_int
   an integer at its own width (any of the eight integer types): a scalar's value (i ignored), or an array's item i

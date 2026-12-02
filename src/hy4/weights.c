@@ -49,7 +49,7 @@ static const Role tops[] = {
   {"output_hc_fn.weight", TOP(out_hc_fn), ALL, MAT, 0, {D_HC_FLAT, D_HC}},
   {"output_hc_base.weight", TOP(out_hc_base), ALL, RAW, F32, {D_HC}},
   {"output_hc_scale.weight", TOP(out_hc_scale), ALL, RAW, F32, {D_ONE}},
-  {"per_layer_token_embd.weight", TOP(engram_table), ALL, DECODED, 0, {D_EG_DIM, D_EG_ROWS}},
+  {GGUF_ENGRAM_TABLE, TOP(engram_table), ALL, DECODED, 0, {D_EG_DIM, D_EG_ROWS}},
 };
 
 static const Role roles[] = {

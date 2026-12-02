@@ -63,7 +63,7 @@ static const Role tops[] = {
   {"engram_multipliers.weight", TOP(eg_multipliers), FILE_FORM, RAW, TY(I64), {D_EG_NGRAM, D_EG_LAYERS}, {D_NONE},
    false, false},
   /* the layers' tables, one after another: each layer's eg_embd a slice of it (slices()) */
-  {"per_layer_token_embd.weight", NOT_STORED, OWN_FORM, ROWS, 0, {D_EG_HEAD, D_EG_ALL_ROWS}, {D_NONE}, false, false},
+  {GGUF_ENGRAM_TABLE, NOT_STORED, OWN_FORM, ROWS, 0, {D_EG_HEAD, D_EG_ALL_ROWS}, {D_NONE}, false, false},
 };
 
 static const Role roles[] = {
@@ -256,13 +256,13 @@ static void slices(Weights *w)
 {
   const GgufTensor *ple = NULL;
   for (size_t i = 0; w->overlay && i < w->overlay->n_tensors; i++)
-    if (!strcmp(w->ov[i].name, "per_layer_token_embd.weight"))
+    if (!strcmp(w->ov[i].name, GGUF_ENGRAM_TABLE))
     {
       ple = &w->ov[i];
       break;
     }
   if (!ple)
-    ple = gguf_tensor(w->model, "per_layer_token_embd.weight");
+    ple = gguf_tensor(w->model, GGUF_ENGRAM_TABLE);
   const uint64_t row = gguf_bytes(ple->type, ple->dims[0]);
   uint64_t at = 0;
   for (int l = 0; l < w->geo.n_layers; l++)
@@ -271,7 +271,7 @@ static void slices(Weights *w)
       continue;
     GgufTensor *s = &w->eg_slice[l];
     *s = *ple;
-    snprintf(w->eg_slice_name[l], WEIGHTS_SLICE_NAME, "per_layer_token_embd.weight[blk.%d]", l);
+    snprintf(w->eg_slice_name[l], WEIGHTS_SLICE_NAME, "%s[blk.%d]", GGUF_ENGRAM_TABLE, l);
     s->name = w->eg_slice_name[l];
     s->dims[1] = w->geo.engram_rows[l];
     s->offset = ple->offset + at * row;
@@ -306,17 +306,14 @@ static bool files(Check *c)
     return true;
   for (int f = 0; f < o->n_files; f++)
     w->paths[w->n_files++] = o->paths[f];
+  if (!gguf_overlay_fits(m, o, c->err))
+    return false;
   if (!(w->ov = calloc(o->n_tensors + 1, sizeof *w->ov)))
     return fail(c, o->paths[0], "out of memory");
   for (size_t i = 0; i < o->n_tensors; i++)
   {
-    const GgufTensor *t = &o->tensors[i], *mt = gguf_tensor(m, t->name);
-    if (!mt)
-      return fail(c, t->name, "an overlay tensor the model does not have");
-    if (mt->n_dims != t->n_dims || memcmp(mt->dims, t->dims, t->n_dims * sizeof *t->dims) != 0)
-      return fail(c, t->name, "an overlay tensor of other dims than the model's");
-    w->ov[i] = *t;
-    w->ov[i].file = m->n_files + t->file;
+    w->ov[i] = o->tensors[i];
+    w->ov[i].file = m->n_files + o->tensors[i].file;
   }
   return true;
 }

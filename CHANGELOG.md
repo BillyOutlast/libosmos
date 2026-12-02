@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.22.1]: `GET /v1/models` reports what a pack serves: quantization, bits a weight, pack, file type, Engram table
+
+`osmos-api`'s `GET /v1/models` now says the served weights' quantization as stored, so a client (a benchmark matrix,
+a dashboard) tells a Q4 pack from an FP8 one and a stock pack from a requantized one ([#88](https://github.com/mrsirg97-rgb/libosmos/issues/88),
+requested and designed with [@aic0d3r](https://github.com/aic0d3r) for the community bench in aic0d3r/local-ai-harness). No engine or
+protocol change: every ids hash the same.
+
+- **New fields (`tools/api/models.c`, split out of `tools/api/main.c`):**
+  - `quantization` (beside `id`, as LM Studio places it): every tensor type of the served weights, by weights held,
+    most first, ties by name, joined by `+` - e.g. `IQ2_XXS+IQ1_S+IQ2_XS+IQ2_S+Q6_K+Q8_0+Q5_K+F32+BF16` (UD-IQ1_M),
+    `Q8_0+F32` (osmos1.7b).
+  - `osmos.pack` (the pack's name, apart from the id's `osmos-` prefix), `osmos.bpw` (bits a weight as stored, scales
+    included, two places as llama.cpp prints BPW: UD-IQ1_M 2.03, osmos-evo 2.13, osmos-evo-inkling 2.13, UD-IQ2_XXS
+    2.40, Qwen UD-IQ3_XXS 3.49, Hy4 4.62, Inkling-2-Mini 5.92, osmos1.7b 8.51), `osmos.file_type` (the GGUF's own
+    `general.file_type`, raw, when it has one).
+  - `osmos.engram.{quantization, bpw}` for packs with an Engram / n-gram table (`per_layer_token_embd`: DeepSeek,
+    Hy4, Qwen): the table is 26-50% of those packs' values, so it is reported apart and never names the pack (Qwen's
+    weights read `IQ2_S+...`, not its table's `IQ4_NL`).
+  - Known from the headers before the engine is up (listed while loading, as before); an overlay is counted in place
+    of the tensors it replaces, the drafter is not counted.
+- **Why not `general.file_type` first:** on the installed packs it is right for osmos1.7b, Hy4 and osmos-evo-inkling,
+  but unsloth's DeepSeek files (and osmos-evo) state 7 (`MOSTLY_Q8_0`) on IQ1/IQ2 experts, Qwen's states IQ3_XXS where
+  IQ2_S holds the most weights, and Inkling-2-Mini states none - so it passes through raw, and `quantization` is
+  computed from the tensors (DESIGN.md "0.22.1").
+- **Shared pieces (`include/osmos/model/quant_report.h`, `src/model/quant_report.c`, `include/osmos/model/gguf.h`,
+  `src/model/gguf.c`):** `quant_report` (pure over a model's and an overlay's `Gguf`), `gguf_values`, and
+  `gguf_overlay_fits` - the overlay rule (each tensor one of the model's, same dims) now one function for
+  `weights_create` and the report; `GGUF_ENGRAM_TABLE` names the table where four literals did. A report that cannot be
+  read (a shard or the overlay missing, an overlay that does not fit, a `general.file_type` that is not a u32) is
+  said on stderr and its fields left out - unknown, as before - and `osmos-api` serves on: the engine stays the gate
+  and refuses such a model itself (CI's case: the tests fetch each model's first shard only).
+- **Tests (failing first):** `test_quant_report` (order, ties, the table apart, overlays in either part, a stranger
+  and a reshaped overlay tensor refused, `file_type` raw / a string or negative refused, 300 random models with and
+  without overlays checked against the test's own count, every type in one string's room; mutation-checked);
+  `test_api.py` `Models`, `ModelsOverlay`, `ModelsNoEngram` (each skipped without every shard) against an oracle apart from the C code (the installer's
+  stdlib GGUF scanner + `qtype.h`'s block sizes) on the real UD-IQ1_M and osmos1.7b files - all four fail on 0.22.0's
+  `osmos-api`; `ModelsFirstShard` (runs in CI): the first shard alone served with no report and the missing shard
+  named. `tests/gguf_writer.h`: `test_gguf`'s hand-written GGUF writer, shared.
+- **Verification:** **49/49** host tests (`make tests`), ASan/LSan/UBSan (`make asan`) and TSan (`make tsan`) 49/49
+  clean, **122/122** API tests (`make api-test`, 1 expected skip), CI's `host` + `sanitizers` jobs in an ubuntu:24.04
+  container with first shards only (122 API tests, 19 skips by design incl. the three real-pack classes;
+  `ModelsFirstShard` ran; **80/80** installer tests), `/v1/models` on all 8 installed packs, `test_weights` /
+  `test_q4x_weights` overlay refusals unchanged on huihui's real patches, `test_overlay_q4x_gpu` (same bits). Not run:
+  the full GPU suite - no engine or kernel change (the `weights.c` overlay check moved, same messages; the hy4 / q4x
+  table names a constant of the same text).
+
 ## [0.22.0]: Unified Paged GPU KV Cache across all 6 families, lightweight marks, and 4-tier pool pressure
 
 Replaces static per-sequence full-context KV reservations across all six model families (`ink2`, `q4x`, `lfm3`, `q35`, `hy4`, `ds4`) and their full-context MTP/DFly2 drafters with a **shared paged GPU KV cache pool (`KvPool`, `KV_PAGE_TOKENS = 512`)** that allocates physical pages on demand across concurrent lanes, adds **O(1) lightweight `mark_save` / `mark_load`** to `lfm3`, `hy4`, and `ds4` (completing all 6 families), and wires **4-tier pool backpressure with strict FIFO admission** into `osmos-serve` and `osmos-api` (`--kv-tokens`, `--kv-gb`, `osmos.json`). Every family remains **0-ULP bit-exact** across non-contiguous shuffled pages, single and multi-stream runs, and prior `v0.21.x` / `v0.18.0` baselines.
