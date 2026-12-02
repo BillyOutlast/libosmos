@@ -31,23 +31,25 @@
 static uint32_t kvw(const Ink2Mtp *m) { return (uint32_t)m->n_kv_heads * INK2_MTP_HEAD; }
 static uint32_t qw(const Ink2Mtp *m) { return (uint32_t)m->n_heads * INK2_MTP_HEAD; }
 
-/* a local layer's ring: its window and a block back of the anchor, a round's block ahead (rounded up) */
+/* a local layer's ring: its window and a block back of the anchor, a round's block ahead; full layers are paged */
 static uint32_t ring_rows(const Ink2Forward *f, int l)
 {
   const Ink2Mtp *m = f->mtp;
-  return m->local[l] ? (uint32_t)(m->window + 2 * m->block) : f->max_ctx;
+  return m->local[l] ? (uint32_t)(m->window + 2 * m->block) : 0u;
 }
 
-/* layer l's attention: the block's B queries against its ring's context (a local layer's window) and its own keys */
+/* layer l's attention: the block's B queries against its ring (local) or paged pool (full) and its own keys */
 static AttnCoreDesc mtp_desc(const Ink2Forward *f, int l, uint32_t B)
 {
   const Ink2Mtp *m = f->mtp;
+  const bool local = m->local[l];
+  const uint32_t rows = ring_rows(f, l);
   return (AttnCoreDesc){.heads = (uint32_t)m->n_heads, .kv_heads = (uint32_t)m->n_kv_heads, .dk = INK2_MTP_HEAD,
                         .dv = INK2_MTP_HEAD, .k_rows = ATTN_ROWS_F16, .v_rows = ATTN_ROWS_F16,
-                        .window = m->local[l] ? (uint32_t)(m->window + m->block - 1) : 0,
+                        .window = local ? (uint32_t)(m->window + m->block - 1) : 0,
                         .scaling = 1.0f / sqrtf((float)INK2_MTP_HEAD), .term = ATTN_TERM_NONE, .sink = ATTN_SINK_NONE,
-                        .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_DRAFT, .slots = ring_rows(f, l), .max_tokens = B,
-                        .max_keys = ring_rows(f, l) + B};
+                        .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_DRAFT, .slots = rows, .max_tokens = B,
+                        .max_keys = (local ? rows : f->max_ctx) + B, .page_size = local ? 0u : KV_PAGE_TOKENS};
 }
 
 /* the block's y0 = W0 x (and y1 = W1 x: W1 NULL, or of W0's type and cols) on n rows: mm where it tiles (the weights
@@ -175,6 +177,18 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   for (size_t i = 0; i < sizeof b / sizeof *b; i++)
     if (!ink2_dalloc(f, b[i].p, b[i].bytes))
       return osmos_fail(err, "the drafter: GPU memory refused (the drafter's buffers)");
+  {
+    const uint32_t total_pages = kv_pool_total(f->kv_pool);
+    const uint64_t mb = (uint64_t)total_pages * KV_PAGE_TOKENS * KV * sizeof(uint16_t);
+    for (int l = 0; l < m->n_layers; l++)
+    {
+      if (m->local[l])
+        continue;
+      if (!ink2_dalloc(f, (void **)&f->mk_pool[l], mb) || !ink2_dalloc(f, (void **)&f->mv_pool[l], mb))
+        return osmos_fail(err, "the drafter: GPU memory refused (the drafter's KV cache pool)");
+      f->kv_bytes += 2 * mb;
+    }
+  }
   for (int l = 0; l < m->n_layers; l++)
   {
     const AttnCoreDesc ld = mtp_desc(f, l, B);
@@ -200,6 +214,8 @@ bool ink2_mtp_seq_make(Ink2Seq *s)
   for (int l = 0; l < f->mtp->n_layers; l++)
   {
     s->mrows[l] = ring_rows(f, l);
+    if (!s->mrows[l]) /* full MTP layer: shared f->mk_pool / f->mv_pool via s->kv */
+      continue;
     const uint64_t bytes = (uint64_t)s->mrows[l] * KV * 2;
     if (ledger_malloc(f->ledger, (void **)&s->mk[l], bytes) != hipSuccess ||
         ledger_malloc(f->ledger, (void **)&s->mv[l], bytes) != hipSuccess)
@@ -281,8 +297,12 @@ bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char er
          ops_rms(d->kctx, INK2_MTP_HEAD, INK2_MTP_HEAD, d->k_norm_ctx[l], m->eps, n * (uint32_t)m->n_kv_heads,
                  d->kctx, INK2_MTP_HEAD, NULL) &&
          q4x_df_rope_from(d->kctx, n, (uint32_t)m->n_kv_heads, KV, from, m->rope_base, NULL) &&
-         ink2_mtp_kv_put(s->mk[l], s->mrows[l], d->kctx, n, KV, from, NULL) &&
-         ink2_mtp_kv_put(s->mv[l], s->mrows[l], d->vctx, n, KV, from, NULL);
+         (m->local[l] ? (ink2_mtp_kv_put(s->mk[l], s->mrows[l], d->kctx, n, KV, from, NULL) &&
+                         ink2_mtp_kv_put(s->mv[l], s->mrows[l], d->vctx, n, KV, from, NULL))
+                      : (ink2_mtp_kv_put_paged(f->mk_pool[l], s->kv.d_pages, KV_PAGE_TOKENS, d->kctx, n, KV, from,
+                                               NULL) &&
+                         ink2_mtp_kv_put_paged(f->mv_pool[l], s->kv.d_pages, KV_PAGE_TOKENS, d->vctx, n, KV, from,
+                                               NULL)));
   }
   ok = ok && hipMemcpyAsync(s->mlast, taps + (uint64_t)(n - 1) * K * C, (uint64_t)K * C * 4, hipMemcpyDeviceToDevice,
                             NULL) == hipSuccess &&
@@ -324,12 +344,16 @@ static bool layer(Ink2Forward *f, Ink2Seq *const *s, uint32_t lanes, int l, uint
   {
     const int32_t pos = s[i]->pos;
     int32_t from = s[i]->mfrom;
-    if ((int64_t)pos - from > (int64_t)s[i]->mrows[l]) /* the ring's newest */
+    if (m->local[l] && (int64_t)pos - from > (int64_t)s[i]->mrows[l]) /* the local ring's newest */
       from = pos - (int32_t)s[i]->mrows[l];
     const uint64_t r0 = (uint64_t)i * B;
     ast[i] = (AttnStep){.q = d->q + r0 * Q, .n_tok = B, .pos0 = (uint32_t)pos, .out = d->att + r0 * Q,
-                        .keys = {.k = s[i]->mk[l], .v = s[i]->mv[l], .key0 = (uint32_t)from,
-                                 .own_k = d->kb + r0 * KV, .own_v = d->vb + r0 * KV}};
+                        .keys = {.k = m->local[l] ? s[i]->mk[l] : f->mk_pool[l],
+                                 .v = m->local[l] ? s[i]->mv[l] : f->mv_pool[l],
+                                 .key0 = (uint32_t)from,
+                                 .own_k = d->kb + r0 * KV,
+                                 .own_v = d->vb + r0 * KV,
+                                 .block_table = m->local[l] ? NULL : s[i]->kv.d_pages}};
   }
   ok = ok && attn_core_run_many(d->attn[l], ast, lanes, NULL);
   return ok && dmat(f, L->o, d->wo[l], d->ob, NULL, NULL, NULL, d->att, n, &att) &&

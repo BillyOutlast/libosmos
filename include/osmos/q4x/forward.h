@@ -45,6 +45,7 @@ typedef struct Q4xOptions
                       IQ2_S layer's scaled by its cost) */
   bool no_int8;    /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx) */
 } Q4xOptions;
 
 Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t max_ctx, uint32_t max_tokens,
@@ -54,6 +55,11 @@ void q4x_forward_destroy(Q4xForward *f);
 void q4x_forward_probe(Q4xForward *f, q4x_probe_fn fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
 uint64_t q4x_forward_bytes(const Q4xForward *f);
+uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
+uint32_t q4x_forward_kv_pages(const Q4xForward *f);
+uint32_t q4x_forward_kv_used(const Q4xForward *f);
+bool q4x_forward_kv_full(const Q4xForward *f);
+void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us);
 /* npu_run's calls, launches and the host's time in them; the parts wanted, and those the tables' whole entries gave */
@@ -64,6 +70,7 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR]);
 bool q4x_seq_reset_to(Q4xSeq *s, char err[OSMOS_ERR]); /* oseq_reset's (osmos/run/engine.h) */
 void q4x_seq_destroy(Q4xSeq *s);
 int32_t q4x_seq_position(const Q4xSeq *s);
+uint32_t q4x_seq_pages(const Q4xSeq *s);
 uint32_t q4x_seq_reach(const Q4xSeq *s);
 bool q4x_seq_rollback(Q4xSeq *s, uint32_t n);
 bool q4x_seq_prompt(Q4xSeq *s, uint32_t end);

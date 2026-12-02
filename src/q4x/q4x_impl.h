@@ -8,6 +8,8 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/mem/kv_pool.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/rowread.h"
 #include "osmos/mem/rowstream.h"
 #include "osmos/npu/npu.h"
@@ -95,6 +97,13 @@ struct Q4xForward
   Q4xRope rope; /* every rotation's: plain to the native context, YaRN past it (q4x_rope) */
   Q4xBuf b;
   AttnCore *attn; /* the full layers' attention (attn_core: its scratch b.fa, borrowed) */
+  KvPool *kv_pool; /* shared physical KV page pool across all sequences */
+  uint8_t *kc_pool[Q4X_MAX_LAYERS], *vc_pool[Q4X_MAX_LAYERS]; /* attention layers' paged Q8_0 KV slabs */
+  float *ixk_pool[Q4X_MAX_LAYERS]; /* attention layers' paged QSA pooled indexer keys */
+  uint8_t *mkc_pool, *mvc_pool; /* MTP head's paged Q8_0 KV slabs (when mtp != NULL) */
+  float *mixk_pool; /* MTP head's paged QSA pooled indexer keys (when mtp != NULL) */
+  uint64_t kv_bytes; /* total bytes of physical KV pool slabs (counted in fixed_bytes / bufs) */
+  bool kv_full; /* true when last step or load was refused due to KV pool exhaustion */
   Q4xMtpBuf m;
   q4x_probe_fn probe;
   void *probe_arg;
@@ -179,17 +188,17 @@ struct Q4xSeq
   int32_t pos;
   int32_t prompt_end; /* q4x_seq_prompt's: no logits for its tokens before prompt_end - 1 (0: none) */
   float *ssm[Q4X_MAX_LAYERS], *conv[Q4X_MAX_LAYERS]; /* a DeltaNet layer's S and conv history, Q4X_SLOTS each */
-  uint8_t *kc[Q4X_MAX_LAYERS], *vc[Q4X_MAX_LAYERS];  /* an attention layer's cache (Q8_0 rows: q4x_kv_put) */
-  float *ixk[Q4X_MAX_LAYERS], *ixr[Q4X_MAX_LAYERS];  /* its indexer's pooled keys (a block's), raw keys' ring */
+  float *ixr[Q4X_MAX_LAYERS];                        /* an attention layer's raw indexer keys' O(1) ring */
+  KvSeqPages kv;                                     /* shared KV pool page table (target QSA + MTP head) */
   float *ple_hist;                                   /* the n-gram layer's conv history, Q4X_SLOTS of them */
   uint32_t cur, back;                                /* the rings' latest slot, and the states kept behind it */
   int32_t last[Q4X_MAX_NGRAM + Q4X_MAX_BACK];        /* its last tokens, the latest first (a rollback's too) */
   int n_last;
-  /* with an MTP head: its cache, the main model's h of position pend_pos (-1: none, zeros), its last step's place */
-  uint8_t *mkc, *mvc;
-  float *mixk, *mixr; /* the head's indexer's */
+  /* with an MTP head: its raw keys' O(1) ring, the main model's h of position pend_pos (-1: none), last step's place */
+  float *mixr;
   float *pend;
   int32_t pend_pos, step_pos0;
+  int32_t mtp_own; /* the head's cache rows [0, mtp_own) this conversation's: seeded, loaded or zeroed (no other lane's) */
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the
@@ -262,7 +271,8 @@ typedef struct Q4xRun
 typedef struct Q4xCache
 {
   uint8_t *kc, *vc;
-  float *ixk, *ixr; /* its indexer's pooled keys and ring (QSA) */
+  float *ixk, *ixr;           /* its indexer's pooled keys and ring (QSA) */
+  const int32_t *block_table; /* sequence's device physical page table */
   int32_t pos;
   uint32_t t0, n;
 } Q4xCache;
@@ -277,6 +287,8 @@ bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tok
 
 /* hip_q4x_resident.c's, for hip_q4x_make.c */
 bool q4x_buffers(Q4xForward *f, char *err);
+uint64_t q4x_kv_pool_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t kv_tokens);
+bool q4x_kv_pool_make(Q4xForward *f, uint32_t kv_tokens, char *err);
 bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err);
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev);
 bool q4x_mtp_buffers(Q4xForward *f, char *err);

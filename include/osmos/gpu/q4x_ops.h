@@ -129,9 +129,14 @@ typedef struct Q4xKvPutRun
   const float *k, *v;
   void *kc, *vc;
   uint32_t n_tok;
+  int32_t pos0;               /* logical token 0 position (used when block_table != NULL) */
+  const int32_t *block_table; /* physical page table (NULL: contiguous kc/vc at token 0) */
+  uint32_t page_size;         /* tokens per physical page (power of 2; 0 iff block_table == NULL) */
 } Q4xKvPutRun;
 
 bool q4x_kv_put(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, void *stream);
+bool q4x_kv_put_paged(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, int32_t pos0,
+                      const int32_t *block_table, uint32_t page_size, void *stream);
 bool q4x_kv_put_runs(const Q4xKvPutRun *runs, uint32_t n_runs, uint32_t values, void *stream);
 /* QSA's picks (q4x_ix_pick): a token's blocks of `ratio` keys, `blocks` at most - sel[t][i] ascending, npick[t] of
    them; npick[t] the token's visible blocks every one (none read from sel) */
@@ -169,6 +174,8 @@ typedef struct Q4xIxPoolRun
   float *ring, *pooled;
   uint32_t n_tok;
   int32_t pos0;
+  const int32_t *block_table; /* physical page table for pooled (NULL: contiguous) */
+  uint32_t page_size;         /* tokens per physical page (multiple of ratio; 0 iff block_table == NULL) */
 } Q4xIxPoolRun;
 
 typedef struct Q4xIxPickRun
@@ -177,6 +184,8 @@ typedef struct Q4xIxPickRun
   int32_t *sel, *npick;
   uint32_t n_tok;
   int32_t pos0;
+  const int32_t *block_table; /* physical page table for pooled (NULL: contiguous) */
+  uint32_t page_size;         /* tokens per physical page (multiple of ratio; 0 iff block_table == NULL) */
 } Q4xIxPickRun;
 
 bool q4x_ix_q(const float *x, uint32_t n_tok, uint32_t heads, const Q4xRope *rope, const float *norm, float eps,

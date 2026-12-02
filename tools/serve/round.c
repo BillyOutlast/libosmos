@@ -86,6 +86,67 @@ static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t 
   }
 }
 
+static uint32_t pages_for(uint32_t tokens, uint32_t pt)
+{
+  return tokens ? (tokens + pt - 1) / pt : 0;
+}
+
+/* true iff an ANSWERING lane will feed a token in this round (not ending on its pending token ln->t) */
+static bool lane_will_step(const Multi *m, const Lane *ln)
+{
+  if (ln->st != ANSWERING)
+    return false;
+  return !server_eos(m->sv, ln->t) && ln->produced + 1 < ln->limit &&
+         (uint32_t)oseq_position(ln->c.s) + 1 < m->sv->max_ctx;
+}
+
+/* Step A: before printing any token, guarantee enough free KV pages for every stepping ANSWERING lane's mandatory
+   next token using Tier 1 (idle eviction) -> Tier 3 (lossless READING preemption) -> Tier 4 (youngest ANSWERING
+   victim refusal, leaving sibling lanes untouched) */
+static void ensure_decode_pages(Multi *m)
+{
+  const uint32_t pt = multi_kv_page_tokens(m);
+  for (;;)
+  {
+    uint32_t need = 0, ending = 0; /* ending: the pages of lanes this round ends (their last token pending) */
+    for (int i = 0; i < m->n; i++)
+    {
+      const Lane *ln = &m->lane[i];
+      if (ln->st == ANSWERING && !lane_will_step(m, ln))
+        ending += oseq_pages(ln->c.s);
+      if (!lane_will_step(m, ln))
+        continue;
+      const uint32_t cur = oseq_pages(ln->c.s);
+      const uint32_t want = pages_for((uint32_t)oseq_position(ln->c.s) + 1, pt);
+      if (want > cur)
+        need += want - cur;
+    }
+    if (!need)
+      return;
+    /* an ending lane goes IDLE in lanes_of, before the batch: its pages the batch's retry reclaims (Tier 1) */
+    if (multi_reclaim_idle(m, need, -1) + ending >= need)
+      return;
+    if (multi_preempt_reading(m, 0))
+      continue;
+    int victim = -1; /* a stepping lane holding pages: one ending this round (its last token pending) ends whole */
+    for (int i = 0; i < m->n; i++)
+    {
+      const Lane *ln = &m->lane[i];
+      if (!lane_will_step(m, ln) || !oseq_pages(ln->c.s))
+        continue;
+      if (victim < 0 || ln->used > m->lane[victim].used)
+        victim = i;
+    }
+    if (victim < 0)
+      return;
+    Lane *v = &m->lane[victim];
+    out("NOTE kv-pool: refusing lane %d rid=%lld (KV cache pool full; %u pages freed)\n", victim, v->g.rid,
+        oseq_pages(v->c.s));
+    osmos_fail(v->c.err, "KV cache pool full");
+    lane_fail(m, v);
+  }
+}
+
 /* the round's lanes in order (a greedy one's token printed first: one at its end left out); the drafting ones' drafts
    and per-token confidences all at once (oseq_draft_all) - a drafter's failure every drafted lane's */
 static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k)
@@ -111,9 +172,40 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
     n++;
   }
   const int slack = (int)m->sv->round_tokens - n;
+  const uint32_t pt = multi_kv_page_tokens(m), block = osmos_block(m->sv->e);
+  uint32_t need1 = 0;
   for (int j = 0; j < n; j++)
-    if (go[j]->g.spec && slack > 0 && lane_cap(m, go[j], 1) > 0)
-      at[nd] = j, ds[nd] = go[j]->c.s, ys[nd++] = go[j]->t;
+  {
+    const uint32_t cur = oseq_pages(go[j]->c.s);
+    const uint32_t p1 = pages_for((uint32_t)oseq_position(go[j]->c.s) + 1, pt);
+    if (p1 > cur)
+      need1 += p1 - cur;
+  }
+  uint32_t free_p = multi_kv_free(m, NULL);
+  if (free_p < need1)
+    free_p = multi_reclaim_idle(m, need1, -1);
+  uint32_t spare = free_p > need1 ? free_p - need1 : 0;
+  for (int j = 0; j < n; j++)
+  {
+    if (!go[j]->g.spec || slack <= 0 || lane_cap(m, go[j], 1) <= 0)
+      continue;
+    /* Tier 2 draft pressure guard: only let a lane draft across a 512-token page boundary when spare pages exist */
+    const uint32_t pos = (uint32_t)oseq_position(go[j]->c.s);
+    const uint32_t p1 = pages_for(pos + 1, pt), pd = pages_for(pos + block + 1, pt);
+    const uint32_t extra = pd > p1 ? pd - p1 : 0;
+    if (extra > 0)
+    {
+      if (spare < extra)
+      {
+        free_p = multi_reclaim_idle(m, need1 + extra, -1);
+        spare = free_p > need1 ? free_p - need1 : 0;
+      }
+      if (spare < extra)
+        continue;
+      spare -= extra;
+    }
+    at[nd] = j, ds[nd] = go[j]->c.s, ys[nd++] = go[j]->t;
+  }
   int cnt[MAX_LANES];
   char err[OSMOS_ERR] = "";
   const float cum_min = m->sv->draft_cum > 0.0f
@@ -152,11 +244,42 @@ void round_all(Multi *m)
   int kd[MAX_LANES], cap[MAX_LANES], take[MAX_LANES];
   Entry in[MAX_LANES];
   int nin = 0, total = 0;
+  ensure_decode_pages(m);
   const int n = lanes_of(m, go, dr, cf, kd);
   for (int j = 0; j < n; j++)
     cap[j] = go[j]->g.spec ? lane_cap(m, go[j], kd[j]) : 0;
   const uint32_t slack = (int)sv->round_tokens > n ? sv->round_tokens - (uint32_t)n : 0;
   draft_rank_alloc((uint32_t)n, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack, take);
+  /* Tier 2 verify page budget: trim draft overshoot if spare KV pages are tight */
+  {
+    const uint32_t pt = multi_kv_page_tokens(m);
+    uint32_t need1 = 0;
+    for (int j = 0; j < n; j++)
+    {
+      const uint32_t cur = oseq_pages(go[j]->c.s);
+      const uint32_t p1 = pages_for((uint32_t)oseq_position(go[j]->c.s) + 1, pt);
+      if (p1 > cur)
+        need1 += p1 - cur;
+    }
+    const uint32_t free_p = multi_kv_free(m, NULL);
+    uint32_t spare = free_p > need1 ? free_p - need1 : 0;
+    for (int j = 0; j < n; j++)
+    {
+      if (!take[j])
+        continue;
+      const uint32_t pos = (uint32_t)oseq_position(go[j]->c.s);
+      const uint32_t p1 = pages_for(pos + 1, pt), pk = pages_for(pos + 1 + (uint32_t)take[j], pt);
+      const uint32_t extra = pk > p1 ? pk - p1 : 0;
+      if (extra <= spare)
+        spare -= extra;
+      else
+      {
+        const uint32_t max_pos = (p1 + spare) * pt;
+        take[j] = max_pos > pos + 1 ? (int)(max_pos - (pos + 1)) : 0;
+        spare = 0;
+      }
+    }
+  }
   for (int j = 0; j < n; j++)
   {
     Lane *ln = go[j];
@@ -171,12 +294,54 @@ void round_all(Multi *m)
   if (!total)
     return;
   char err[OSMOS_ERR] = "";
+  for (;;)
+  {
+    if (osmos_batch(sv->e, seqs, toks, (uint32_t)total, err))
+      break;
+    if (osmos_kv_full(sv->e))
+    {
+      const uint32_t before = multi_kv_free(m, NULL);
+      uint32_t after = multi_reclaim_idle(m, before + 1, -1);
+      if (after <= before && multi_preempt_reading(m, 0))
+        after = multi_kv_free(m, NULL);
+      if (after > before)
+        continue;
+      /* Tier 4 fallback: drop only the youngest ANSWERING lane in this batch and retry surviving lanes */
+      int v = 0;
+      for (int j = 1; j < nin; j++)
+        if (in[j].ln->used > in[v].ln->used)
+          v = j;
+      Lane *vl = in[v].ln;
+      out("NOTE kv-pool: refusing lane rid=%lld (KV cache pool full; %u pages freed)\n", vl->g.rid, oseq_pages(vl->c.s));
+      osmos_fail(vl->c.err, "KV cache pool full");
+      lane_fail(m, vl);
+      for (int j = v; j + 1 < nin; j++)
+        in[j] = in[j + 1];
+      nin--;
+      if (!nin)
+        return;
+      total = 0;
+      for (int j = 0; j < nin; j++)
+      {
+        const int len = in[j].k + 1;
+        if (in[j].off != total)
+          memmove(toks + total, toks + in[j].off, (size_t)len * sizeof *toks);
+        in[j].off = total;
+        for (int i = 0; i < len; i++)
+          seqs[total + i] = in[j].ln->c.s;
+        total += len;
+      }
+      continue;
+    }
+    for (int j = 0; j < nin; j++)
+      snprintf(in[j].ln->c.err, sizeof in[j].ln->c.err, "%s", err), lane_fail(m, in[j].ln);
+    return;
+  }
   bool any_greedy = false;
   for (int j = 0; j < nin; j++)
     any_greedy |= !osmos_sampled(&in[j].ln->g.samp);
   /* greedy picks in one launch when any active lane is greedy; sampled lanes draw their own rows below */
-  if (!osmos_batch(sv->e, seqs, toks, (uint32_t)total, err) ||
-      (any_greedy && !osmos_greedy(sv->e, 0, (uint32_t)total, picks, err)))
+  if (any_greedy && !osmos_greedy(sv->e, 0, (uint32_t)total, picks, err))
   {
     for (int j = 0; j < nin; j++)
       snprintf(in[j].ln->c.err, sizeof in[j].ln->c.err, "%s", err), lane_fail(m, in[j].ln);

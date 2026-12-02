@@ -26,6 +26,8 @@ bool lfm3_shortconv_runs(const Lfm3ConvRun *runs, uint32_t n_runs, uint32_t dim,
                          uint32_t slots, void *stream);
 bool lfm3_kv_turn(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim, const Q4xRope *from, const Q4xRope *to,
                   void *stream);
+bool lfm3_kv_turn_paged(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim, const Q4xRope *from,
+                        const Q4xRope *to, const int32_t *block_table, uint32_t page_size, void *stream);
 
 #endif
 

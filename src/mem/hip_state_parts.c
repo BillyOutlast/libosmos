@@ -13,17 +13,16 @@ uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n)
   return b;
 }
 
-/* a part between the device and a sink or source in pieces through bounce (STATE_CHUNK bytes), every byte moved
-   into the sum in order */
-static bool move(const StatePart *p, uint8_t *bounce, StateSink sink, StateSource src, void *ctx, uint64_t *sum)
+/* move one contiguous device range [dev, dev + bytes) through bounce, folding bytes into sum */
+static bool move_span(uint8_t *dev, uint64_t bytes, uint8_t *bounce, StateSink sink, StateSource src, void *ctx,
+                      uint64_t *sum)
 {
-  for (uint64_t done = 0; done < p->bytes;)
+  for (uint64_t done = 0; done < bytes;)
   {
-    const uint64_t n = p->bytes - done < STATE_CHUNK ? p->bytes - done : STATE_CHUNK;
-    uint8_t *dev = (uint8_t *)p->dev + done;
+    const uint64_t n = bytes - done < STATE_CHUNK ? bytes - done : STATE_CHUNK;
     if (sink)
     {
-      if (hipMemcpy(bounce, dev, n, hipMemcpyDeviceToHost) != hipSuccess)
+      if (hipMemcpy(bounce, dev + done, n, hipMemcpyDeviceToHost) != hipSuccess)
         return false;
       *sum = fnv(bounce, n, *sum);
       if (!sink(ctx, bounce, n))
@@ -34,9 +33,30 @@ static bool move(const StatePart *p, uint8_t *bounce, StateSink sink, StateSourc
       if (!src(ctx, bounce, n))
         return false;
       *sum = fnv(bounce, n, *sum);
-      if (hipMemcpy(dev, bounce, n, hipMemcpyHostToDevice) != hipSuccess)
+      if (hipMemcpy(dev + done, bounce, n, hipMemcpyHostToDevice) != hipSuccess)
         return false;
     }
+    done += n;
+  }
+  return true;
+}
+
+/* a part between the device and a sink or source in pieces through bounce (STATE_CHUNK bytes), every byte moved
+   into the sum in order (contiguous when pages == NULL, else logical pages 0 .. via pages[pg] * page_bytes) */
+static bool move(const StatePart *p, uint8_t *bounce, StateSink sink, StateSource src, void *ctx, uint64_t *sum)
+{
+  if (!p->pages)
+    return move_span((uint8_t *)p->dev, p->bytes, bounce, sink, src, ctx, sum);
+  if (!p->page_bytes)
+    return p->bytes == 0;
+  for (uint64_t done = 0, pg = 0; done < p->bytes; pg++)
+  {
+    const int32_t phys = p->pages[pg];
+    if (phys < 0)
+      return false;
+    const uint64_t n = p->bytes - done < p->page_bytes ? p->bytes - done : p->page_bytes;
+    if (!move_span((uint8_t *)p->dev + (uint64_t)phys * p->page_bytes, n, bounce, sink, src, ctx, sum))
+      return false;
     done += n;
   }
   return true;
@@ -100,16 +120,56 @@ const char *state_tokens_check(const int32_t *t, int64_t n, uint32_t vocab)
 
 const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out)
 {
-  for (int i = 0; i < n; out += p[i].bytes, i++)
-    if (p[i].bytes && hipMemcpy(out, p[i].dev, p[i].bytes, hipMemcpyDeviceToHost) != hipSuccess)
-      return "a GPU copy failed (the mark's save)";
+  for (int i = 0; i < n; i++)
+  {
+    if (!p[i].bytes)
+      continue;
+    if (!p[i].pages)
+    {
+      if (hipMemcpy(out, p[i].dev, p[i].bytes, hipMemcpyDeviceToHost) != hipSuccess)
+        return "a GPU copy failed (the mark's save)";
+      out += p[i].bytes;
+      continue;
+    }
+    if (!p[i].page_bytes)
+      return "a paged state part without page_bytes";
+    for (uint64_t done = 0, pg = 0; done < p[i].bytes; pg++)
+    {
+      const int32_t phys = p[i].pages[pg];
+      const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
+      if (phys < 0 ||
+          hipMemcpy(out, (uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes, m, hipMemcpyDeviceToHost) != hipSuccess)
+        return "a GPU copy failed (the mark's save)";
+      out += m, done += m;
+    }
+  }
   return NULL;
 }
 
 const char *state_parts_from_host(const StatePart *p, int n, const uint8_t *in)
 {
-  for (int i = 0; i < n; in += p[i].bytes, i++)
-    if (p[i].bytes && hipMemcpy(p[i].dev, in, p[i].bytes, hipMemcpyHostToDevice) != hipSuccess)
-      return "a GPU copy failed (the mark's load)";
+  for (int i = 0; i < n; i++)
+  {
+    if (!p[i].bytes)
+      continue;
+    if (!p[i].pages)
+    {
+      if (hipMemcpy(p[i].dev, in, p[i].bytes, hipMemcpyHostToDevice) != hipSuccess)
+        return "a GPU copy failed (the mark's load)";
+      in += p[i].bytes;
+      continue;
+    }
+    if (!p[i].page_bytes)
+      return "a paged state part without page_bytes";
+    for (uint64_t done = 0, pg = 0; done < p[i].bytes; pg++)
+    {
+      const int32_t phys = p[i].pages[pg];
+      const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
+      if (phys < 0 ||
+          hipMemcpy((uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes, in, m, hipMemcpyHostToDevice) != hipSuccess)
+        return "a GPU copy failed (the mark's load)";
+      in += m, done += m;
+    }
+  }
   return NULL;
 }

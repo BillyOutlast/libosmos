@@ -93,9 +93,11 @@ int main() {
   Q35Weights* w = q35_weights_create(g, err);
   OK(w);
   V = (uint32_t) w->geo.n_vocab;
-  const Q35Options o = {64, 1024, 0};
+  Q35Options o = {64, 1024, 0};
+  o.kv_tokens = 4096;
   Q35Forward* f = q35_forward_create_with(w, &o, err);
   OK(f);
+  q35_forward_kv_shuffle(f, 0x350220ULL);
   const int32_t* t = ids.data();
 
   // rollback: the decoded rows again after a drop of K
@@ -172,7 +174,57 @@ int main() {
   }
 
   for (Q35Seq* s : {a, b, c, d}) q35_seq_destroy(s);
+  CHECK(q35_forward_kv_used(f) == 0);
+
+  // cross-512 shuffled-page mark trim + tight 1-page non-breaking refusal
+  {
+    std::vector<int32_t> long_ids(600);
+    for (size_t i = 0; i < long_ids.size(); i++) long_ids[i] = ids[i % ids.size()];
+    Q35Seq* p = q35_seq_create(f, err);
+    OK(p);
+    for (uint32_t at = 0; at < 510; at += 64) {
+      const uint32_t m = 510 - at < 64 ? 510 - at : 64;
+      feed(f, p, long_ids.data() + at, m);
+    }
+    CHECK(q35_seq_position(p) == 510 && q35_seq_pages(p) == 1);
+    std::vector<uint8_t> mk(q35_seq_mark_bytes(p));
+    OK(q35_seq_mark_save(p, mk.data(), mk.size(), err));
+    const std::vector<float> r10 = feed(f, p, long_ids.data() + 510, 10);
+    CHECK(q35_seq_position(p) == 520 && q35_seq_pages(p) == 2);
+    OK(q35_seq_mark_load(p, mk.data(), mk.size(), err));
+    CHECK(q35_seq_position(p) == 510 && q35_seq_pages(p) == 1);
+    CHECK(same(feed(f, p, long_ids.data() + 510, 10), r10));
+    q35_seq_destroy(p);
+    CHECK(q35_forward_kv_used(f) == 0);
+    std::printf("  cross-512 shuffled pages + mark page trim: bit-exact\n");
+  }
   q35_forward_destroy(f);
+
+  // tight 1-page pool non-breaking refusal
+  {
+    Q35Options ot = {64, 1024, 0};
+    ot.kv_tokens = 512;
+    Q35Forward* ft = q35_forward_create_with(w, &ot, err);
+    OK(ft);
+    CHECK(q35_forward_kv_pages(ft) == 1);
+    Q35Seq* s = q35_seq_create(ft, err);
+    OK(s);
+    for (uint32_t at = 0; at < 480; at += 60) {
+      const uint32_t m = 60;
+      OK(q35_step_runs(ft, &s, &m, 1, t, err));
+    }
+    CHECK(q35_seq_position(s) == 480 && q35_seq_pages(s) == 1);
+    const uint32_t m60 = 60, m20 = 20;
+    osmos_clear(err);
+    CHECK(!q35_step_runs(ft, &s, &m60, 1, t, err) && q35_forward_kv_full(ft) && q35_seq_position(s) == 480);
+    osmos_clear(err);
+    OK(q35_step_runs(ft, &s, &m20, 1, t, err));
+    CHECK(!q35_forward_kv_full(ft) && q35_seq_position(s) == 500);
+    q35_seq_destroy(s);
+    CHECK(q35_forward_kv_used(ft) == 0);
+    q35_forward_destroy(ft);
+    std::printf("  tight 1-page pool: non-breaking refusal on page 2, sequence healthy inside page 1\n");
+  }
   q35_weights_destroy(w);
   gguf_destroy(g);
   std::printf("[test_q35_seq_gpu] ok\n");

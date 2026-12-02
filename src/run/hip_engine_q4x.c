@@ -98,10 +98,32 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Q4xGeometry *g = &m->w->geo;
+    const uint64_t kv_slab = (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
+    const uint64_t ix_slab = g->ix_ratio ? (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * Q4X_IX_DIM * 4u : 0;
+    uint64_t page_b = 0;
+    for (int l = 0; l < g->n_layers; l++)
+      if (!g->recurrent[l])
+        page_b += 2 * kv_slab + ix_slab;
+    if (e->mtp)
+      page_b += 2 * kv_slab + ix_slab;
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
-  const Q4xOptions qo = {o->max_ctx,  step,
-                         o->stream_ngram, NULL, 0, e->df, o->budget, ledger,
-                         o->npu, o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN, o->no_int8};
+  const Q4xOptions qo = {.max_ctx = o->max_ctx,
+                         .max_tokens = step,
+                         .stream_ngram = o->stream_ngram,
+                         .dflash = e->df,
+                         .budget = o->budget,
+                         .ledger = ledger,
+                         .npu = o->npu,
+                         .npu_share = o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN,
+                         .no_int8 = o->no_int8,
+                         .kv_tokens = kv_tokens};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1);
@@ -115,7 +137,10 @@ static uint64_t e_identity(const void *p) { return q4x_identity(((const Eng *)p)
 
 static void e_stats(const void *p, OsmosStats *s)
 {
-  s->budget = q4x_forward_bytes(((const Eng *)p)->f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  const Q4xForward *f = ((const Eng *)p)->f;
+  s->budget = q4x_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  s->kv_bytes = q4x_forward_kv_bytes(f), s->kv_pages = q4x_forward_kv_pages(f);
+  s->kv_used = q4x_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, at their rows), Q4X_MAX_RUNS at a time; a
@@ -208,6 +233,9 @@ static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_
   return q4x_seq_mark_load(s, in, bytes, err);
 }
 
+static bool e_kv_full(const void *p) { return q4x_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return q4x_seq_pages(s); }
+
 const OsmosFamily osmos_q4x = {
     "qwen4exp",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
@@ -219,4 +247,6 @@ const OsmosFamily osmos_q4x = {
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
     e_whole,
     e_round_tokens,
+    e_kv_full,
+    s_pages,
 };

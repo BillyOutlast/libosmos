@@ -64,9 +64,10 @@ __device__ inline uint32_t token_len(uint32_t pos, uint32_t window, uint32_t lis
 
 template <int HD, int G>
 __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
-                                   uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots, float scale,
-                                   uint32_t list_max, uint32_t parts, const uint32_t* list, const uint32_t* list_len,
-                                   uint32_t ti, float* ml, float* po) {
+                                   uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots,
+                                   const int32_t* pages, uint32_t page_shift, float scale, uint32_t list_max,
+                                   uint32_t parts, const uint32_t* list, const uint32_t* list_len, uint32_t ti,
+                                   float* ml, float* po) {
   constexpr int L = HD / 32;
   const uint32_t lane = threadIdx.x % 32, kvh = blockIdx.x;
   const uint32_t part = blockIdx.y * kWarps + threadIdx.x / 32;
@@ -85,9 +86,12 @@ __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const 
     for (int j = 0; j < L; j++) qv[h][j] = qh[j] * scale, o[h][j] = 0.0f;
     m[h] = -INFINITY, l[h] = 0.0f;
   }
+  const uint32_t page_mask = pages ? (1u << page_shift) - 1u : 0u;
   for (uint32_t k = k0; k < k1; k++) {
     float kv[L], vv[L];
-    const uint64_t p = list ? list[k] : keys.lo + k, at = slots ? p % slots : p;
+    const uint64_t p = list ? list[k] : keys.lo + k;
+    const uint64_t at = pages ? (((uint64_t) (uint32_t) pages[p >> page_shift] << page_shift) + (p & page_mask))
+                              : (slots ? p % slots : p);
     row_vals<L>(kc, row, at, c, kv);
     row_vals<L>(vc, row, at, c, vv);
 #pragma unroll
@@ -117,12 +121,13 @@ __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const 
 template <int HD, int G>
 __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                              uint32_t heads, uint32_t kv_heads, uint32_t pos0,
-                                                             uint32_t window, uint32_t slots, float scale,
-                                                             uint32_t list_max, uint32_t parts, const uint32_t* list,
+                                                             uint32_t window, uint32_t slots, const int32_t* pages,
+                                                             uint32_t page_shift, float scale, uint32_t list_max,
+                                                             uint32_t parts, const uint32_t* list,
                                                              const uint32_t* list_len, float* ml, float* po) {
   const uint32_t t = blockIdx.z;
-  decode_body<HD, G>(q + (uint64_t) t * heads * HD, kc, vc, heads, kv_heads, pos0 + t, window, slots, scale, list_max,
-                     parts, list, list_len, t, ml, po);
+  decode_body<HD, G>(q + (uint64_t) t * heads * HD, kc, vc, heads, kv_heads, pos0 + t, window, slots, pages,
+                     page_shift, scale, list_max, parts, list, list_len, t, ml, po);
 }
 
 // a block a (token, query head), a thread a dim: the parts in order, the gate's sigmoid on the result - a gate a
@@ -164,9 +169,9 @@ inline uint64_t scratch_floats(uint32_t heads, uint32_t max_tokens) {
 
 template <int HD>
 inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_t n_tok, uint32_t heads,
-                   uint32_t kv_heads, uint32_t pos0, uint32_t window, uint32_t slots, uint32_t gate_span,
-                   const uint32_t* list, const uint32_t* list_len, uint32_t len, const float* gate, float* scratch,
-                   float* out, hipStream_t s) {
+                   uint32_t kv_heads, uint32_t pos0, uint32_t window, uint32_t slots, const int32_t* pages,
+                   uint32_t page_shift, uint32_t gate_span, const uint32_t* list, const uint32_t* list_len,
+                   uint32_t len, const float* gate, float* scratch, float* out, hipStream_t s) {
   // keys a warp: at least 16, the parts at most Q35_ATTN_PARTS a (token, head) - each token's split its own
   // (part_keys), the grid the most parts any token of the call wants
   // (a shorter token may want more parts than the longest - 8,703 keys 512 of 17, 8,706 484 of 18: the most of any)
@@ -184,8 +189,8 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
   const dim3 grid(kv_heads, blocks, n_tok);
   const float scale = 1.0f / sqrtf((float) HD);
 #define Q35_DECODE(G)                                                                                              \
-  decode_kernel<HD, G><<<grid, 32 * kWarps, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots, scale,        \
-                                                     list_max, parts, list, list_len, ml, po)
+  decode_kernel<HD, G><<<grid, 32 * kWarps, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots, pages,        \
+                                                     page_shift, scale, list_max, parts, list, list_len, ml, po)
   switch (heads / kv_heads) {
     case 1: Q35_DECODE(1); break;
     case 2: Q35_DECODE(2); break;
@@ -202,7 +207,8 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
 
 inline bool run(const float* q, const void* kc, const void* vc, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
                 uint32_t dim, const AttnShape* shape, uint32_t pos0, const uint32_t* list, const uint32_t* list_len,
-                uint32_t list_max, const float* gate, float* scratch, float* out, void* stream) {
+                uint32_t list_max, const float* gate, float* scratch, float* out, void* stream,
+                const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   const AttnShape sh = shape ? *shape : AttnShape{1, 0, 0};
   if (!q || !kc || !vc || !gate || !scratch || !out || !n_tok || n_tok > Q35_ATTN_DECODE_MAX || !kv_heads ||
       heads % kv_heads || heads / kv_heads > kGMax || heads / kv_heads == 0 ||
@@ -216,14 +222,14 @@ inline bool run(const float* q, const void* kc, const void* vc, uint32_t n_tok, 
   const hipStream_t s = launches::st(stream);
   const uint8_t *k8 = (const uint8_t*) kc, *v8 = (const uint8_t*) vc;
   return dim == (uint32_t) kHeadWide
-             ? launch<kHeadWide>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, sh.gate_span, list,
-                                 list_len, len, gate, scratch, out, s)
-             : launch<kHeadNarrow>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, sh.gate_span, list,
-                                   list_len, len, gate, scratch, out, s);
+             ? launch<kHeadWide>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, pages, page_shift,
+                                 sh.gate_span, list, list_len, len, gate, scratch, out, s)
+             : launch<kHeadNarrow>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, pages, page_shift,
+                                   sh.gate_span, list, list_len, len, gate, scratch, out, s);
 }
 
-constexpr uint32_t kManySmall = 8;    // common multi-lane decode batch (8 * 64B = 512B kernarg)
-constexpr uint32_t kManyMaxTok = 32;  // flattened tokens per multi-sequence launch (32 * 64B = 2KB kernarg)
+constexpr uint32_t kManySmall = 8;    // common multi-lane decode batch (8 * 72B = 576B kernarg)
+constexpr uint32_t kManyMaxTok = 32;  // flattened tokens per multi-sequence launch (32 * 72B = 2.3KB kernarg)
 
 struct Q35Tok {
   const float* q;
@@ -233,6 +239,7 @@ struct Q35Tok {
   float* out;
   const uint32_t* list;
   const uint32_t* list_len;
+  const int32_t* pages;
   uint32_t pos;
   uint32_t list_max;
 };
@@ -246,12 +253,12 @@ struct Q35Batch {
 // different positions, or LSA lists), computing the exact same parts and fmaf order as decode_kernel
 template <int HD, int G, uint32_t N>
 __global__ __launch_bounds__(32 * kWarps) void decode_many_kernel(Q35Batch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                                  uint32_t window, uint32_t slots, float scale,
-                                                                  uint32_t parts, float* ml, float* po) {
+                                                                  uint32_t window, uint32_t slots, uint32_t page_shift,
+                                                                  float scale, uint32_t parts, float* ml, float* po) {
   const uint32_t ti = blockIdx.z;
   const Q35Tok& tk = b.tok[ti];
-  decode_body<HD, G>(tk.q, tk.kc, tk.vc, heads, kv_heads, tk.pos, window, slots, scale, tk.list ? tk.list_max : 0,
-                     parts, tk.list, tk.list_len, ti, ml, po);
+  decode_body<HD, G>(tk.q, tk.kc, tk.vc, heads, kv_heads, tk.pos, window, slots, tk.pages, page_shift, scale,
+                     tk.list ? tk.list_max : 0, parts, tk.list, tk.list_len, ti, ml, po);
 }
 
 template <int HD, uint32_t N>
@@ -264,14 +271,16 @@ __global__ __launch_bounds__(HD) void merge_many_kernel(Q35Batch<N> b, const flo
 
 template <int HD, uint32_t N>
 inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, uint32_t kv_heads, uint32_t window,
-                          uint32_t slots, uint32_t gate_span, uint32_t parts, float* scratch, hipStream_t s) {
+                          uint32_t slots, uint32_t page_shift, uint32_t gate_span, uint32_t parts, float* scratch,
+                          hipStream_t s) {
   const uint32_t blocks = (parts + kWarps - 1) / kWarps;
   float* ml = scratch;
   float* po = scratch + (uint64_t) n_tok * heads * parts * 2;
   const dim3 grid(kv_heads, blocks, n_tok);
   const float scale = 1.0f / sqrtf((float) HD);
 #define Q35_DECODE_MANY(G)                                                                                         \
-  decode_many_kernel<HD, G, N><<<grid, 32 * kWarps, 0, s>>>(b, heads, kv_heads, window, slots, scale, parts, ml, po)
+  decode_many_kernel<HD, G, N><<<grid, 32 * kWarps, 0, s>>>(b, heads, kv_heads, window, slots, page_shift, scale,  \
+                                                            parts, ml, po)
   switch (heads / kv_heads) {
     case 1: Q35_DECODE_MANY(1); break;
     case 2: Q35_DECODE_MANY(2); break;
@@ -288,19 +297,22 @@ inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, 
 
 template <int HD>
 inline bool launch_many(const Q35Batch<kManyMaxTok>& b, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
-                        uint32_t window, uint32_t slots, uint32_t gate_span, uint32_t parts, float* scratch,
-                        hipStream_t s) {
+                        uint32_t window, uint32_t slots, uint32_t page_shift, uint32_t gate_span, uint32_t parts,
+                        float* scratch, hipStream_t s) {
   if (n_tok <= kManySmall) {
     Q35Batch<kManySmall> bs{};
     for (uint32_t i = 0; i < n_tok; i++) bs.tok[i] = b.tok[i];
-    return launch_many_n<HD, kManySmall>(bs, n_tok, heads, kv_heads, window, slots, gate_span, parts, scratch, s);
+    return launch_many_n<HD, kManySmall>(bs, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, parts,
+                                         scratch, s);
   }
-  return launch_many_n<HD, kManyMaxTok>(b, n_tok, heads, kv_heads, window, slots, gate_span, parts, scratch, s);
+  return launch_many_n<HD, kManyMaxTok>(b, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, parts,
+                                        scratch, s);
 }
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
                      uint64_t scratch_bytes, hipStream_t s) {
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
+  const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * d.dk, os = (uint64_t) d.heads * d.dv;
   const uint64_t gs = (uint64_t) d.heads * d.dv / span;
   const auto parts_of = [&](uint32_t pos, bool has_list, uint32_t list_max) -> uint32_t {
@@ -314,8 +326,10 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   };
   const auto flush = [&](const Q35Batch<kManyMaxTok>& b, uint32_t m, uint32_t parts) -> bool {
     return d.dk == (uint32_t) kHeadWide
-               ? launch_many<kHeadWide>(b, m, d.heads, d.kv_heads, d.window, d.slots, span, parts, scratch, s)
-               : launch_many<kHeadNarrow>(b, m, d.heads, d.kv_heads, d.window, d.slots, span, parts, scratch, s);
+               ? launch_many<kHeadWide>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, parts, scratch,
+                                        s)
+               : launch_many<kHeadNarrow>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, parts,
+                                          scratch, s);
   };
   Q35Batch<kManyMaxTok> b{};
   uint32_t m = 0, chunk_parts = 0;
@@ -331,6 +345,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
           st.out + (uint64_t) t * os,
           k.lists ? k.lists + (uint64_t) t * k.stride : nullptr,
           k.lists ? (const uint32_t*) k.counts + t : nullptr,
+          k.block_table,
           k.lists ? 0u : st.pos0 + t,
           k.lists ? k.stride : 0u,
       };

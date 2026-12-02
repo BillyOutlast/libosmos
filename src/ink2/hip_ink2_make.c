@@ -76,7 +76,8 @@ static AttnCoreDesc attn_desc(const Ink2Forward *f, bool full)
                         .gate = ATTN_GATE_VALUE,
                         .block = ATTN_BLOCK_TOKENS,
                         .max_tokens = f->max_tokens,
-                        .max_keys = full ? f->max_ctx : window + f->max_tokens + ATTN_TILE}; /* (a window's keys: tile-aligned) */
+                        .max_keys = full ? f->max_ctx : window + f->max_tokens + ATTN_TILE, /* (a window's keys: tile-aligned) */
+                        .page_size = full ? KV_PAGE_TOKENS : 0u};
 }
 
 static bool buffers(Ink2Forward *f)
@@ -196,6 +197,24 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
            ink2_forward_destroy(f), NULL;
   if (!buffers(f))
     return osmos_fail(err, "GPU memory refused (the step's buffers)"), ink2_forward_destroy(f), NULL;
+  const uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+  const uint32_t kv_pages = kv_pages_for(kv_tokens, KV_PAGE_TOKENS);
+  if (!(f->kv_pool = kv_pool_create(kv_pages, KV_PAGE_TOKENS, err)))
+    return ink2_forward_destroy(f), NULL;
+  {
+    const Ink2Geometry *g = &w->geo;
+    const uint64_t kv = (uint64_t)g->n_kv_heads;
+    const uint64_t kb = (uint64_t)kv_pages * KV_PAGE_TOKENS * kv * INK2_KV8_RECORD;
+    const uint64_t vb = (uint64_t)kv_pages * KV_PAGE_TOKENS * kv * (f->v8 ? INK2_KV8_RECORD : INK2_KV5_RECORD);
+    for (int sl = 0; sl < g->n_slots; sl++)
+    {
+      if (ink2_slot_sliding(g, sl))
+        continue;
+      if (!ink2_dalloc(f, &f->k_pool[sl], kb) || !ink2_dalloc(f, &f->v_pool[sl], vb))
+        return osmos_fail(err, "GPU memory refused (the KV cache pool)"), ink2_forward_destroy(f), NULL;
+      f->kv_bytes += kb + vb;
+    }
+  }
   if (!(f->wait_ev = gpu_event_create()))
     return osmos_fail(err, "the wait event not made"), ink2_forward_destroy(f), NULL;
   f->mtp = o->mtp;
@@ -256,6 +275,7 @@ void ink2_forward_destroy(Ink2Forward *f)
     for (int k = 0; k < 3; k++)
       free(f->L[l].scale[k]);
   gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer, the forward's and its drafter's: from the record */
+  kv_pool_destroy(f->kv_pool);
   free(f->picks), free(f->picks_all), free(f->slot), free(f->m_at), free(f->m_by);
   free(f->m_key), free(f->m_build), free(f->m_ent), free(f->m_run), free(f->m_ex), free(f->m_cold);
   free(f->m_gidx), free(f->m_hidx);
@@ -263,6 +283,15 @@ void ink2_forward_destroy(Ink2Forward *f)
 }
 
 uint64_t ink2_forward_bytes(const Ink2Forward *f) { return f ? f->fixed_bytes + f->pinned_bytes : 0; }
+uint64_t ink2_forward_kv_bytes(const Ink2Forward *f) { return f ? f->kv_bytes : 0; }
+uint32_t ink2_forward_kv_pages(const Ink2Forward *f) { return f ? kv_pool_total(f->kv_pool) : 0; }
+uint32_t ink2_forward_kv_used(const Ink2Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
+bool ink2_forward_kv_full(const Ink2Forward *f) { return f && f->kv_full; }
+void ink2_forward_kv_shuffle(Ink2Forward *f, uint32_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, seed);
+}
 
 bool ink2_forward_whole(const Ink2Forward *f) { return f && f->whole; }
 

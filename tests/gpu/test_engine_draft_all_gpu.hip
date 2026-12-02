@@ -92,7 +92,7 @@ static bool one(const DraftPack& p) {
   uint64_t room = 0;
   CHECK(osmos_machine_room(kRamKept, &room) && room);
   OsmosOptions o = {};
-  o.max_ctx = 1024, o.drafter = drafter.c_str(), o.picks = p.picks ? picks.c_str() : nullptr;
+  o.max_ctx = 1024, o.kv_tokens = 4096, o.drafter = drafter.c_str(), o.picks = p.picks ? picks.c_str() : nullptr;
   o.no_guess = p.no_guess, o.kv_q8 = p.kv_q8, o.no_int8 = p.no_int8;
   o.budget = osmos_facts(m).streams ? room / 2 : 0;  // (the experts' half: the dense weights, steps and sequences room)
   Osmos* e = osmos_create(m, &o, err);

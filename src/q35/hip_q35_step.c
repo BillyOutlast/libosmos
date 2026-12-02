@@ -107,25 +107,34 @@ static bool close_blocks(Q35Forward *f, Q35Seq *s, int l, uint32_t want, bool de
   for (uint32_t b0 = s->closed[l]; b0 < want; b0 += f->close_max)
   {
     const uint32_t k = want - b0 < f->close_max ? want - b0 : f->close_max;
-    if (defer && lsa_closer_queue(f->closer, s->ik[l] + (uint64_t)b0 * LSA_WINDOW * LSA_DIM, b0, k,
-                                  s->cent[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_DIM,
-                                  s->mem[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_CAP, &s->broken, NULL))
+    const int32_t *pg = s->kv.h_pages + b0;
+    if (defer && lsa_closer_queue(f->closer, f->ik_pool[l], b0, k, pg, f->cent_pool[l], f->mem_pool[l], &s->broken, NULL))
     {
       s->closed[l] = b0 + k;
       continue;
     }
-    if (hipMemcpyAsync(f->h_ik, s->ik[l] + (uint64_t)b0 * LSA_WINDOW * LSA_DIM, (uint64_t)k * LSA_WINDOW * LSA_DIM * F,
-                       hipMemcpyDeviceToHost, NULL) != hipSuccess ||
-        hipStreamSynchronize(NULL) != hipSuccess)
+    for (uint32_t i = 0; i < k; i++)
+      if (hipMemcpyAsync(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM,
+                         f->ik_pool[l] + (uint64_t)(uint32_t)pg[i] * LSA_WINDOW * LSA_DIM,
+                         (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, NULL) != hipSuccess)
+        return false;
+    if (hipStreamSynchronize(NULL) != hipSuccess)
       return false;
     for (uint32_t i = 0; i < k; i++)
       if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i,
                      f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM, f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
         return false;
-    if (hipMemcpy(s->cent[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_DIM, f->h_cent,
-                  (uint64_t)k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice) != hipSuccess ||
-        hipMemcpy(s->mem[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_CAP, f->h_mem,
-                  (uint64_t)k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice) != hipSuccess)
+    for (uint32_t i = 0; i < k; i++)
+    {
+      const uint64_t p = (uint32_t)pg[i];
+      if (hipMemcpyAsync(f->cent_pool[l] + p * LSA_BUCKETS * LSA_DIM,
+                         f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM, (uint64_t)LSA_BUCKETS * LSA_DIM * F,
+                         hipMemcpyHostToDevice, NULL) != hipSuccess ||
+          hipMemcpyAsync(f->mem_pool[l] + p * LSA_BUCKETS * LSA_CAP, f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
+                         (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, NULL) != hipSuccess)
+        return false;
+    }
+    if (hipStreamSynchronize(NULL) != hipSuccess)
       return false;
     s->closed[l] = b0 + k;
   }
@@ -142,8 +151,8 @@ static bool lsa_attention(Q35Forward *f, Q35Seq *s, int l, uint32_t off, uint32_
   const uint32_t q = heads * hd, kv = kvh * hd, rot = (uint32_t)g->rope_dim, P = (uint32_t)s->pos;
   const LsaDims free_dims = {rot, hd, 0, 0}; /* past the rotary prefix */
   *done = false;
-  if (!lsa_index_gpu(f->kq + (uint64_t)off * kv, n, kv, kvh, 1, hd, &free_dims, f->wk[l], true,
-                     s->ik[l] + (uint64_t)P * LSA_DIM, NULL))
+  if (!lsa_index_paged_gpu(f->kq + (uint64_t)off * kv, n, kv, kvh, 1, hd, &free_dims, f->wk[l], true, f->ik_pool[l], P,
+                           s->kv.d_pages, KV_PAGE_TOKENS, NULL))
     return false;
   if (read || P + n <= LSA_WINDOW)
     return close_blocks(f, s, l, (P + n) / LSA_WINDOW, true);
@@ -152,12 +161,14 @@ static bool lsa_attention(Q35Forward *f, Q35Seq *s, int l, uint32_t off, uint32_
     const uint64_t at = (uint64_t)(off + t) * q;
     if (!close_blocks(f, s, l, (P + t) / LSA_WINDOW, false) ||
         !lsa_index_gpu(f->q + at, 1, q, kvh, heads / kvh, hd, &free_dims, f->wq[l], false, f->iq, NULL) ||
-        !lsa_read_gpu(f->iq, P + t, s->cent[l], s->mem[l], s->closed[l], f->lsa_s, f->list, f->list_n, NULL) ||
+        !lsa_read_paged_gpu(f->iq, P + t, f->cent_pool[l], f->mem_pool[l], s->closed[l], s->kv.d_pages, f->lsa_s,
+                            f->list, f->list_n, NULL) ||
         !attn_core_run(f->attn,
                        &(AttnStep){.q = f->q + at,
                                    .n_tok = 1,
                                    .pos0 = P + t,
-                                   .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = P + t + 1, .lists = f->list,
+                                   .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = P + t + 1,
+                                            .block_table = s->kv.d_pages, .lists = f->list,
                                             .counts = (const int32_t *)f->list_n, .stride = LSA_READ_MAX},
                                    .gate = f->gt + at,
                                    .out = f->ao + at},
@@ -177,7 +188,8 @@ static bool dense_attention(Q35Forward *f, Q35Seq *s, int l, uint32_t off, uint3
   const AttnStep st = {.q = f->q + off * q,
                        .n_tok = n,
                        .pos0 = (uint32_t)s->pos,
-                       .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = (uint32_t)s->pos + n},
+                       .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = (uint32_t)s->pos + n,
+                                .block_table = s->kv.d_pages},
                        .gate = f->gt + off * q,
                        .out = f->ao + off * q,
                        .read = read};
@@ -190,7 +202,6 @@ static bool attention(Q35Forward *f, const Run *run, uint32_t runs, uint32_t n, 
   const Q35Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, heads = (uint32_t)g->n_heads, kvh = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = heads * hd, kv = kvh * hd;
-  const uint64_t row = q4x_kv_row_bytes(kv);
   bool ok = mat(f, L->q, L->s_q, 2 * q, D, f->xn, n, f->qf, read) && mat_same(f, L->k, L->s_k, kv, D, f->xn, n, f->kr, read) &&
             mat_same(f, L->v, L->s_v, kv, D, f->xn, n, f->vr, read);
   for (uint32_t r = 0; ok && r < runs; r++) /* a sequence's rotation, cache and attention its own */
@@ -201,8 +212,8 @@ static bool attention(Q35Forward *f, const Run *run, uint32_t runs, uint32_t n, 
     bool done = false; /* the run's attention done by its read (LSA's decode) */
     ok = q4x_qk(f->qf + o * 2 * q, f->kr + o * kv, m, heads, kvh, hd, &f->rope, fv(f, L->q_norm), fv(f, L->k_norm),
                 g->rms_eps, s->pos, f->q + o * q, f->gt + o * q, f->kq + o * kv, NULL) &&
-         q4x_kv_put(f->kq + o * kv, f->vr + o * kv, m, kv, (uint8_t *)s->kc[l] + (uint64_t)s->pos * row,
-                    (uint8_t *)s->vc[l] + (uint64_t)s->pos * row, NULL) &&
+         q4x_kv_put_paged(f->kq + o * kv, f->vr + o * kv, m, kv, f->kc_pool[l], f->vc_pool[l], (uint32_t)s->pos,
+                          s->kv.d_pages, KV_PAGE_TOKENS, NULL) &&
          (!f->lsa || lsa_attention(f, s, l, (uint32_t)o, m, read, &done)) &&
          (done || dense_attention(f, s, l, (uint32_t)o, m, read));
   }
@@ -227,6 +238,7 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > Q35_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past Q35_MAX_RUNS runs");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   (void)lsa_closer_join(f->closer);
@@ -257,6 +269,14 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= g->n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  {
+    KvSeqPages *sp[Q35_MAX_RUNS];
+    uint64_t target[Q35_MAX_RUNS];
+    for (uint32_t r = 0; r < runs; r++)
+      sp[r] = &run[r].s->kv, target[r] = (uint64_t)run[r].s->pos + run[r].len;
+    if (!kv_pool_reserve_gpu(f->kv_pool, sp, target, runs, NULL, &f->kv_full, err))
+      return false;
+  }
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
   bool ok = hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
@@ -296,8 +316,13 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
   f->rows = ok && !over ? n : 0;
   if (!ok || over)
   {
+    (void)lsa_closer_join(f->closer);
+    (void)hipStreamSynchronize(NULL);
     for (uint32_t r = 0; r < runs; r++) /* their rings part written: never read on */
+    {
+      kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
       run[r].s->broken = true;
+    }
     { char rerr_[OSMOS_ERR] = ""; overflow_reset(&f->ovf, rerr_); } /* (failing: owed, the next step says so) */
     return osmos_fail(err, "%s", over ? "an activation past f16's range (the step refused)" : "a GPU call failed in the step");
   }

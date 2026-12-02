@@ -27,6 +27,12 @@ constexpr int kWave = 32;
 using sel::chunk_slot, sel::chunked, sel::g_ccount, sel::g_citem, sel::g_ckey, sel::kChunkK, sel::kChunks, sel::kSelectThreads,
     sel::select_core;
 
+inline bool is_pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
+inline uint32_t ctz_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
+__device__ inline uint64_t phys_row(uint32_t idx, const int32_t* bt, uint32_t shift) {
+  return bt ? (((uint64_t) (uint32_t) bt[idx >> shift] << shift) + (idx & ((1u << shift) - 1u))) : (uint64_t) idx;
+}
+
 
 // a token that completes a compressed row (its position + 1 a multiple of ratio): the row from the ratio positions
 // ending at it (ring row position % slots of kvc and sc), out[t] = sum over them of kvc * softmax(sc), the softmax a
@@ -71,32 +77,40 @@ __global__ void compress_runs_kernel(CompressBatch<N> b, uint32_t slots, uint32_
 }
 
 // token t's row into dst: every 1, at row pos % slots; every r, only a token completing a row of r, at row
-// ((pos + 1) / r - 1) % slots
+// ((pos + 1) / r - 1) % slots (or paged physical row via block_table when block_table != nullptr)
 // a row's 4-byte words (F32 values, or a packed row's bytes: kvfmt.h's rows are whole words)
-__device__ inline void put_rows_tok(uint32_t* dst, uint32_t slots, const uint32_t* src, const int32_t* pos,
-                                    uint32_t every, uint32_t dim, uint32_t t) {
+__device__ inline void put_rows_tok(uint32_t* dst, uint32_t slots, const int32_t* block_table, uint32_t page_shift,
+                                    const uint32_t* src, const int32_t* pos, uint32_t every, uint32_t dim, uint32_t t) {
   const uint32_t p1 = (uint32_t) pos[t] + 1;
   if (p1 % every) return;
-  const uint64_t row = (p1 / every - 1) % slots;
+  const uint32_t logical = p1 / every - 1;
+  const uint64_t row = block_table ? phys_row(logical, block_table, page_shift) : (uint64_t) (logical % slots);
   for (uint32_t d = blockIdx.x * kThreads + threadIdx.x; d < dim; d += gridDim.x * kThreads)
     dst[row * dim + d] = src[(uint64_t) t * dim + d];
 }
 
-__global__ void put_rows_kernel(uint32_t* dst, uint32_t slots, const uint32_t* src, const int32_t* pos, uint32_t every,
-                                uint32_t dim) {
-  put_rows_tok(dst, slots, src, pos, every, dim, blockIdx.y);
+__global__ void put_rows_kernel(uint32_t* dst, uint32_t slots, const int32_t* block_table, uint32_t page_shift,
+                                const uint32_t* src, const int32_t* pos, uint32_t every, uint32_t dim) {
+  put_rows_tok(dst, slots, block_table, page_shift, src, pos, every, dim, blockIdx.y);
 }
+
+struct PutItem {
+  OpsPutRun r;
+  uint32_t page_shift;
+};
 
 template <uint32_t N>
 struct PutBatch {
-  OpsPutRun r[N];
+  PutItem r[N];
 };
 
 template <uint32_t N>
 __global__ void put_rows_runs_kernel(PutBatch<N> b, uint32_t slots, uint32_t every, uint32_t dim) {
-  const OpsPutRun& run = b.r[blockIdx.z];
+  const PutItem& item = b.r[blockIdx.z];
+  const OpsPutRun& run = item.r;
   if (blockIdx.y >= run.n_tok) return;
-  put_rows_tok((uint32_t*) run.dst, slots, (const uint32_t*) run.src, run.pos, every, dim, blockIdx.y);
+  put_rows_tok((uint32_t*) run.dst, slots, run.block_table, item.page_shift, (const uint32_t*) run.src, run.pos, every,
+               dim, blockIdx.y);
 }
 
 // a token's visible compressed rows: those whose ratio positions are all at or before its own
@@ -127,7 +141,8 @@ __device__ inline void index_score_body(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, uint32_t kfmt, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t hd, uint32_t n_tok,
     float* __restrict__ score, uint32_t stride, const uint32_t* __restrict__ list, const uint32_t* __restrict__ n_list,
-    uint32_t list_stride, uint32_t block, uint32_t* __restrict__ fallbacks) {
+    uint32_t list_stride, uint32_t block, uint32_t* __restrict__ fallbacks,
+    const int32_t* __restrict__ block_table = nullptr, uint32_t page_shift = 0) {
   constexpr int kIxM = kIxHeads * TOK, kIxThreads = (kIxM / RR) * (kIxRows / CC);
   constexpr int TX = kIxRows / CC, G = CC / 4, KS = kIxStep;
   constexpr int QL = kIxM * KS / 4 / kIxThreads, KL = kIxRows * KS / 4 / kIxThreads;  // a thread's float4s
@@ -167,7 +182,7 @@ __device__ inline void index_score_body(
     const int i = threadIdx.x + j * kIxThreads;
     ki[j] = i / (KS / 4), kd[j] = i % (KS / 4) * 4;
     const uint32_t r = row_of((uint32_t) ki[j]);
-    kp[j] = r != UINT32_MAX ? keys + (uint64_t) r * kv_row_bytes((KvFmt) kfmt, hd) : nullptr;
+    kp[j] = r != UINT32_MAX ? keys + phys_row(r, block_table, page_shift) * kv_row_bytes((KvFmt) kfmt, hd) : nullptr;
   }
   f4 qn[QL];
   kv::Raw kn[KL];  // the keys' bytes in flight, decoded when staged
@@ -251,7 +266,7 @@ __device__ inline void index_score_body(
           const uint32_t r = row_of((uint32_t) c);
           if (real && r != UINT32_MAX && (lo < 0x1p-126f || hi >= 0x1p127f)) {  // the multiply-then-add sum
             const float* qr = q + ((uint64_t) t * heads + h) * hd;
-            const uint8_t* kr = keys + (uint64_t) r * kv_row_bytes((KvFmt) kfmt, hd);
+            const uint8_t* kr = keys + phys_row(r, block_table, page_shift) * kv_row_bytes((KvFmt) kfmt, hd);
             float sum = 0.0f;
             for (uint32_t d = 0; d < hd; d += 4) {
               const f4 kv4 = kv::load4(kfmt, kr, hd, d);
@@ -282,25 +297,32 @@ __global__ __launch_bounds__((kIxHeads * TOK / RR) * (kIxRows / CC)) void index_
     const float* __restrict__ q, const uint8_t* __restrict__ keys, uint32_t kfmt, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t hd, uint32_t n_tok,
     float* __restrict__ score, uint32_t stride, const uint32_t* __restrict__ list, const uint32_t* __restrict__ n_list,
-    uint32_t list_stride, uint32_t block, uint32_t* __restrict__ fallbacks = nullptr) {
+    uint32_t list_stride, uint32_t block, uint32_t* __restrict__ fallbacks = nullptr,
+    const int32_t* __restrict__ block_table = nullptr, uint32_t page_shift = 0) {
   index_score_body<TOK, GATHER, FMA, RR, CC>(q, keys, kfmt, w, pos, ratio, heads, hd, n_tok, score, stride, list,
-                                             n_list, list_stride, block, fallbacks);
+                                             n_list, list_stride, block, fallbacks, block_table, page_shift);
 }
+
+struct IndexItem {
+  OpsIndexRun r;
+  uint32_t page_shift;
+};
 
 template <uint32_t N>
 struct IndexBatch {
-  OpsIndexRun r[N];
+  IndexItem r[N];
 };
 
 template <bool FMA, uint32_t N>
 __global__ __launch_bounds__((kIxHeads * 1 / kIxR) * (kIxRows / kIxC)) void index_score_rows_runs_kernel(
     IndexBatch<N> b, uint32_t kfmt, uint32_t ratio, uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t hd,
     uint32_t stride) {
-  const OpsIndexRun& run = b.r[blockIdx.z];
+  const IndexItem& item = b.r[blockIdx.z];
+  const OpsIndexRun& run = item.r;
   if (blockIdx.y >= run.n_tok) return;
   index_score_body<1, true, FMA, kIxR, kIxC>(run.q, (const uint8_t*) run.keys, kfmt, run.w, run.pos, ratio, heads, hd,
                                              run.n_tok, run.score, stride, run.list, run.n_list, list_stride, block,
-                                             nullptr);
+                                             nullptr, run.block_table, item.page_shift);
 }
 
 // the indexer's scores on the packed int8 dots (ops_index_score_dot4), ops_index_score's bits. q and the keys
@@ -356,7 +378,8 @@ template <int NT, int TOK>
 __device__ inline void index_score_dot4_body(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t n_tok, float* __restrict__ score,
-    uint32_t stride, uint32_t* __restrict__ fallbacks) {
+    uint32_t stride, uint32_t* __restrict__ fallbacks, const int32_t* __restrict__ block_table = nullptr,
+    uint32_t page_shift = 0) {
   constexpr int kRowBytes = kDHd / 2 + kDB;  // 68
   constexpr bool ONE = TOK == 1;
   constexpr int M = TOK * kIxHeads, ROWS = ONE ? 4 * kDRows : kDRows, H = ROWS / kDRows;
@@ -383,9 +406,10 @@ __device__ inline void index_score_dot4_body(
     for (int g = 0; g < H; g++) {
       const uint32_t r = r0 + g * kDRows + sr;
       if (r < n_hi) {
-        const uint32_t* p = (const uint32_t*) (keys + (uint64_t) r * kRowBytes + sb * 16);
+        const uint64_t pr = phys_row(r, block_table, page_shift);
+        const uint32_t* p = (const uint32_t*) (keys + pr * kRowBytes + sb * 16);
         for (int i = 0; i < 4; i++) kraw[g][i] = p[i];
-        kscale[g] = keys[(uint64_t) r * kRowBytes + kDHd / 2 + sb];
+        kscale[g] = keys[pr * kRowBytes + kDHd / 2 + sb];
       } else {
         for (int i = 0; i < 4; i++) kraw[g][i] = 0;
         kscale[g] = 127;
@@ -500,7 +524,7 @@ __device__ inline void index_score_dot4_body(
             if (t >= n_tok || h >= heads || r >= n_hi) continue;
             if (!bq[at] && !*(const uint32_t*) bk[rc] && dot4_exact(gq[at], *(const uint32_t*) gk[rc])) continue;
             const float* qr = q + ((uint64_t) t * heads + h) * kDHd;  // index_score_kernel's sum
-            const uint8_t* kr = keys + (uint64_t) r * kRowBytes;
+            const uint8_t* kr = keys + phys_row(r, block_table, page_shift) * kRowBytes;
             float sum = 0.0f;
             for (uint32_t d = 0; d < (uint32_t) kDHd; d += 4) {
               const f4 kv4 = kv::load4(KV_FP4_POW2, kr, kDHd, d);
@@ -537,17 +561,20 @@ template <int NT, int TOK>
 __global__ __launch_bounds__(kDThreads) void index_score_dot4_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t n_tok, float* __restrict__ score,
-    uint32_t stride, uint32_t* __restrict__ fallbacks) {
-  index_score_dot4_body<NT, TOK>(q, keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks);
+    uint32_t stride, uint32_t* __restrict__ fallbacks, const int32_t* __restrict__ block_table = nullptr,
+    uint32_t page_shift = 0) {
+  index_score_dot4_body<NT, TOK>(q, keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks, block_table,
+                                 page_shift);
 }
 
 template <int NT, int TOK, uint32_t N>
 __global__ __launch_bounds__(kDThreads) void index_score_dot4_runs_kernel(
     IndexBatch<N> b, uint32_t ratio, uint32_t heads, uint32_t stride, uint32_t* __restrict__ fallbacks) {
-  const OpsIndexRun& run = b.r[blockIdx.z];
+  const IndexItem& item = b.r[blockIdx.z];
+  const OpsIndexRun& run = item.r;
   if (blockIdx.y * TOK >= run.n_tok) return;
   index_score_dot4_body<NT, TOK>(run.q, (const uint8_t*) run.keys, run.w, run.pos, ratio, heads, run.n_tok, run.score,
-                                 stride, fallbacks);
+                                 stride, fallbacks, run.block_table, item.page_shift);
 }
 
 // a float's order as an unsigned's
@@ -704,24 +731,45 @@ extern "C" bool ops_compress_runs(const OpsCompressRun* runs, uint32_t n_runs, u
 
 extern "C" bool ops_put_rows(void* dst, uint32_t slots, const void* src, const int32_t* pos, uint32_t every,
                              uint32_t fmt, uint32_t vals, uint32_t n_tok, void* stream) {
-  if (!slots || !every || !vals || !n_tok || fmt > KV_FP4_POW2 || vals % kv_block((KvFmt) fmt)) return false;
+  if (!dst || !src || !pos || !slots || !every || !vals || !n_tok || fmt > KV_FP4_POW2 ||
+      vals % kv_block((KvFmt) fmt))
+    return false;
   const uint64_t row_bytes = kv_row_bytes((KvFmt) fmt, vals);
   if (row_bytes % 4) return false;
   const uint32_t dim = (uint32_t) (row_bytes / 4);
   put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(
-      (uint32_t*) dst, slots, (const uint32_t*) src, pos, every, dim);
+      (uint32_t*) dst, slots, nullptr, 0, (const uint32_t*) src, pos, every, dim);
+  return ok();
+}
+
+extern "C" bool ops_put_rows_paged(void* dst, const int32_t* block_table, uint32_t page_rows, const void* src,
+                                   const int32_t* pos, uint32_t every, uint32_t fmt, uint32_t vals, uint32_t n_tok,
+                                   void* stream) {
+  if (!dst || !block_table || !is_pow2(page_rows) || !src || !pos || !every || !vals || !n_tok || fmt > KV_FP4_POW2 ||
+      vals % kv_block((KvFmt) fmt))
+    return false;
+  const uint64_t row_bytes = kv_row_bytes((KvFmt) fmt, vals);
+  if (row_bytes % 4) return false;
+  const uint32_t dim = (uint32_t) (row_bytes / 4);
+  put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(
+      (uint32_t*) dst, 0, block_table, ctz_u32(page_rows), (const uint32_t*) src, pos, every, dim);
   return ok();
 }
 
 extern "C" bool ops_put_rows_runs(const OpsPutRun* runs, uint32_t n_runs, uint32_t slots, uint32_t every, uint32_t fmt,
                                   uint32_t vals, void* stream) {
-  if (!runs || !n_runs || !slots || !every || !vals || fmt > KV_FP4_POW2 || vals % kv_block((KvFmt) fmt)) return false;
+  if (!runs || !n_runs || !every || !vals || fmt > KV_FP4_POW2 || vals % kv_block((KvFmt) fmt)) return false;
   const uint64_t row_bytes = kv_row_bytes((KvFmt) fmt, vals);
   if (row_bytes % 4) return false;
   for (uint32_t i = 0; i < n_runs; i++)
-    if (!runs[i].dst || !runs[i].src || !runs[i].pos || !runs[i].n_tok) return false;
+    if (!runs[i].dst || !runs[i].src || !runs[i].pos || !runs[i].n_tok ||
+        (runs[i].block_table ? (slots || !is_pow2(runs[i].page_rows)) : !slots))
+      return false;
   if (n_runs == 1)
-    return ops_put_rows(runs[0].dst, slots, runs[0].src, runs[0].pos, every, fmt, vals, runs[0].n_tok, stream);
+    return runs[0].block_table
+               ? ops_put_rows_paged(runs[0].dst, runs[0].block_table, runs[0].page_rows, runs[0].src, runs[0].pos,
+                                    every, fmt, vals, runs[0].n_tok, stream)
+               : ops_put_rows(runs[0].dst, slots, runs[0].src, runs[0].pos, every, fmt, vals, runs[0].n_tok, stream);
   const uint32_t dim = (uint32_t) (row_bytes / 4), gx = (dim + kThreads - 1) / kThreads;
   const hipStream_t ss = st(stream);
   for (uint32_t a = 0; a < n_runs; a += OPS_RUNS_MAX) {
@@ -731,11 +779,13 @@ extern "C" bool ops_put_rows_runs(const OpsPutRun* runs, uint32_t n_runs, uint32
       if (runs[a + i].n_tok > max_tok) max_tok = runs[a + i].n_tok;
     if (c <= 8) {
       PutBatch<8> b{};
-      for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+      for (uint32_t i = 0; i < c; i++)
+        b.r[i] = {runs[a + i], runs[a + i].block_table ? ctz_u32(runs[a + i].page_rows) : 0u};
       put_rows_runs_kernel<8><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, every, dim);
     } else {
       PutBatch<OPS_RUNS_MAX> b{};
-      for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+      for (uint32_t i = 0; i < c; i++)
+        b.r[i] = {runs[a + i], runs[a + i].block_table ? ctz_u32(runs[a + i].page_rows) : 0u};
       put_rows_runs_kernel<OPS_RUNS_MAX><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, every, dim);
     }
     if (!ok()) return false;
@@ -755,11 +805,14 @@ extern "C" bool ops_index_score(const float* q, const void* keys, uint32_t keys_
   return ok();
 }
 
-extern "C" bool ops_index_score_fp4(const float* q, const void* keys, const float* w, const int32_t* pos,
-                                    uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
-                                    float* score, uint32_t stride, uint32_t* fallbacks, void* stream) {
+extern "C" bool ops_index_score_fp4_paged(const float* q, const void* keys, const float* w, const int32_t* pos,
+                                          uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim,
+                                          uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
+                                          const int32_t* block_table, uint32_t page_rows, void* stream) {
   if (!ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave || !head_dim || !n_tok) return false;
   if (head_dim % kIxStep || head_dim % kv_block(KV_FP4_POW2)) return false;
+  if (block_table && !is_pow2(page_rows)) return false;
+  const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   constexpr int tok = kIxTokFp4;  // the tile's tokens
   // the thread's block: 8 slots x 4 rows (8 x 8 and 16 x 4 spill their accumulators)
   constexpr int rc = kIxRcFp4;
@@ -769,7 +822,8 @@ extern "C" bool ops_index_score_fp4(const float* q, const void* keys, const floa
     index_score_kernel<TK, false, true, RK, CK><<<dim3((max_n + kIxRows - 1) / kIxRows, (n_tok + TK - 1) / TK),
                                                   threads, 0, st(stream)>>>(q, (const uint8_t*) keys, KV_FP4_POW2, w,
                                                                             pos, ratio, heads, head_dim, n_tok, score,
-                                                                            stride, nullptr, nullptr, 0, 1, fallbacks);
+                                                                            stride, nullptr, nullptr, 0, 1, fallbacks,
+                                                                            block_table, shift);
   };
   using std::integral_constant;
   static_assert(rc == 84, "the thread's block: 8 x 4");
@@ -778,25 +832,41 @@ extern "C" bool ops_index_score_fp4(const float* q, const void* keys, const floa
   return ok();
 }
 
+extern "C" bool ops_index_score_fp4(const float* q, const void* keys, const float* w, const int32_t* pos,
+                                    uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
+                                    float* score, uint32_t stride, uint32_t* fallbacks, void* stream) {
+  return ops_index_score_fp4_paged(q, keys, w, pos, ratio, max_n, heads, head_dim, n_tok, score, stride, fallbacks,
+                                   nullptr, 0, stream);
+}
+
 extern "C" void ops_index_score_dot4_four(bool on) { g_dot4_four = on; }
 
-extern "C" bool ops_index_score_dot4(const float* q, const void* keys, const float* w, const int32_t* pos,
-                                     uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
-                                     float* score, uint32_t stride, uint32_t* fallbacks, void* stream) {
+extern "C" bool ops_index_score_dot4_paged(const float* q, const void* keys, const float* w, const int32_t* pos,
+                                           uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim,
+                                           uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
+                                           const int32_t* block_table, uint32_t page_rows, void* stream) {
   if (!ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave || head_dim != (uint32_t) kDHd ||
-      !n_tok)
+      !n_tok || (block_table && !is_pow2(page_rows)))
     return false;
+  const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   if (n_tok == 1 && !g_dot4_four) {  // decode's step: the one-token tile
     constexpr int span = kDTilesOne * 4 * kDRows;
     index_score_dot4_kernel<kDTilesOne, 1><<<dim3((max_n + span - 1) / span, 1), kDThreads, 0, st(stream)>>>(
-        q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks);
+        q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks, block_table, shift);
     return ok();
   }
   constexpr int span = kDTiles * kDRows;
   index_score_dot4_kernel<kDTiles, kDTok><<<dim3((max_n + span - 1) / span, (n_tok + kDTok - 1) / kDTok), kDThreads,
                                             0, st(stream)>>>(q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok,
-                                                             score, stride, fallbacks);
+                                                             score, stride, fallbacks, block_table, shift);
   return ok();
+}
+
+extern "C" bool ops_index_score_dot4(const float* q, const void* keys, const float* w, const int32_t* pos,
+                                     uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
+                                     float* score, uint32_t stride, uint32_t* fallbacks, void* stream) {
+  return ops_index_score_dot4_paged(q, keys, w, pos, ratio, max_n, heads, head_dim, n_tok, score, stride, fallbacks,
+                                    nullptr, 0, stream);
 }
 
 extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_runs, uint32_t ratio, uint32_t heads,
@@ -805,15 +875,15 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
   uint32_t live = 0, last_live = 0;
   for (uint32_t i = 0; i < n_runs; i++) {
     if (!runs[i].q || !runs[i].keys || !runs[i].w || !runs[i].pos || !runs[i].score || !runs[i].n_tok ||
-        runs[i].max_n > stride)
+        runs[i].max_n > stride || (runs[i].block_table && !is_pow2(runs[i].page_rows)))
       return false;
     if (runs[i].max_n) live++, last_live = i;
   }
   if (!live) return true;
   if (live == 1) {
     const OpsIndexRun& r = runs[last_live];
-    return ops_index_score_dot4(r.q, r.keys, r.w, r.pos, ratio, r.max_n, heads, head_dim, r.n_tok, r.score, stride,
-                                fallbacks, stream);
+    return ops_index_score_dot4_paged(r.q, r.keys, r.w, r.pos, ratio, r.max_n, heads, head_dim, r.n_tok, r.score,
+                                      stride, fallbacks, r.block_table, r.page_rows, stream);
   }
   const hipStream_t ss = st(stream);
   OpsIndexRun buf[OPS_RUNS_MAX];
@@ -823,7 +893,7 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
     auto launch = [&](auto NTag) -> bool {
       constexpr uint32_t N = decltype(NTag)::value;
       IndexBatch<N> b{};
-      for (uint32_t i = 0; i < m; i++) b.r[i] = buf[i];
+      for (uint32_t i = 0; i < m; i++) b.r[i] = {buf[i], buf[i].block_table ? ctz_u32(buf[i].page_rows) : 0u};
       if (max_tok == 1 && !g_dot4_four) {
         if (max_n <= 2048) {
           constexpr uint32_t span = 1 * 4 * kDRows;
@@ -857,25 +927,35 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
   return flush();
 }
 
-extern "C" bool ops_index_score_rows(const float* q, const void* keys, uint32_t keys_fmt, const float* w,
-                                     const int32_t* pos, uint32_t ratio, const uint32_t* list, const uint32_t* n_list,
-                                     uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t head_dim,
-                                     uint32_t n_tok, float* score, uint32_t stride, void* stream) {
+extern "C" bool ops_index_score_rows_paged(const float* q, const void* keys, uint32_t keys_fmt, const float* w,
+                                           const int32_t* pos, uint32_t ratio, const uint32_t* list,
+                                           const uint32_t* n_list, uint32_t list_stride, uint32_t block, uint32_t heads,
+                                           uint32_t head_dim, uint32_t n_tok, float* score, uint32_t stride,
+                                           const int32_t* block_table, uint32_t page_rows, void* stream) {
   if (!ratio || !list || !n_list || !list_stride || !block || kIxRows % block || !heads || heads > (uint32_t) kWave ||
-      !head_dim || !n_tok)
+      !head_dim || !n_tok || (block_table && !is_pow2(page_rows)))
     return false;
   if (head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt)) return false;
+  const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   constexpr int threads = (kIxHeads * 1 / kIxR) * (kIxRows / kIxC);
   const uint32_t tiles = (uint32_t) (((uint64_t) list_stride * block + kIxRows - 1) / kIxRows);
   if (keys_fmt == KV_FP4_POW2)
     index_score_kernel<1, true, true><<<dim3(tiles, n_tok), threads, 0, st(stream)>>>(
         q, (const uint8_t*) keys, keys_fmt, w, pos, ratio, heads, head_dim, n_tok, score, stride, list, n_list,
-        list_stride, block);
+        list_stride, block, nullptr, block_table, shift);
   else
     index_score_kernel<1, true, false><<<dim3(tiles, n_tok), threads, 0, st(stream)>>>(
         q, (const uint8_t*) keys, keys_fmt, w, pos, ratio, heads, head_dim, n_tok, score, stride, list, n_list,
-        list_stride, block);
+        list_stride, block, nullptr, block_table, shift);
   return ok();
+}
+
+extern "C" bool ops_index_score_rows(const float* q, const void* keys, uint32_t keys_fmt, const float* w,
+                                     const int32_t* pos, uint32_t ratio, const uint32_t* list, const uint32_t* n_list,
+                                     uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t head_dim,
+                                     uint32_t n_tok, float* score, uint32_t stride, void* stream) {
+  return ops_index_score_rows_paged(q, keys, keys_fmt, w, pos, ratio, list, n_list, list_stride, block, heads, head_dim,
+                                    n_tok, score, stride, nullptr, 0, stream);
 }
 
 extern "C" bool ops_index_score_rows_runs(const OpsIndexRun* runs, uint32_t n_runs, uint32_t keys_fmt, uint32_t ratio,
@@ -886,12 +966,12 @@ extern "C" bool ops_index_score_rows_runs(const OpsIndexRun* runs, uint32_t n_ru
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].q || !runs[i].keys || !runs[i].w || !runs[i].pos || !runs[i].list || !runs[i].n_list ||
-        !runs[i].score || !runs[i].n_tok)
+        !runs[i].score || !runs[i].n_tok || (runs[i].block_table && !is_pow2(runs[i].page_rows)))
       return false;
   if (n_runs == 1)
-    return ops_index_score_rows(runs[0].q, runs[0].keys, keys_fmt, runs[0].w, runs[0].pos, ratio, runs[0].list,
-                                runs[0].n_list, list_stride, block, heads, head_dim, runs[0].n_tok, runs[0].score,
-                                stride, stream);
+    return ops_index_score_rows_paged(runs[0].q, runs[0].keys, keys_fmt, runs[0].w, runs[0].pos, ratio, runs[0].list,
+                                      runs[0].n_list, list_stride, block, heads, head_dim, runs[0].n_tok, runs[0].score,
+                                      stride, runs[0].block_table, runs[0].page_rows, stream);
   constexpr int threads = (kIxHeads * 1 / kIxR) * (kIxRows / kIxC);
   const uint32_t tiles = (uint32_t) (((uint64_t) list_stride * block + kIxRows - 1) / kIxRows);
   const hipStream_t ss = st(stream);
@@ -903,7 +983,8 @@ extern "C" bool ops_index_score_rows_runs(const OpsIndexRun* runs, uint32_t n_ru
     auto launch = [&](auto NTag) -> bool {
       constexpr uint32_t N = decltype(NTag)::value;
       IndexBatch<N> b{};
-      for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
+      for (uint32_t i = 0; i < c; i++)
+        b.r[i] = {runs[a + i], runs[a + i].block_table ? ctz_u32(runs[a + i].page_rows) : 0u};
       if (keys_fmt == KV_FP4_POW2)
         index_score_rows_runs_kernel<true, N><<<dim3(tiles, max_tok, c), threads, 0, ss>>>(
             b, keys_fmt, ratio, list_stride, block, heads, head_dim, stride);

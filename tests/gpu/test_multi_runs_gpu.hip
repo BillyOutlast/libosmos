@@ -235,7 +235,7 @@ static void test_q4x_qk_and_kv_put_runs() {
       kc_ref[r] = dev_zero<uint8_t>(nr * rb), vc_ref[r] = dev_zero<uint8_t>(nr * rb);
       kc_got[r] = dev_zero<uint8_t>(nr * rb), vc_got[r] = dev_zero<uint8_t>(nr * rb);
       CHECK(q4x_kv_put(k_ref + (size_t) off * KV * D, dvf + (size_t) off * KV * D, nr, KV * D, kc_ref[r], vc_ref[r], nullptr));
-      pruns[r] = {k_got + (size_t) off * KV * D, dvf + (size_t) off * KV * D, kc_got[r], vc_got[r], nr};
+      pruns[r] = {k_got + (size_t) off * KV * D, dvf + (size_t) off * KV * D, kc_got[r], vc_got[r], nr, 0, nullptr, 0};
       off += nr;
     }
     CHECK(q4x_qk_runs(qruns, S, H, KV, D, &rope, dqn, dkn, 1e-6f, nullptr));
@@ -254,7 +254,62 @@ static void test_q4x_qk_and_kv_put_runs() {
     (void) hipFree(q_ref), (void) hipFree(q_got), (void) hipFree(k_ref), (void) hipFree(k_got);
     if (has_gate) (void) hipFree(g_ref), (void) hipFree(g_got);
   }
-  std::printf("  q4x_qk_runs & q4x_kv_put_runs: LFM3 (128, no gate) & Q4x (256, gate) bit-exact\n");
+  {  // paged q4x_kv_put_runs across a 512-token boundary into shuffled physical pages with 0x5A-poisoned gaps
+    constexpr uint32_t KV = 2, D = 256, PAGE = 512, PHYS = 5;
+    const uint64_t rb = q4x_kv_row_bytes(KV * D);
+    const std::vector<int32_t> bt0 = {3, 1}, bt1 = {4, 0};  // page 2 untouched (0x5A)
+    int32_t *dbt0 = dev_up(bt0), *dbt1 = dev_up(bt1);
+    const uint32_t n0 = 19, n1 = 7;
+    const int32_t p0 = 505, p1 = 510;  // both cross 512!
+    std::vector<float> k0((size_t) n0 * KV * D), v0((size_t) n0 * KV * D);
+    std::vector<float> k1((size_t) n1 * KV * D), v1((size_t) n1 * KV * D);
+    for (auto& x : k0) x = urnd(1.0f);
+    for (auto& x : v0) x = urnd(1.0f);
+    for (auto& x : k1) x = urnd(1.0f);
+    for (auto& x : v1) x = urnd(1.0f);
+    float *dk0 = dev_up(k0), *dv0 = dev_up(v0), *dk1 = dev_up(k1), *dv1 = dev_up(v1);
+    uint8_t *rk0 = dev_zero<uint8_t>(n0 * rb), *rv0 = dev_zero<uint8_t>(n0 * rb);
+    uint8_t *rk1 = dev_zero<uint8_t>(n1 * rb), *rv1 = dev_zero<uint8_t>(n1 * rb);
+    CHECK(q4x_kv_put(dk0, dv0, n0, KV * D, rk0, rv0, nullptr));
+    CHECK(q4x_kv_put(dk1, dv1, n1, KV * D, rk1, rv1, nullptr));
+    const size_t pbytes = (size_t) PHYS * PAGE * rb;
+    uint8_t *pk = dev_zero<uint8_t>(pbytes), *pv = dev_zero<uint8_t>(pbytes);
+    CHECK(hipMemset(pk, 0x5A, pbytes) == hipSuccess && hipMemset(pv, 0x5A, pbytes) == hipSuccess);
+    Q4xKvPutRun pr[2] = {
+        {dk0, dv0, pk, pv, n0, p0, dbt0, PAGE},
+        {dk1, dv1, pk, pv, n1, p1, dbt1, PAGE},
+    };
+    CHECK(q4x_kv_put_runs(pr, 2, KV * D, nullptr));
+    std::vector<uint8_t> ek(pbytes, 0x5A), ev(pbytes, 0x5A);
+    const auto hk0 = dev_down(rk0, n0 * rb), hv0 = dev_down(rv0, n0 * rb);
+    const auto hk1 = dev_down(rk1, n1 * rb), hv1 = dev_down(rv1, n1 * rb);
+    for (uint32_t t = 0; t < n0; t++) {
+      const uint32_t lp = (uint32_t) p0 + t;
+      const size_t dst = (size_t) bt0[lp / PAGE] * PAGE + (lp % PAGE);
+      std::memcpy(ek.data() + dst * rb, hk0.data() + t * rb, rb);
+      std::memcpy(ev.data() + dst * rb, hv0.data() + t * rb, rb);
+    }
+    for (uint32_t t = 0; t < n1; t++) {
+      const uint32_t lp = (uint32_t) p1 + t;
+      const size_t dst = (size_t) bt1[lp / PAGE] * PAGE + (lp % PAGE);
+      std::memcpy(ek.data() + dst * rb, hk1.data() + t * rb, rb);
+      std::memcpy(ev.data() + dst * rb, hv1.data() + t * rb, rb);
+    }
+    CHECK(dev_down(pk, pbytes) == ek && dev_down(pv, pbytes) == ev);
+    Q4xKvPutRun bad = pr[0];
+    bad.page_size = 0;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad.page_size = 300;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad.block_table = nullptr, bad.page_size = PAGE;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    bad = pr[0], bad.pos0 = -1;
+    CHECK(!q4x_kv_put_runs(&bad, 1, KV * D, nullptr));
+    (void) hipFree(dbt0), (void) hipFree(dbt1), (void) hipFree(dk0), (void) hipFree(dv0), (void) hipFree(dk1),
+        (void) hipFree(dv1), (void) hipFree(rk0), (void) hipFree(rv0), (void) hipFree(rk1), (void) hipFree(rv1),
+        (void) hipFree(pk), (void) hipFree(pv);
+  }
+  std::printf("  q4x_qk_runs & q4x_kv_put_runs: LFM3 (128, no gate) & Q4x (256, gate) + paged bit-exact\n");
 }
 
 static void test_attn_core_many_lfm3() {
@@ -406,9 +461,201 @@ static void test_lsa_runs() {
     (void) hipFree(out_ref[r]), (void) hipFree(out_got[r]), (void) hipFree(n_ref[r]), (void) hipFree(n_got[r]);
   }
   CHECK(!lsa_read_runs_gpu(nullptr, 1, keys_sc, 1, max_b, nullptr));
+  // 3) Paged lsa_index_paged_gpu & lsa_index_runs_gpu (crossing 512 boundary on shuffled pages + poisoned gaps)
+  {
+    constexpr uint32_t PS = 4, PAGE = LSA_WINDOW, TP = 12;
+    const uint32_t plens[PS] = {7, 5, 515, 6};
+    const uint32_t ppos0[PS] = {509, 510, 0, 1021};
+    const int32_t pbt[PS][3] = {{9, 2, -1}, {6, 0, -1}, {11, 4, -1}, {8, 5, 1}};
+    // Unused physical pages: 3, 7, 10 remain poisoned with -777.0f
+    const uint32_t grp = 1, stride = KV * HD;
+    uint32_t ptotal = 0;
+    for (uint32_t r = 0; r < PS; r++) ptotal += plens[r];
+    std::vector<float> src((size_t) ptotal * stride);
+    for (auto& v : src) v = urnd(1.0f);
+    float* dsrc = dev_up(src);
+    float* ref = dev_zero<float>((size_t) ptotal * LSA_DIM);
+    std::vector<float> poison((size_t) TP * PAGE * LSA_DIM, -777.0f);
+    float *pool1 = dev_up(poison), *pool2 = dev_up(poison);
+    int32_t* dbt[PS];
+    LsaIndexRun pruns[PS];
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < PS; r++) {
+      dbt[r] = dev_up(std::vector<int32_t>(pbt[r], pbt[r] + 3));
+      CHECK(lsa_index_gpu(dsrc + (size_t) off * stride, plens[r], stride, KV, grp, HD, &fd, dW, true,
+                          ref + (size_t) off * LSA_DIM, nullptr));
+      CHECK(lsa_index_paged_gpu(dsrc + (size_t) off * stride, plens[r], stride, KV, grp, HD, &fd, dW, true, pool1,
+                                ppos0[r], dbt[r], PAGE, nullptr));
+      pruns[r] = {dsrc + (size_t) off * stride, pool2, plens[r], ppos0[r], dbt[r], PAGE};
+      off += plens[r];
+    }
+    CHECK(lsa_index_runs_gpu(pruns, PS, stride, KV, grp, HD, &fd, dW, true, nullptr));
+    const auto h_ref = dev_down(ref, (size_t) ptotal * LSA_DIM);
+    const auto h_p1 = dev_down(pool1, (size_t) TP * PAGE * LSA_DIM);
+    const auto h_p2 = dev_down(pool2, (size_t) TP * PAGE * LSA_DIM);
+    CHECK(std::memcmp(h_p1.data(), h_p2.data(), h_p1.size() * 4) == 0);
+    off = 0;
+    for (uint32_t r = 0; r < PS; r++) {
+      for (uint32_t t = 0; t < plens[r]; t++) {
+        const uint32_t lp = ppos0[r] + t;
+        const uint32_t pp = (uint32_t) pbt[r][lp / PAGE] * PAGE + (lp % PAGE);
+        CHECK(std::memcmp(&h_ref[(size_t) (off + t) * LSA_DIM], &h_p1[(size_t) pp * LSA_DIM], LSA_DIM * 4) == 0);
+      }
+      off += plens[r];
+    }
+    for (uint32_t up : {3u, 7u, 10u})
+      for (uint32_t i = 0; i < PAGE * LSA_DIM; i++) CHECK(h_p1[(size_t) up * PAGE * LSA_DIM + i] == -777.0f);
+    // Refusals
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, dbt[0], 0, nullptr));
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, dbt[0], 300, nullptr));
+    CHECK(!lsa_index_paged_gpu(dsrc, 1, stride, KV, grp, HD, &fd, dW, true, pool1, 0, nullptr, PAGE, nullptr));
+    for (uint32_t r = 0; r < PS; r++) (void) hipFree(dbt[r]);
+    (void) hipFree(dsrc), (void) hipFree(ref), (void) hipFree(pool1), (void) hipFree(pool2);
+  }
+
+  // 4) Paged lsa_read_paged_gpu, lsa_read_runs_gpu (with block_table), and lsa_read_batch_paged_gpu
+  {
+    uint32_t tot_blk = 0;
+    for (uint32_t r = 0; r < S; r++) tot_blk += blocks_arr[r];
+    const uint32_t pool_pages = tot_blk + 16;
+    std::vector<int32_t> perm(pool_pages);
+    for (uint32_t i = 0; i < pool_pages; i++) perm[i] = (int32_t) ((i * 37u + 13u) % pool_pages);
+    // Ensure a bijection (37 and pool_pages may share factors; do simple Fisher-Yates)
+    for (uint32_t i = 0; i < pool_pages; i++) perm[i] = (int32_t) i;
+    for (uint32_t i = pool_pages - 1; i > 0; i--) {
+      const uint32_t j = (uint32_t) (std::abs((int) (urnd(10000.0f) * 100.0f))) % (i + 1);
+      std::swap(perm[i], perm[j]);
+    }
+    std::vector<float> p_cent((size_t) pool_pages * LSA_BUCKETS * LSA_DIM, std::nanf(""));
+    std::vector<int32_t> p_mem((size_t) pool_pages * LSA_BUCKETS * LSA_CAP, -99);
+    std::vector<float> h_cent[S], h_iq[S];
+    std::vector<int32_t> h_mem[S], h_bt[S];
+    int32_t* d_bt[S];
+    float* d_iqp[S];
+    uint32_t *or_ref[S], *or_p1[S], *or_p2[S], *nr_ref[S], *nr_p1[S], *nr_p2[S];
+    LsaReadRun prruns[S];
+    uint32_t cur_p = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t blks = blocks_arr[r], nb = blks * LSA_BUCKETS;
+      h_cent[r].resize((size_t) (nb ? nb : 1) * LSA_DIM);
+      h_mem[r].resize((size_t) (nb ? nb : 1) * LSA_CAP, -1);
+      h_bt[r].resize(blks ? blks : 1, -1);
+      for (uint32_t b = 0; b < nb; b++) {
+        const uint32_t src_b = (r == 7 && b % 3 == 0) ? 0 : b;
+        if (src_b == b) {
+          for (uint32_t d = 0; d < LSA_DIM; d++) h_cent[r][(size_t) b * LSA_DIM + d] = urnd(1.0f);
+        } else {
+          std::memcpy(&h_cent[r][(size_t) b * LSA_DIM], &h_cent[r][0], LSA_DIM * 4);
+        }
+        const uint32_t blk = b / LSA_BUCKETS;
+        for (uint32_t j = 0; j < 8; j++) h_mem[r][(size_t) b * LSA_CAP + j] = (int32_t) (blk * LSA_WINDOW + (b % 64) * 8 + j);
+      }
+      for (uint32_t blk = 0; blk < blks; blk++) {
+        const int32_t pp = perm[cur_p++];
+        h_bt[r][blk] = pp;
+        std::memcpy(&p_cent[(size_t) pp * LSA_BUCKETS * LSA_DIM], &h_cent[r][(size_t) blk * LSA_BUCKETS * LSA_DIM],
+                    LSA_BUCKETS * LSA_DIM * 4);
+        std::memcpy(&p_mem[(size_t) pp * LSA_BUCKETS * LSA_CAP], &h_mem[r][(size_t) blk * LSA_BUCKETS * LSA_CAP],
+                    LSA_BUCKETS * LSA_CAP * 4);
+      }
+      h_iq[r].resize(LSA_DIM);
+      for (auto& v : h_iq[r]) v = urnd(1.0f);
+    }
+    float* dp_cent = dev_up(p_cent);
+    int32_t* dp_mem = dev_up(p_mem);
+    for (uint32_t r = 0; r < S; r++) {
+      float* dc = dev_up(h_cent[r]);
+      int32_t* dm = dev_up(h_mem[r]);
+      d_iqp[r] = dev_up(h_iq[r]);
+      d_bt[r] = dev_up(h_bt[r]);
+      or_ref[r] = dev_zero<uint32_t>(LSA_READ_MAX), or_p1[r] = dev_zero<uint32_t>(LSA_READ_MAX),
+      or_p2[r] = dev_zero<uint32_t>(LSA_READ_MAX);
+      nr_ref[r] = dev_zero<uint32_t>(1), nr_p1[r] = dev_zero<uint32_t>(1), nr_p2[r] = dev_zero<uint32_t>(1);
+      CHECK(lsa_read_gpu(d_iqp[r], pos_arr[r], dc, dm, blocks_arr[r], ls, or_ref[r], nr_ref[r], nullptr));
+      CHECK(lsa_read_paged_gpu(d_iqp[r], pos_arr[r], dp_cent, dp_mem, blocks_arr[r], d_bt[r], ls, or_p1[r], nr_p1[r],
+                               nullptr));
+      prruns[r] = {d_iqp[r], dp_cent, dp_mem, pos_arr[r], blocks_arr[r], or_p2[r], nr_p2[r], d_bt[r]};
+      // Also verify lsa_read_batch_paged_gpu on run 5 (24 blocks = 1536 > LSA_TOP_P) & run 7 (ties)
+      if (r == 5 || r == 7) {
+        const uint32_t bn = 37, sub = 11, p0 = blocks_arr[r] * LSA_WINDOW - 20;
+        std::vector<float> biq((size_t) bn * LSA_DIM);
+        for (auto& v : biq) v = urnd(1.0f);
+        float *dbiq = dev_up(biq), *scr = dev_zero<float>(lsa_batch_scratch(sub, max_b));
+        uint32_t *dl_r = dev_zero<uint32_t>((size_t) bn * LSA_READ_MAX),
+                 *dl_p = dev_zero<uint32_t>((size_t) bn * LSA_READ_MAX);
+        int32_t *dn_r = dev_zero<int32_t>(bn), *dn_p = dev_zero<int32_t>(bn);
+        CHECK(lsa_read_batch_gpu(dbiq, bn, p0, dc, dm, blocks_arr[r], scr, sub, max_b, dl_r, dn_r, nullptr));
+        CHECK(lsa_read_batch_paged_gpu(dbiq, bn, p0, dp_cent, dp_mem, blocks_arr[r], d_bt[r], scr, sub, max_b, dl_p,
+                                       dn_p, nullptr));
+        const auto cr = dev_down(dn_r, bn), cp = dev_down(dn_p, bn);
+        CHECK(cr == cp);
+        const auto lr = dev_down(dl_r, (size_t) bn * LSA_READ_MAX), lp = dev_down(dl_p, (size_t) bn * LSA_READ_MAX);
+        for (uint32_t t = 0; t < bn; t++)
+          CHECK(std::memcmp(&lr[(size_t) t * LSA_READ_MAX], &lp[(size_t) t * LSA_READ_MAX], (size_t) cr[t] * 4) == 0);
+        (void) hipFree(dbiq), (void) hipFree(scr), (void) hipFree(dl_r), (void) hipFree(dl_p), (void) hipFree(dn_r),
+            (void) hipFree(dn_p);
+      }
+      (void) hipFree(dc), (void) hipFree(dm);
+    }
+    CHECK(lsa_read_runs_gpu(prruns, S, keys_sc, S, max_b, nullptr));
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t nr = dev_down(nr_ref[r], 1)[0], n1 = dev_down(nr_p1[r], 1)[0], n2 = dev_down(nr_p2[r], 1)[0];
+      CHECK(nr == n1 && nr == n2);
+      const auto a = dev_down(or_ref[r], nr), b1 = dev_down(or_p1[r], n1), b2 = dev_down(or_p2[r], n2);
+      CHECK(std::memcmp(a.data(), b1.data(), nr * 4) == 0 && std::memcmp(a.data(), b2.data(), nr * 4) == 0);
+      (void) hipFree(d_iqp[r]), (void) hipFree(d_bt[r]);
+      (void) hipFree(or_ref[r]), (void) hipFree(or_p1[r]), (void) hipFree(or_p2[r]);
+      (void) hipFree(nr_ref[r]), (void) hipFree(nr_p1[r]), (void) hipFree(nr_p2[r]);
+    }
+    (void) hipFree(dp_cent), (void) hipFree(dp_mem);
+  }
+
   lsa_scratch_destroy(ls);
   (void) hipFree(keys_sc), (void) hipFree(dW);
-  std::printf("  lsa_index_runs_gpu & lsa_read_runs_gpu: 8 seqs (0/<=1024/>1024/ties) bit-exact\n");
+  std::printf("  lsa_index_runs_gpu & lsa_read_runs_gpu (contiguous + paged + batch paged): 8 seqs bit-exact\n");
+}
+
+static void test_lfm3_kv_turn_paged() {
+  constexpr uint32_t KV = 4, HD = 128, PAIRS = 32, ROWS = 1234, PAGE = 512, TP = 7;
+  const uint64_t row_bytes = q4x_kv_row_bytes(KV * HD);
+  Q4xRope r0, r1;
+  CHECK(q4x_rope(HD, PAIRS, 1e6f, 1024, 1024, Q4X_THETA_HF, &r0));
+  CHECK(q4x_rope(HD, PAIRS, 1e6f, 1024, 4096, Q4X_THETA_HF, &r1));
+  std::vector<float> k_in((size_t) ROWS * KV * HD), v_in((size_t) ROWS * KV * HD);
+  for (auto& x : k_in) x = urnd(2.0f);
+  for (auto& x : v_in) x = urnd(2.0f);
+  float *dk = dev_up(k_in), *dv = dev_up(v_in);
+  uint8_t *kc_ref = dev_zero<uint8_t>((size_t) ROWS * row_bytes), *vc_tmp = dev_zero<uint8_t>((size_t) ROWS * row_bytes);
+  CHECK(q4x_kv_put(dk, dv, ROWS, KV * HD, kc_ref, vc_tmp, nullptr));
+  const auto kc_orig = dev_down(kc_ref, (size_t) ROWS * row_bytes);
+  CHECK(lfm3_kv_turn(kc_ref, ROWS, KV, HD, &r0, &r1, nullptr));
+  const auto want = dev_down(kc_ref, (size_t) ROWS * row_bytes);
+
+  const int32_t bt_h[3] = {5, 1, 3};  // gap pages 0, 2, 4, 6 remain poisoned with 0x5a
+  std::vector<uint8_t> pool_h((size_t) TP * PAGE * row_bytes, 0x5a);
+  for (uint32_t r = 0; r < ROWS; r++) {
+    const uint32_t pr = (uint32_t) bt_h[r / PAGE] * PAGE + (r % PAGE);
+    std::memcpy(&pool_h[(size_t) pr * row_bytes], &kc_orig[(size_t) r * row_bytes], row_bytes);
+  }
+  uint8_t* kc_pool = dev_up(pool_h);
+  int32_t* d_bt = dev_up(std::vector<int32_t>(bt_h, bt_h + 3));
+  CHECK(lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, PAGE, nullptr));
+  const auto got = dev_down(kc_pool, pool_h.size());
+  for (uint32_t r = 0; r < ROWS; r++) {
+    const uint32_t pr = (uint32_t) bt_h[r / PAGE] * PAGE + (r % PAGE);
+    CHECK(std::memcmp(&got[(size_t) pr * row_bytes], &want[(size_t) r * row_bytes], row_bytes) == 0);
+  }
+  for (uint32_t up : {0u, 2u, 4u, 6u})
+    for (size_t i = 0; i < (size_t) PAGE * row_bytes; i++) CHECK(got[(size_t) up * PAGE * row_bytes + i] == 0x5a);
+  for (uint32_t r = ROWS % PAGE; r < PAGE; r++)
+    for (size_t i = 0; i < row_bytes; i++) CHECK(got[((size_t) bt_h[2] * PAGE + r) * row_bytes + i] == 0x5a);
+  // Refusals
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, 0, nullptr));
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, d_bt, 300, nullptr));
+  CHECK(!lfm3_kv_turn_paged(kc_pool, ROWS, KV, HD, &r0, &r1, nullptr, PAGE, nullptr));
+  (void) hipFree(dk), (void) hipFree(dv), (void) hipFree(kc_ref), (void) hipFree(vc_tmp), (void) hipFree(kc_pool),
+      (void) hipFree(d_bt);
+  std::printf("  lfm3_kv_turn_paged: %u rows across 3 shuffled pages (poisoned gaps) bit-exact\n", ROWS);
 }
 
 static void test_q4x_ssm_runs() {
@@ -541,7 +788,7 @@ static void test_q4x_ix_runs() {
     CHECK(q4x_ix_pool(draw + (size_t) off * Q4X_IX_DIM, nr, pos0[r], RATIO, ring_ref[r], RING_ROWS, &rope, dkn, 1e-6f,
                       pool_ref[r], nullptr));
     qruns[r] = {diq + (size_t) off * HEADS * Q4X_IX_DIM, q_got + (size_t) off * HEADS * Q4X_IX_DIM, nr, pos0[r]};
-    pruns[r] = {draw + (size_t) off * Q4X_IX_DIM, ring_got[r], pool_got[r], nr, pos0[r]};
+    pruns[r] = {draw + (size_t) off * Q4X_IX_DIM, ring_got[r], pool_got[r], nr, pos0[r], nullptr, 0};
     off += nr;
   }
   CHECK(q4x_ix_q_runs(qruns, S, HEADS, &rope, dqn, 1e-6f, nullptr));
@@ -597,7 +844,7 @@ static void test_q4x_ix_runs() {
         CHECK(q4x_ix_pick(dq + (size_t) o2 * HEADS * Q4X_IX_DIM, dpool[r], nr, HEADS, pick_pos[pc][r], RATIO, BLOCKS,
                           dscratch, sc_floats, sel_ref + (size_t) o2 * BLOCKS, np_ref + o2, nullptr));
         pkruns[r] = {dq + (size_t) o2 * HEADS * Q4X_IX_DIM, dpool[r], sel_got + (size_t) o2 * BLOCKS, np_got + o2, nr,
-                     pick_pos[pc][r]};
+                     pick_pos[pc][r], nullptr, 0};
         o2 += nr;
       }
       CHECK(q4x_ix_pick_runs(pkruns, S, HEADS, RATIO, BLOCKS, dscratch, sc_floats, nullptr));
@@ -619,8 +866,79 @@ static void test_q4x_ix_runs() {
     }
   }
   CHECK(!q4x_ix_pick_runs(nullptr, 1, HEADS, RATIO, BLOCKS, dscratch, sc_floats, nullptr));
+  // 3) paged q4x_ix_pool_runs & q4x_ix_pick_runs (ratio=4, page=512 -> 128 blocks/page, shuffled pages + poisoned gaps)
+  //    covers small-runs (n<=8), plain (n=16), blocked (n=40), and forced naive score kernels
+  {
+    constexpr uint32_t R4 = 4, PAGE = 512, BPP = PAGE / R4, BLK = 64, NPAGES = 6, PHYS = 9;
+    constexpr uint32_t RING4 = R4 - 1 + 8;
+    const std::vector<int32_t> bt = {7, 2, 5, 0, 8, 3};  // pages 1, 4, 6 poisoned
+    int32_t* dbt = dev_up(bt);
+    const uint32_t total_tok = NPAGES * PAGE - 20;  // 3052 tokens = 763 pooled blocks > BLK (64)
+    const uint32_t total_blk = total_tok / R4;
+    std::vector<float> raw_all((size_t) total_tok * Q4X_IX_DIM);
+    for (auto& v : raw_all) v = urnd(1.0f);
+    float* draw_all = dev_up(raw_all);
+    float *ring_c = dev_zero<float>((size_t) RING4 * Q4X_IX_DIM), *ring_p = dev_zero<float>((size_t) RING4 * Q4X_IX_DIM);
+    float* pool_c = dev_zero<float>((size_t) total_blk * Q4X_IX_DIM);
+    float* pool_p = dev_zero<float>((size_t) PHYS * BPP * Q4X_IX_DIM);
+    CHECK(hipMemset(pool_p, 0x5A, (size_t) PHYS * BPP * Q4X_IX_DIM * 4) == hipSuccess);
+    CHECK(q4x_ix_pool(draw_all, total_tok, 0, R4, ring_c, RING4, &rope, dkn, 1e-6f, pool_c, nullptr));
+    // feed paged pool in two pieces crossing 512-token boundaries (1021 + rest)
+    const uint32_t split = 1021;
+    Q4xIxPoolRun p1 = {draw_all, ring_p, pool_p, split, 0, dbt, PAGE};
+    Q4xIxPoolRun p2 = {draw_all + (size_t) split * Q4X_IX_DIM, ring_p, pool_p, total_tok - split, (int32_t) split, dbt,
+                       PAGE};
+    CHECK(q4x_ix_pool_runs(&p1, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    CHECK(q4x_ix_pool_runs(&p2, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    const auto pc_h = dev_down(pool_c, (size_t) total_blk * Q4X_IX_DIM);
+    const auto pp_h = dev_down(pool_p, (size_t) PHYS * BPP * Q4X_IX_DIM);
+    std::vector<float> pexp((size_t) PHYS * BPP * Q4X_IX_DIM);
+    std::memset(pexp.data(), 0x5A, pexp.size() * 4);
+    for (uint32_t j = 0; j < total_blk; j++) {
+      const uint32_t pj = (uint32_t) bt[j / BPP] * BPP + (j % BPP);
+      std::memcpy(pexp.data() + (size_t) pj * Q4X_IX_DIM, pc_h.data() + (size_t) j * Q4X_IX_DIM, Q4X_IX_DIM * 4);
+    }
+    CHECK(std::memcmp(pp_h.data(), pexp.data(), pexp.size() * 4) == 0);
+    // Test all score kernels: n=3 (small), n=16 (plain), n=40 (blocked), and batched 2-run small
+    for (uint32_t nq : {3u, 16u, 40u}) {
+      const int32_t qp0 = (int32_t) (total_tok - nq);
+      std::vector<float> qv((size_t) nq * HEADS * Q4X_IX_DIM);
+      for (auto& v : qv) v = urnd(1.0f);
+      float* dq = dev_up(qv);
+      int32_t *s_ref = dev_zero<int32_t>((size_t) nq * BLK), *s_got = dev_zero<int32_t>((size_t) nq * BLK);
+      int32_t *n_ref = dev_zero<int32_t>(nq), *n_got = dev_zero<int32_t>(nq);
+      CHECK(q4x_ix_pick(dq, pool_c, nq, HEADS, qp0, R4, BLK, dscratch, sc_floats, s_ref, n_ref, nullptr));
+      Q4xIxPickRun pk = {dq, pool_p, s_got, n_got, nq, qp0, dbt, PAGE};
+      CHECK(q4x_ix_pick_runs(&pk, 1, HEADS, R4, BLK, dscratch, sc_floats, nullptr));
+      CHECK(dev_down(n_ref, nq) == dev_down(n_got, nq));
+      CHECK(dev_down(s_ref, (size_t) nq * BLK) == dev_down(s_got, (size_t) nq * BLK));
+      if (nq == 3u) {  // also verify batched multi-run small kernel (m=2)
+        int32_t *s2 = dev_zero<int32_t>((size_t) 2 * nq * BLK), *n2 = dev_zero<int32_t>(2 * nq);
+        Q4xIxPickRun pks[2] = {
+            {dq, pool_p, s2, n2, nq, qp0, dbt, PAGE},
+            {dq, pool_p, s2 + (size_t) nq * BLK, n2 + nq, nq, qp0, dbt, PAGE},
+        };
+        CHECK(q4x_ix_pick_runs(pks, 2, HEADS, R4, BLK, dscratch, sc_floats, nullptr));
+        const auto s2_h = dev_down(s2, (size_t) 2 * nq * BLK), sr_h = dev_down(s_ref, (size_t) nq * BLK);
+        CHECK(std::memcmp(s2_h.data(), sr_h.data(), (size_t) nq * BLK * 4) == 0);
+        CHECK(std::memcmp(s2_h.data() + (size_t) nq * BLK, sr_h.data(), (size_t) nq * BLK * 4) == 0);
+        (void) hipFree(s2), (void) hipFree(n2);
+      }
+      (void) hipFree(dq), (void) hipFree(s_ref), (void) hipFree(s_got), (void) hipFree(n_ref), (void) hipFree(n_got);
+    }
+    // Refusals: mismatched block_table / page_size, non-power-of-2 page_size, page_size < ratio
+    Q4xIxPoolRun badp = p1;
+    badp.page_size = 0;
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    badp.page_size = 300;
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    badp.page_size = 2;  // < ratio
+    CHECK(!q4x_ix_pool_runs(&badp, 1, R4, RING4, &rope, dkn, 1e-6f, nullptr));
+    (void) hipFree(dbt), (void) hipFree(draw_all), (void) hipFree(ring_c), (void) hipFree(ring_p),
+        (void) hipFree(pool_c), (void) hipFree(pool_p);
+  }
   (void) hipFree(dscratch), (void) hipFree(dqn), (void) hipFree(dkn);
-  std::printf("  q4x_ix_{q,pool,pick}_runs: 8 seqs (nv<=blocks, nv>blocks, ties, mixed n_tok) bit-exact\n");
+  std::printf("  q4x_ix_{q,pool,pick}_runs: 8 seqs (nv<=blocks, nv>blocks, ties, mixed n_tok) + paged bit-exact\n");
 }
 
 static void test_attn_core_many_q4x() {
@@ -917,6 +1235,289 @@ static void test_hy4_runs() {
     (void) hipFree(dscores), (void) hipFree(dspread);
   }
   std::printf("  hy4_mla_{q,out,kv_runs} & hy4_ix_{rows,pool,select}_runs: 8 seqs bit-exact\n");
+}
+
+static void test_hy4_paged_ops() {
+  constexpr uint32_t PAGE = 512, LAT = 512, RD = 64, ROW = LAT + RD, ID = 128;
+
+  // 1) hy4_mla_kv_paged & hy4_mla_kv_runs (paged, Q8 & F32, shuffled pages + poisoned gap pages)
+  {
+    constexpr uint32_t S = 4, NPAGES = 16;  // 4 seqs x 3 logical pages = 12 live + 4 poisoned gap pages
+    const uint32_t lens[S] = {5, 6, 4, 7};
+    const int32_t pos0[S] = {510, 0, 1022, 509};  // crosses 512 & 1024 boundaries
+    const int32_t bts[S][3] = {{13, 2, 9}, {7, 15, 0}, {4, 11, 6}, {14, 1, 8}};
+    // Unmapped gap pages: 3, 5, 10, 12
+    const int32_t gaps[4] = {3, 5, 10, 12};
+    std::vector<float> norm_w(LAT), freqs(RD / 2);
+    for (auto& v : norm_w) v = 0.5f + std::fabs(urnd(0.5f));
+    for (uint32_t i = 0; i < RD / 2; i++) freqs[i] = 1.0f / std::pow(10000.0f, (float) (2 * i) / (float) RD);
+    float *dnw = dev_up(norm_w), *dfreqs = dev_up(freqs);
+    uint32_t total = 0;
+    for (uint32_t r = 0; r < S; r++) total += lens[r];
+    std::vector<float> kva((size_t) total * ROW);
+    std::vector<int32_t> pos(total);
+    for (auto& v : kva) v = urnd(1.0f);
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < S; r++)
+      for (uint32_t t = 0; t < lens[r]; t++) pos[off++] = pos0[r] + (int32_t) t;
+    float* dkva = dev_up(kva);
+    int32_t* dpos = dev_up(pos);
+    int32_t* dbt[S];
+    for (uint32_t r = 0; r < S; r++) dbt[r] = dev_up(std::vector<int32_t>(bts[r], bts[r] + 3));
+
+    for (int q8 = 0; q8 < 2; q8++) {
+      const uint64_t rb = hy4_mla_row_bytes(LAT, RD, q8 != 0);
+      const size_t page_bytes = (size_t) PAGE * rb;
+      std::vector<uint8_t> init_pool((size_t) NPAGES * page_bytes, 0xA5u);
+      uint8_t* pool_single = dev_up(init_pool);
+      uint8_t* pool_runs = dev_up(init_pool);
+      uint8_t* c_ref[S];
+      Hy4KvRun runs[S];
+      off = 0;
+      for (uint32_t r = 0; r < S; r++) {
+        const uint32_t nrows = (uint32_t) pos0[r] + lens[r] + 4;
+        c_ref[r] = dev_zero<uint8_t>((size_t) nrows * rb);
+        CHECK(hy4_mla_kv(dkva + (size_t) off * ROW, dnw, LAT, RD, 1e-6f, dfreqs, dpos + off, lens[r], c_ref[r], 0,
+                         q8 != 0, nullptr));
+        CHECK(hy4_mla_kv_paged(dkva + (size_t) off * ROW, dnw, LAT, RD, 1e-6f, dfreqs, dpos + off, lens[r], pool_single,
+                               dbt[r], PAGE, q8 != 0, nullptr));
+        runs[r] = {dkva + (size_t) off * ROW, dpos + off, pool_runs, lens[r], dbt[r], PAGE};
+        off += lens[r];
+      }
+      CHECK(hy4_mla_kv_runs(runs, S, dnw, LAT, RD, 1e-6f, dfreqs, 0, q8 != 0, nullptr));
+      const auto h_single = dev_down(pool_single, init_pool.size());
+      const auto h_runs = dev_down(pool_runs, init_pool.size());
+      CHECK(std::memcmp(h_single.data(), h_runs.data(), init_pool.size()) == 0);
+      for (uint32_t r = 0; r < S; r++) {
+        const uint32_t nrows = (uint32_t) pos0[r] + lens[r] + 4;
+        const auto h_ref = dev_down(c_ref[r], (size_t) nrows * rb);
+        for (uint32_t t = 0; t < lens[r]; t++) {
+          const uint32_t p = (uint32_t) pos0[r] + t;
+          const uint64_t phys = (uint64_t) bts[r][p / PAGE] * PAGE + (p % PAGE);
+          CHECK(std::memcmp(&h_ref[(size_t) p * rb], &h_runs[(size_t) phys * rb], (size_t) rb) == 0);
+        }
+        (void) hipFree(c_ref[r]);
+      }
+      for (int32_t gp : gaps) {
+        const uint8_t* p = &h_runs[(size_t) gp * page_bytes];
+        for (size_t i = 0; i < page_bytes; i++) CHECK(p[i] == 0xA5u);
+      }
+      // Refusals: slots != 0 with block_table, non-pow2 page_size, page_size == 0
+      CHECK(!hy4_mla_kv_runs(runs, S, dnw, LAT, RD, 1e-6f, dfreqs, 512, q8 != 0, nullptr));
+      CHECK(!hy4_mla_kv_paged(dkva, dnw, LAT, RD, 1e-6f, dfreqs, dpos, 1, pool_runs, dbt[0], 0, q8 != 0, nullptr));
+      CHECK(!hy4_mla_kv_paged(dkva, dnw, LAT, RD, 1e-6f, dfreqs, dpos, 1, pool_runs, dbt[0], 300, q8 != 0, nullptr));
+      (void) hipFree(pool_single), (void) hipFree(pool_runs);
+    }
+    for (uint32_t r = 0; r < S; r++) (void) hipFree(dbt[r]);
+    (void) hipFree(dnw), (void) hipFree(dfreqs), (void) hipFree(dkva), (void) hipFree(dpos);
+  }
+
+  // 2) hy4_ix_pool_at_paged & hy4_ix_pool_at_runs (paged, pool=4 & pool=8, crossing 512-token page boundaries)
+  for (uint32_t POOL : {4u, 8u}) {
+    constexpr uint32_t S = 4, KRING = 64, NPAGES = 16;
+    const uint32_t GPP = PAGE / POOL;
+    std::vector<uint8_t> wv = make_weights(QTYPE_Q8_0, ID, ID), wg = make_weights(QTYPE_Q8_0, ID, ID);
+    std::vector<float> ape(POOL * ID), nw(ID), freqs(RD / 2);
+    for (auto& v : ape) v = urnd(0.3f);
+    for (auto& v : nw) v = 0.5f + std::fabs(urnd(0.5f));
+    for (uint32_t i = 0; i < RD / 2; i++) freqs[i] = 1.0f / std::pow(10000.0f, (float) (2 * i) / (float) RD);
+    uint8_t *dwv = dev_up(wv), *dwg = dev_up(wg);
+    float *dape = dev_up(ape), *dnw = dev_up(nw), *dfreqs = dev_up(freqs);
+    const uint32_t lens[S] = {10, 10, 10, 10};
+    const int32_t pos0[S] = {507, 1019, 3, 511};  // completes groups on both sides of 512 / 1024 boundaries
+    const int32_t bts[S][3] = {{11, 2, 14}, {9, 4, 1}, {15, 7, 3}, {6, 12, 8}};
+    const int32_t gaps[4] = {0, 5, 10, 13};
+    uint32_t total = 0;
+    for (uint32_t r = 0; r < S; r++) total += lens[r];
+    std::vector<int32_t> pos(total);
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < S; r++)
+      for (uint32_t t = 0; t < lens[r]; t++) pos[off++] = pos0[r] + (int32_t) t;
+    int32_t* dpos = dev_up(pos);
+    int32_t* dbt[S];
+    for (uint32_t r = 0; r < S; r++) dbt[r] = dev_up(std::vector<int32_t>(bts[r], bts[r] + 3));
+    const float kPoison = -987654.25f;
+    std::vector<float> init_pool((size_t) NPAGES * GPP * ID, kPoison);
+    float* gpool_single = dev_up(init_pool);
+    float* gpool_runs = dev_up(init_pool);
+    float *k_dev[S], *g_ref[S];
+    Hy4IxPoolRun pruns[S];
+    off = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      std::vector<float> ki((size_t) KRING * ID);
+      for (auto& v : ki) v = urnd(0.5f);
+      const uint32_t ng = ((uint32_t) pos0[r] + lens[r]) / POOL + 2;
+      k_dev[r] = dev_up(ki);
+      g_ref[r] = dev_zero<float>((size_t) ng * ID);
+      CHECK(hy4_ix_pool_at(k_dev[r], KRING, dwv, dwg, dape, dnw, ID, POOL, RD, 1e-6f, dfreqs, dpos + off, lens[r],
+                           g_ref[r], nullptr));
+      CHECK(hy4_ix_pool_at_paged(k_dev[r], KRING, dwv, dwg, dape, dnw, ID, POOL, RD, 1e-6f, dfreqs, dpos + off, lens[r],
+                                 gpool_single, dbt[r], PAGE, nullptr));
+      pruns[r] = {k_dev[r], dpos + off, gpool_runs, lens[r], dbt[r], PAGE};
+      off += lens[r];
+    }
+    CHECK(hy4_ix_pool_at_runs(pruns, S, KRING, dwv, dwg, dape, dnw, ID, POOL, RD, 1e-6f, dfreqs, nullptr));
+    const auto h_single = dev_down(gpool_single, init_pool.size());
+    const auto h_runs = dev_down(gpool_runs, init_pool.size());
+    CHECK(std::memcmp(h_single.data(), h_runs.data(), init_pool.size() * 4) == 0);
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t ng = ((uint32_t) pos0[r] + lens[r]) / POOL + 2;
+      const auto h_ref = dev_down(g_ref[r], (size_t) ng * ID);
+      for (uint32_t t = 0; t < lens[r]; t++) {
+        const uint32_t p = (uint32_t) pos0[r] + t;
+        if ((p + 1) % POOL) continue;
+        const uint32_t g = p / POOL;
+        const uint64_t phys_g = (uint64_t) bts[r][g / GPP] * GPP + (g % GPP);
+        CHECK(std::memcmp(&h_ref[(size_t) g * ID], &h_runs[(size_t) phys_g * ID], ID * 4) == 0);
+      }
+      (void) hipFree(k_dev[r]), (void) hipFree(g_ref[r]), (void) hipFree(dbt[r]);
+    }
+    for (int32_t gp : gaps) {
+      const float* p = &h_runs[(size_t) gp * GPP * ID];
+      for (size_t i = 0; i < (size_t) GPP * ID; i++) CHECK(p[i] == kPoison);
+    }
+    CHECK(!hy4_ix_pool_at_paged(gpool_runs, KRING, dwv, dwg, dape, dnw, ID, POOL, RD, 1e-6f, dfreqs, dpos, 1, gpool_runs,
+                                dpos, 2, nullptr));  // page_size < pool
+    CHECK(!hy4_ix_pool_at_paged(gpool_runs, KRING, dwv, dwg, dape, dnw, ID, POOL, RD, 1e-6f, dfreqs, dpos, 1, gpool_runs,
+                                dpos, 300, nullptr));  // non-pow2 page_size
+    (void) hipFree(gpool_single), (void) hipFree(gpool_runs), (void) hipFree(dpos);
+    (void) hipFree(dwv), (void) hipFree(dwg), (void) hipFree(dape), (void) hipFree(dnw), (void) hipFree(dfreqs);
+  }
+
+  // 3) hy4_ix_select_paged & hy4_ix_select_runs: all 4 score kernels (ix_score, persist, mm, mm2) + wide spread
+  {
+    constexpr uint32_t POOL = 4, GPP = PAGE / POOL, TOP = 64;
+    const uint64_t sc_floats = 512ull * 1024;
+    float* dscores = dev_zero<float>(sc_floats);
+    void* dspread = dev_zero<uint8_t>(hy4_ix_spread_bytes());
+
+    // Single-seq tests across all 4 score kernels:
+    //   (read=false, H=16 -> persist; read=false, H=8 -> ix_score; read=true, H=16 -> mm2; read=true, H=8 -> mm)
+    //   plus long case (4200 groups -> wide radix spread path with persist kernel)
+    struct Case {
+      uint32_t heads, n_tok, n_pages;
+      bool read;
+    };
+    const Case cases[5] = {
+        {16, 4, 6, false},   // ix_score_persist_kernel
+        {8, 4, 6, false},    // ix_score_kernel
+        {16, 20, 6, true},   // ix_score_mm2_kernel
+        {8, 20, 6, true},    // ix_score_mm_kernel
+        {16, 2, 34, false},  // ix_score_persist_kernel + ix_wide_* spread (>4096 groups: 34*128 = 4352)
+    };
+    for (const Case& c : cases) {
+      const uint32_t MG = c.n_pages * GPP;
+      const uint32_t TOTAL_PAGES = c.n_pages + 4;  // 4 extra NaN-poisoned gap pages
+      std::vector<int32_t> bt(c.n_pages);
+      for (uint32_t i = 0; i < c.n_pages; i++) bt[i] = (int32_t) ((i * 7 + 3) % TOTAL_PAGES);
+      // Guarantee distinct physical pages via deterministic shuffle of [0 .. TOTAL_PAGES - 1]
+      std::vector<int32_t> perm(TOTAL_PAGES);
+      for (uint32_t i = 0; i < TOTAL_PAGES; i++) perm[i] = (int32_t) i;
+      uint32_t st = 0x12345678u + c.heads * 17u + (c.read ? 3u : 0u) + c.n_pages;
+      for (uint32_t i = TOTAL_PAGES - 1; i > 0; i--) {
+        st = st * 1664525u + 1013904223u;
+        std::swap(perm[i], perm[st % (i + 1)]);
+      }
+      for (uint32_t i = 0; i < c.n_pages; i++) bt[i] = perm[i];
+      std::vector<float> contig((size_t) MG * ID);
+      for (uint32_t g = 0; g < MG; g++) {
+        if (g > 0 && g % 19 == 0)
+          std::memcpy(&contig[(size_t) g * ID], &contig[0], ID * 4);  // ties
+        else
+          for (uint32_t d = 0; d < ID; d++) contig[(size_t) g * ID + d] = urnd(1.0f);
+      }
+      std::vector<float> pool((size_t) TOTAL_PAGES * GPP * ID, std::numeric_limits<float>::quiet_NaN());
+      for (uint32_t lp = 0; lp < c.n_pages; lp++)
+        std::memcpy(&pool[(size_t) bt[lp] * GPP * ID], &contig[(size_t) lp * GPP * ID], (size_t) GPP * ID * 4);
+      std::vector<float> qv((size_t) c.n_tok * c.heads * ID), wv((size_t) c.n_tok * c.heads);
+      std::vector<int32_t> pv(c.n_tok);
+      for (auto& v : qv) v = urnd(1.0f);
+      for (auto& v : wv) v = 0.05f + std::fabs(urnd(0.3f));
+      const int32_t p_base = (int32_t) (c.n_pages * PAGE - c.n_tok - 1);
+      for (uint32_t t = 0; t < c.n_tok; t++) pv[t] = p_base + (int32_t) t;
+      float *dq = dev_up(qv), *dw = dev_up(wv), *dc = dev_up(contig), *dp_pool = dev_up(pool);
+      int32_t *dpos = dev_up(pv), *dbt = dev_up(bt);
+      int32_t *s_ref = dev_zero<int32_t>((size_t) c.n_tok * TOP), *s_got = dev_zero<int32_t>((size_t) c.n_tok * TOP);
+      int32_t *n_ref = dev_zero<int32_t>(c.n_tok), *n_got = dev_zero<int32_t>(c.n_tok);
+      CHECK(hy4_ix_select(dq, dw, dc, c.heads, ID, POOL, TOP, dpos, c.n_tok, MG, dscores, s_ref, n_ref, c.read, dspread,
+                          nullptr));
+      CHECK(hy4_ix_select_paged(dq, dw, dp_pool, c.heads, ID, POOL, TOP, dpos, c.n_tok, MG, dscores, s_got, n_got,
+                                c.read, dspread, dbt, PAGE, nullptr));
+      const auto nr = dev_down(n_ref, c.n_tok), ng = dev_down(n_got, c.n_tok);
+      CHECK(std::memcmp(nr.data(), ng.data(), c.n_tok * 4) == 0);
+      const auto sr = dev_down(s_ref, (size_t) c.n_tok * TOP), sg = dev_down(s_got, (size_t) c.n_tok * TOP);
+      for (uint32_t t = 0; t < c.n_tok; t++)
+        CHECK(std::memcmp(&sr[(size_t) t * TOP], &sg[(size_t) t * TOP], (size_t) nr[t] * 4) == 0);
+      (void) hipFree(dq), (void) hipFree(dw), (void) hipFree(dc), (void) hipFree(dp_pool);
+      (void) hipFree(dpos), (void) hipFree(dbt), (void) hipFree(s_ref), (void) hipFree(s_got);
+      (void) hipFree(n_ref), (void) hipFree(n_got);
+    }
+
+    // Batched multi-seq hy4_ix_select_runs with shared paged pool (exercises ix_score_runs_kernel)
+    constexpr uint32_t S = 4, P_PER = 4, TOTAL_P = 20;
+    const uint32_t slens[S] = {1, 3, 2, 4};
+    const int32_t spos[S] = {80, 512, 1024, 1800};  // mix of own < top and own >= top across pages
+    uint32_t tot = 0;
+    for (uint32_t r = 0; r < S; r++) tot += slens[r];
+    std::vector<float> qv((size_t) tot * 16 * ID), wv((size_t) tot * 16);
+    std::vector<int32_t> pv(tot);
+    for (auto& v : qv) v = urnd(1.0f);
+    for (auto& v : wv) v = 0.05f + std::fabs(urnd(0.3f));
+    uint32_t o2 = 0;
+    for (uint32_t r = 0; r < S; r++)
+      for (uint32_t t = 0; t < slens[r]; t++) pv[o2++] = spos[r] + (int32_t) t;
+    std::vector<int32_t> perm(TOTAL_P);
+    for (uint32_t i = 0; i < TOTAL_P; i++) perm[i] = (int32_t) i;
+    uint32_t st = 0xCAFEBABEu;
+    for (uint32_t i = TOTAL_P - 1; i > 0; i--) {
+      st = st * 1664525u + 1013904223u;
+      std::swap(perm[i], perm[st % (i + 1)]);
+    }
+    std::vector<float> pool((size_t) TOTAL_P * GPP * ID, std::numeric_limits<float>::quiet_NaN());
+    float *dq = dev_up(qv), *dw = dev_up(wv);
+    int32_t* dp = dev_up(pv);
+    int32_t *s_ref = dev_zero<int32_t>((size_t) tot * TOP), *s_got = dev_zero<int32_t>((size_t) tot * TOP);
+    int32_t *n_ref = dev_zero<int32_t>(tot), *n_got = dev_zero<int32_t>(tot);
+    float* dgr_ref[S];
+    int32_t* dbt[S];
+    Hy4IxSelectRun sruns[S];
+    o2 = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t nr = slens[r], mg = ((uint32_t) spos[r] + nr - 1) / POOL + 1;
+      const uint32_t np = (mg + GPP - 1) / GPP;
+      CHECK(np <= P_PER);
+      std::vector<float> gv((size_t) mg * ID);
+      for (auto& v : gv) v = urnd(1.0f);
+      std::vector<int32_t> bt(np);
+      for (uint32_t lp = 0; lp < np; lp++) {
+        bt[lp] = perm[r * P_PER + lp];
+        const uint32_t cnt = lp + 1 < np ? GPP : mg - lp * GPP;
+        std::memcpy(&pool[(size_t) bt[lp] * GPP * ID], &gv[(size_t) lp * GPP * ID], (size_t) cnt * ID * 4);
+      }
+      dgr_ref[r] = dev_up(gv);
+      dbt[r] = dev_up(bt);
+      CHECK(hy4_ix_select(dq + (size_t) o2 * 16 * ID, dw + (size_t) o2 * 16, dgr_ref[r], 16, ID, POOL, TOP, dp + o2, nr,
+                          mg, dscores, s_ref + (size_t) o2 * TOP, n_ref + o2, false, dspread, nullptr));
+      sruns[r] = {dq + (size_t) o2 * 16 * ID, dw + (size_t) o2 * 16, nullptr, dp + o2, s_got + (size_t) o2 * TOP,
+                  n_got + o2, nr, mg, dbt[r], PAGE};
+      o2 += nr;
+    }
+    float* dpool = dev_up(pool);
+    for (uint32_t r = 0; r < S; r++) sruns[r].groups = dpool;
+    CHECK(hy4_ix_select_runs(sruns, S, 16, ID, POOL, TOP, dscores, sc_floats, false, dspread, nullptr));
+    const auto nr_a = dev_down(n_ref, tot), ng_a = dev_down(n_got, tot);
+    CHECK(std::memcmp(nr_a.data(), ng_a.data(), tot * 4) == 0);
+    const auto sr_a = dev_down(s_ref, (size_t) tot * TOP), sg_a = dev_down(s_got, (size_t) tot * TOP);
+    for (uint32_t t = 0; t < tot; t++)
+      CHECK(std::memcmp(&sr_a[(size_t) t * TOP], &sg_a[(size_t) t * TOP], (size_t) nr_a[t] * 4) == 0);
+    CHECK(!hy4_ix_select_paged(dq, dw, dpool, 16, ID, POOL, TOP, dp, 1, 100, dscores, s_got, n_got, false, dspread,
+                               dbt[0], 2, nullptr));  // page_size < pool
+    for (uint32_t r = 0; r < S; r++) (void) hipFree(dgr_ref[r]), (void) hipFree(dbt[r]);
+    (void) hipFree(dpool), (void) hipFree(dq), (void) hipFree(dw), (void) hipFree(dp);
+    (void) hipFree(s_ref), (void) hipFree(s_got), (void) hipFree(n_ref), (void) hipFree(n_got);
+    (void) hipFree(dscores), (void) hipFree(dspread);
+  }
+  std::printf("  hy4 paged ops (mla_kv, ix_pool_at, ix_select all 4 scorers + wide + runs): bit-exact\n");
 }
 
 static void test_attn_core_many_hy4() {
@@ -1216,6 +1817,248 @@ static void test_ds4_ops_runs() {
   std::printf("  ds4 ops_*_runs (kv_finish, put_rows, compress, index dot4 & rows): 8 seqs bit-exact\n");
 }
 
+static void test_ds4_paged_ops() {
+  constexpr uint32_t PAGE_TOK = 512, HD = 512, IH = 128, NH = 32;
+
+  // 1) ops_put_rows_paged & ops_put_rows_runs (paged, every={1,2,4}, KV_FP4_E4M3 & KV_FP4_POW2, shuffled + poisoned gaps)
+  for (uint32_t every : {1u, 2u, 4u}) {
+    const uint32_t PR = PAGE_TOK / every;
+    for (int is_ik = 0; is_ik < 2; is_ik++) {
+      const uint32_t fmt = is_ik ? KV_FP4_POW2 : KV_FP4_E4M3;
+      const uint32_t dim = is_ik ? IH : HD;
+      const uint64_t rb = kv_row_bytes((KvFmt) fmt, dim);
+      constexpr uint32_t S = 4, NPAGES = 16;
+      const uint32_t lens[S] = {7, 8, 6, 9};
+      const int32_t pos0[S] = {509, 0, 1021, 510};  // crosses 512 & 1024 boundaries
+      const int32_t bts[S][3] = {{11, 2, 14}, {7, 15, 0}, {4, 13, 6}, {9, 1, 8}};
+      const int32_t gaps[4] = {3, 5, 10, 12};
+      uint32_t total = 0;
+      for (uint32_t r = 0; r < S; r++) total += lens[r];
+      std::vector<float> fvals((size_t) total * dim);
+      for (auto& v : fvals) v = urnd(1.5f);
+      float* df = dev_up(fvals);
+      uint8_t* dp = dev_zero<uint8_t>((size_t) total * rb);
+      CHECK(ops_fp4_round(df, (uint64_t) total * dim, is_ik ? KV_FP4_POW2_BLOCK : KV_FP4_E4M3_BLOCK, !is_ik, dp, dim,
+                          nullptr));
+      std::vector<int32_t> pos(total);
+      uint32_t off = 0;
+      for (uint32_t r = 0; r < S; r++)
+        for (uint32_t t = 0; t < lens[r]; t++) pos[off++] = pos0[r] + (int32_t) t;
+      int32_t* dpos = dev_up(pos);
+      int32_t* dbt[S];
+      for (uint32_t r = 0; r < S; r++) dbt[r] = dev_up(std::vector<int32_t>(bts[r], bts[r] + 3));
+      const size_t page_bytes = (size_t) PR * rb;
+      std::vector<uint8_t> init_pool((size_t) NPAGES * page_bytes, 0xA5u);
+      uint8_t* pool_single = dev_up(init_pool);
+      uint8_t* pool_runs = dev_up(init_pool);
+      uint8_t* c_ref[S];
+      OpsPutRun runs[S];
+      off = 0;
+      for (uint32_t r = 0; r < S; r++) {
+        const uint32_t nrows = ((uint32_t) pos0[r] + lens[r]) / every + 4;
+        c_ref[r] = dev_zero<uint8_t>((size_t) nrows * rb);
+        CHECK(ops_put_rows(c_ref[r], nrows, dp + (size_t) off * rb, dpos + off, every, fmt, dim, lens[r], nullptr));
+        CHECK(ops_put_rows_paged(pool_single, dbt[r], PR, dp + (size_t) off * rb, dpos + off, every, fmt, dim, lens[r],
+                                 nullptr));
+        runs[r] = {pool_runs, dp + (size_t) off * rb, dpos + off, lens[r], dbt[r], PR};
+        off += lens[r];
+      }
+      CHECK(ops_put_rows_runs(runs, S, 0, every, fmt, dim, nullptr));
+      const auto h_single = dev_down(pool_single, init_pool.size());
+      const auto h_runs = dev_down(pool_runs, init_pool.size());
+      CHECK(std::memcmp(h_single.data(), h_runs.data(), init_pool.size()) == 0);
+      for (uint32_t r = 0; r < S; r++) {
+        const uint32_t nrows = ((uint32_t) pos0[r] + lens[r]) / every + 4;
+        const auto h_ref = dev_down(c_ref[r], (size_t) nrows * rb);
+        for (uint32_t t = 0; t < lens[r]; t++) {
+          const uint32_t p1 = (uint32_t) pos0[r] + t + 1;
+          if (p1 % every) continue;
+          const uint32_t row = p1 / every - 1;
+          const uint64_t phys = (uint64_t) bts[r][row / PR] * PR + (row % PR);
+          CHECK(std::memcmp(&h_ref[(size_t) row * rb], &h_runs[(size_t) phys * rb], (size_t) rb) == 0);
+        }
+        (void) hipFree(c_ref[r]), (void) hipFree(dbt[r]);
+      }
+      for (int32_t gp : gaps) {
+        const uint8_t* p = &h_runs[(size_t) gp * page_bytes];
+        for (size_t i = 0; i < page_bytes; i++) CHECK(p[i] == 0xA5u);
+      }
+      // Refusals: slots != 0 with block_table, non-pow2 page_rows, page_rows == 0
+      CHECK(!ops_put_rows_runs(runs, S, 64, every, fmt, dim, nullptr));
+      CHECK(!ops_put_rows_paged(pool_runs, dpos, 0, dp, dpos, every, fmt, dim, 1, nullptr));
+      CHECK(!ops_put_rows_paged(pool_runs, dpos, 300, dp, dpos, every, fmt, dim, 1, nullptr));
+      (void) hipFree(df), (void) hipFree(dp), (void) hipFree(dpos), (void) hipFree(pool_single), (void) hipFree(pool_runs);
+    }
+  }
+
+  // 2) ops_kv_unpack_paged (KV_FP4_E4M3 & KV_FP4_POW2 across 3 shuffled pages + poisoned gap pages)
+  for (int is_ik = 0; is_ik < 2; is_ik++) {
+    const uint32_t fmt = is_ik ? KV_FP4_POW2 : KV_FP4_E4M3;
+    const uint32_t dim = is_ik ? IH : HD;
+    const uint32_t PR = 256, ROWS = 700, NPAGES = 6;
+    const uint64_t rb = kv_row_bytes((KvFmt) fmt, dim);
+    std::vector<float> fvals((size_t) ROWS * dim);
+    for (auto& v : fvals) v = urnd(2.0f);
+    float* df = dev_up(fvals);
+    uint8_t* dcontig = dev_zero<uint8_t>((size_t) ROWS * rb);
+    CHECK(ops_fp4_round(df, (uint64_t) ROWS * dim, is_ik ? KV_FP4_POW2_BLOCK : KV_FP4_E4M3_BLOCK, !is_ik, dcontig, dim,
+                        nullptr));
+    const auto hcontig = dev_down(dcontig, (size_t) ROWS * rb);
+    const std::vector<int32_t> bt = {4, 1, 5};  // gap pages: 0, 2, 3
+    std::vector<uint8_t> hpool((size_t) NPAGES * PR * rb, 0xFFu);  // NaN scales in gap pages
+    for (uint32_t lp = 0; lp < 3; lp++) {
+      const uint32_t cnt = lp < 2 ? PR : ROWS - 2 * PR;
+      std::memcpy(&hpool[(size_t) bt[lp] * PR * rb], &hcontig[(size_t) lp * PR * rb], (size_t) cnt * rb);
+    }
+    uint8_t* dpool = dev_up(hpool);
+    int32_t* dbt = dev_up(bt);
+    float *u_ref = dev_zero<float>((size_t) ROWS * dim), *u_got = dev_zero<float>((size_t) ROWS * dim);
+    CHECK(ops_kv_unpack(fmt, dcontig, ROWS, dim, u_ref, nullptr));
+    CHECK(ops_kv_unpack_paged(fmt, dpool, ROWS, dim, dbt, PR, u_got, nullptr));
+    CHECK(std::memcmp(dev_down(u_ref, (size_t) ROWS * dim).data(), dev_down(u_got, (size_t) ROWS * dim).data(),
+                      (size_t) ROWS * dim * 4) == 0);
+    CHECK(!ops_kv_unpack_paged(fmt, dpool, ROWS, dim, dbt, 0, u_got, nullptr));
+    CHECK(!ops_kv_unpack_paged(fmt, dpool, ROWS, dim, dbt, 300, u_got, nullptr));
+    (void) hipFree(df), (void) hipFree(dcontig), (void) hipFree(dpool), (void) hipFree(dbt);
+    (void) hipFree(u_ref), (void) hipFree(u_got);
+  }
+
+  // 3) ops_index_score_{fp4,dot4,rows}_paged & _{dot4,rows}_runs (ratio=2 -> PR=256, shuffled + NaN gaps + fallbacks)
+  {
+    constexpr uint32_t RATIO = 2, PR = PAGE_TOK / RATIO, S = 4, P_PER = 4, TOTAL_P = 20, STRIDE = 1024;
+    constexpr uint32_t BLK = 16, CB = 16;
+    const uint32_t lens[S] = {1, 5, 2, 4};  // includes n_tok=1 (ONE tile) & n_tok>1 (4-tok tile)
+    const int32_t pos0[S] = {600, 1200, 1500, 1900};  // 300..952 compressed rows across 2..4 pages
+    uint32_t total = 0;
+    for (uint32_t r = 0; r < S; r++) total += lens[r];
+    std::vector<float> qix((size_t) total * NH * IH), wix((size_t) total * NH);
+    for (auto& v : qix) v = urnd(1.0f);
+    for (auto& v : wix) v = 0.05f + std::fabs(urnd(0.3f));
+    // Force fallback path on token 0, head 0: huge exponent spread across the 4 32-value blocks
+    for (uint32_t d = 0; d < 32; d++) qix[d] = 1e-18f;
+    for (uint32_t d = 96; d < 128; d++) qix[d] = 1e18f;
+    float *dqix = dev_up(qix), *dwix = dev_up(wix);
+    CHECK(ops_fp4_round(dqix, (uint64_t) total * NH * IH, KV_FP4_POW2_BLOCK, false, nullptr, 0, nullptr));
+    std::vector<int32_t> pos(total);
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < S; r++)
+      for (uint32_t t = 0; t < lens[r]; t++) pos[off++] = pos0[r] + (int32_t) t;
+    int32_t* dpos = dev_up(pos);
+
+    std::vector<int32_t> perm(TOTAL_P);
+    for (uint32_t i = 0; i < TOTAL_P; i++) perm[i] = (int32_t) i;
+    uint32_t st = 0xD5412345u;
+    for (uint32_t i = TOTAL_P - 1; i > 0; i--) {
+      st = st * 1664525u + 1013904223u;
+      std::swap(perm[i], perm[st % (i + 1)]);
+    }
+    const uint64_t ib = kv_row_bytes(KV_FP4_POW2, IH);
+    std::vector<uint8_t> hpool((size_t) TOTAL_P * PR * ib, 0xFFu);  // NaN scales in gap pages
+    uint8_t* dik_ref[S];
+    int32_t* dbt[S];
+    std::vector<uint32_t> clist((size_t) total * CB, 0), clist_n(total, 0);
+    off = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t max_n = ((uint32_t) pos0[r] + lens[r]) / RATIO;
+      const uint32_t np = (max_n + PR - 1) / PR;
+      CHECK(np <= P_PER);
+      std::vector<float> kf((size_t) max_n * IH);
+      for (auto& v : kf) v = urnd(1.0f);
+      // Force extreme exponent spread on row 300 (page 1!) to exercise paged fallback in both fp4 & dot4 kernels
+      if (max_n > 300) {
+        for (uint32_t d = 0; d < 32; d++) kf[(size_t) 300 * IH + d] = 1e-22f;
+        for (uint32_t d = 96; d < 128; d++) kf[(size_t) 300 * IH + d] = 1e20f;
+      }
+      float* dkf = dev_up(kf);
+      dik_ref[r] = dev_zero<uint8_t>((size_t) max_n * ib);
+      CHECK(ops_fp4_round(dkf, (uint64_t) max_n * IH, KV_FP4_POW2_BLOCK, false, dik_ref[r], IH, nullptr));
+      (void) hipFree(dkf);
+      const auto hk = dev_down(dik_ref[r], (size_t) max_n * ib);
+      std::vector<int32_t> bt(np);
+      for (uint32_t lp = 0; lp < np; lp++) {
+        bt[lp] = perm[r * P_PER + lp];
+        const uint32_t cnt = lp + 1 < np ? PR : max_n - lp * PR;
+        std::memcpy(&hpool[(size_t) bt[lp] * PR * ib], &hk[(size_t) lp * PR * ib], (size_t) cnt * ib);
+      }
+      dbt[r] = dev_up(bt);
+      for (uint32_t t = 0; t < lens[r]; t++) {
+        const uint32_t nblk = (((uint32_t) pos0[r] + t + 1) / RATIO + BLK - 1) / BLK;
+        uint32_t nl = 0;
+        for (uint32_t b = 0; b < nblk && nl < CB; b += 3) clist[(size_t) (off + t) * CB + nl++] = b;
+        clist_n[off + t] = nl;
+      }
+      off += lens[r];
+    }
+    uint8_t* dpool = dev_up(hpool);
+    uint32_t *dlist = dev_up(clist), *dnlist = dev_up(clist_n);
+    float *sc_ref = dev_zero<float>((size_t) total * STRIDE), *sc_fp4 = dev_zero<float>((size_t) total * STRIDE);
+    float *sc_d4 = dev_zero<float>((size_t) total * STRIDE), *sc_d4r = dev_zero<float>((size_t) total * STRIDE);
+    float *sc_rref = dev_zero<float>((size_t) total * STRIDE), *sc_rp = dev_zero<float>((size_t) total * STRIDE);
+    float *sc_rr = dev_zero<float>((size_t) total * STRIDE);
+    uint32_t* dfb = dev_zero<uint32_t>(1);
+    OpsIndexRun iruns[S];
+    off = 0;
+    for (uint32_t r = 0; r < S; r++) {
+      const uint32_t max_n = ((uint32_t) pos0[r] + lens[r]) / RATIO;
+      CHECK(ops_index_score_dot4(dqix + (size_t) off * NH * IH, dik_ref[r], dwix + (size_t) off * NH, dpos + off, RATIO,
+                                 max_n, NH, IH, lens[r], sc_ref + (size_t) off * STRIDE, STRIDE, nullptr, nullptr));
+      CHECK(ops_index_score_fp4_paged(dqix + (size_t) off * NH * IH, dpool, dwix + (size_t) off * NH, dpos + off, RATIO,
+                                      max_n, NH, IH, lens[r], sc_fp4 + (size_t) off * STRIDE, STRIDE, dfb, dbt[r], PR,
+                                      nullptr));
+      CHECK(ops_index_score_dot4_paged(dqix + (size_t) off * NH * IH, dpool, dwix + (size_t) off * NH, dpos + off,
+                                       RATIO, max_n, NH, IH, lens[r], sc_d4 + (size_t) off * STRIDE, STRIDE, dfb,
+                                       dbt[r], PR, nullptr));
+      CHECK(ops_index_score_rows(dqix + (size_t) off * NH * IH, dik_ref[r], KV_FP4_POW2, dwix + (size_t) off * NH,
+                                 dpos + off, RATIO, dlist + (size_t) off * CB, dnlist + off, CB, BLK, NH, IH, lens[r],
+                                 sc_rref + (size_t) off * STRIDE, STRIDE, nullptr));
+      CHECK(ops_index_score_rows_paged(dqix + (size_t) off * NH * IH, dpool, KV_FP4_POW2, dwix + (size_t) off * NH,
+                                       dpos + off, RATIO, dlist + (size_t) off * CB, dnlist + off, CB, BLK, NH, IH,
+                                       lens[r], sc_rp + (size_t) off * STRIDE, STRIDE, dbt[r], PR, nullptr));
+      iruns[r] = {dqix + (size_t) off * NH * IH, dpool, dwix + (size_t) off * NH, dpos + off, dlist + (size_t) off * CB,
+                  dnlist + off, sc_d4r + (size_t) off * STRIDE, lens[r], max_n, dbt[r], PR};
+      off += lens[r];
+    }
+    CHECK(ops_index_score_dot4_runs(iruns, S, RATIO, NH, IH, STRIDE, dfb, nullptr));
+    off = 0;
+    for (uint32_t r = 0; r < S; r++) iruns[r].score = sc_rr + (size_t) off * STRIDE, off += lens[r];
+    CHECK(ops_index_score_rows_runs(iruns, S, KV_FP4_POW2, RATIO, CB, BLK, NH, IH, STRIDE, nullptr));
+    const uint32_t fb_cnt = dev_down(dfb, 1)[0];
+    CHECK(fb_cnt > 0);  // confirmed fallback path actually executed on paged data!
+    const auto h_ref = dev_down(sc_ref, (size_t) total * STRIDE);
+    const auto h_fp4 = dev_down(sc_fp4, (size_t) total * STRIDE);
+    const auto h_d4 = dev_down(sc_d4, (size_t) total * STRIDE);
+    const auto h_d4r = dev_down(sc_d4r, (size_t) total * STRIDE);
+    const auto h_rref = dev_down(sc_rref, (size_t) total * STRIDE);
+    const auto h_rp = dev_down(sc_rp, (size_t) total * STRIDE);
+    const auto h_rr = dev_down(sc_rr, (size_t) total * STRIDE);
+    for (uint32_t t = 0; t < total; t++) {
+      const uint32_t vis = (uint32_t) (pos[t] + 1) / RATIO;
+      CHECK(std::memcmp(&h_ref[(size_t) t * STRIDE], &h_fp4[(size_t) t * STRIDE], (size_t) vis * 4) == 0);
+      CHECK(std::memcmp(&h_ref[(size_t) t * STRIDE], &h_d4[(size_t) t * STRIDE], (size_t) vis * 4) == 0);
+      CHECK(std::memcmp(&h_ref[(size_t) t * STRIDE], &h_d4r[(size_t) t * STRIDE], (size_t) vis * 4) == 0);
+      for (uint32_t bi = 0; bi < clist_n[t]; bi++) {
+        const uint32_t b0 = clist[(size_t) t * CB + bi] * BLK;
+        const uint32_t cnt = b0 + BLK <= vis ? BLK : (vis > b0 ? vis - b0 : 0);
+        if (!cnt) continue;
+        CHECK(std::memcmp(&h_rref[(size_t) t * STRIDE + b0], &h_rp[(size_t) t * STRIDE + b0], (size_t) cnt * 4) == 0);
+        CHECK(std::memcmp(&h_rref[(size_t) t * STRIDE + b0], &h_rr[(size_t) t * STRIDE + b0], (size_t) cnt * 4) == 0);
+      }
+    }
+    CHECK(!ops_index_score_dot4_paged(dqix, dpool, dwix, dpos, RATIO, 100, NH, IH, 1, sc_d4, STRIDE, nullptr, dbt[0], 0,
+                                      nullptr));
+    CHECK(!ops_index_score_fp4_paged(dqix, dpool, dwix, dpos, RATIO, 100, NH, IH, 1, sc_fp4, STRIDE, nullptr, dbt[0],
+                                     300, nullptr));
+    CHECK(!ops_index_score_rows_paged(dqix, dpool, KV_FP4_POW2, dwix, dpos, RATIO, dlist, dnlist, CB, BLK, NH, IH, 1,
+                                      sc_rp, STRIDE, dbt[0], 300, nullptr));
+    for (uint32_t r = 0; r < S; r++) (void) hipFree(dik_ref[r]), (void) hipFree(dbt[r]);
+    (void) hipFree(dpool), (void) hipFree(dqix), (void) hipFree(dwix), (void) hipFree(dpos);
+    (void) hipFree(dlist), (void) hipFree(dnlist), (void) hipFree(dfb);
+    (void) hipFree(sc_ref), (void) hipFree(sc_fp4), (void) hipFree(sc_d4), (void) hipFree(sc_d4r);
+    (void) hipFree(sc_rref), (void) hipFree(sc_rp), (void) hipFree(sc_rr);
+  }
+  std::printf("  ds4 paged ops (put_rows, kv_unpack, index fp4/dot4/rows + fallbacks + runs): bit-exact\n");
+}
+
 static void test_attn_core_many_ds4() {
   constexpr uint32_t S = 8, H = 64, HD = 512, WIN = 128, SLOTS = 192, MAX_SEL = 64, RATIO = 4, CKV_ROWS = 128;
   std::vector<float> sinks(H);
@@ -1419,7 +2262,7 @@ static void test_ink2_ops_runs() {
         float *khist[S], *vhist[S], *kk_ref[S], *kk_got[S], *vk_ref[S], *vk_got[S];
         uint8_t *ks_ref[S], *ks_got[S], *vs_ref[S], *vs_got[S];
         Ink2PrepShared sh = {H, KV, D, R, TAPS, dqw, drw, dkw, dvw, 5.0f, 5.0f, 5.0f, 1e-6f, 1.0f,
-                             full ? 0.33333334f : 0.4472136f, full ? 0.1f : 0.0f, 128.0f, full, v8};
+                             full ? 0.33333334f : 0.4472136f, full ? 0.1f : 0.0f, 128.0f, full, v8, 0};
         Ink2PrepRun pruns[S];
         uint32_t off = 0;
         for (uint32_t r = 0; r < S; r++) {
@@ -1440,13 +2283,13 @@ static void test_ink2_ops_runs() {
                         {dkx + (size_t) off * CH, dkw, dkd ? dkd + da : nullptr, khist[r], ky_ref + (size_t) off * CH,
                          kk_ref[r], ks_ref[r]},
                         {dvx + (size_t) off * CH, dvw, dvd ? dvd + da : nullptr, vhist[r], vy_ref + (size_t) off * CH,
-                         vk_ref[r], vs_ref[r]}};
+                         vk_ref[r], vs_ref[r]}, nullptr, 0};
           CHECK(ink2_attn_prep(&p, nullptr));
           pruns[r] = {nr, pos0[r], q_got + (size_t) off * H * D, r_got + (size_t) off * H * R,
                       dkx + (size_t) off * CH, dkd ? dkd + da : nullptr, khist[r],
                       dvx + (size_t) off * CH, dvd ? dvd + da : nullptr, vhist[r],
                       ky_got + (size_t) off * CH, kk_got[r], vy_got + (size_t) off * CH, vk_got[r],
-                      ks_got[r], vs_got[r]};
+                      ks_got[r], vs_got[r], nullptr};
           off += nr;
         }
         CHECK(ink2_attn_prep_runs(&sh, pruns, S, nullptr));
@@ -1901,6 +2744,7 @@ int main() {
   test_mv_joint();
   test_mv_wide_multi();
   test_lfm3_shortconv_runs();
+  test_lfm3_kv_turn_paged();
   test_q4x_qk_and_kv_put_runs();
   test_attn_core_many_lfm3();
   test_lsa_runs();
@@ -1908,8 +2752,10 @@ int main() {
   test_q4x_ix_runs();
   test_attn_core_many_q4x();
   test_hy4_runs();
+  test_hy4_paged_ops();
   test_attn_core_many_hy4();
   test_ds4_ops_runs();
+  test_ds4_paged_ops();
   test_attn_core_many_ds4();
   test_ink2_ops_runs();
   test_attn_core_many_ink2();

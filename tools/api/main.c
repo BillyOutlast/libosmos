@@ -29,6 +29,7 @@
 #include "api.h"
 #include "config.h"
 #include "dialect.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
 
@@ -230,7 +231,7 @@ int main(int argc, char **argv)
   const char *cfg_path = opt(argc, argv, "--config", NULL);
   if (!cfg_path)
     return die("usage: osmos-api --config <pack>/osmos.json [--port N] [--host A] [--engine <osmos-serve>] "
-               "[--ctx N|Nk|Nm]");
+               "[--ctx N|Nk|Nm] [--kv-tokens N|auto | --kv-gb GiB]");
   char err[OSMOS_ERR], self[PATH_MAX], engine[PATH_MAX];
   const ssize_t sn = readlink("/proc/self/exe", self, sizeof self - 1);
   self[sn > 0 ? sn : 0] = 0;
@@ -249,6 +250,23 @@ int main(int argc, char **argv)
       return die("--ctx takes a length from 4096 to 1048576: N, Nk or Nm (524288, 512k, 1m)");
     fprintf(stderr, "osmos-api: context %u (--ctx; the pack's %u)\n", ctx, c.max_context);
     c.max_context = ctx;
+  }
+  if (opt(argc, argv, "--kv-tokens", NULL) && opt(argc, argv, "--kv-gb", NULL))
+    return die("--kv-tokens and --kv-gb cannot both be given");
+  if (opt(argc, argv, "--kv-tokens", NULL)) /* the pack's KV pool, overridden (auto: osmos-serve's own size) */
+  {
+    uint32_t kv = 0;
+    if (!kv_tokens_parse(opt(argc, argv, "--kv-tokens", NULL), &kv))
+      return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
+    c.kv_tokens = kv, c.kv_gb = 0;
+  }
+  if (opt(argc, argv, "--kv-gb", NULL))
+  {
+    char *end = NULL;
+    const double gb = strtod(opt(argc, argv, "--kv-gb", NULL), &end);
+    if (end == opt(argc, argv, "--kv-gb", NULL) || *end || !(gb > 0) || gb > 1e6)
+      return die("--kv-gb takes a positive number of GiB");
+    c.kv_gb = gb, c.kv_tokens = 0;
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */

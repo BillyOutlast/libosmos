@@ -144,12 +144,20 @@ static bool kv_put_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, const
   {
     const Lfm3Run *r = &run[i];
     const float *k = f->kr + (uint64_t)r->off * kv, *v = vf + (uint64_t)r->off * kv;
+    const uint32_t p = (uint32_t)r->s->pos;
+    if (!sliding)
+    {
+      pr[n_pr++] = (Q4xKvPutRun){.k = k, .v = v, .kc = f->kc_pool[l], .vc = f->vc_pool[l], .n_tok = r->len,
+                                 .pos0 = p, .block_table = r->s->kv.d_pages, .page_size = KV_PAGE_TOKENS};
+      continue;
+    }
     uint8_t *kc = r->s->kc[l], *vc = r->s->vc[l];
-    const uint32_t p = (uint32_t)r->s->pos, at = sliding ? p % f->ring : p;
-    const uint32_t first = sliding && at + r->len > f->ring ? f->ring - at : r->len;
-    pr[n_pr++] = (Q4xKvPutRun){k, v, kc + at * row, vc + at * row, first};
+    const uint32_t at = p % f->ring;
+    const uint32_t first = at + r->len > f->ring ? f->ring - at : r->len;
+    pr[n_pr++] = (Q4xKvPutRun){.k = k, .v = v, .kc = kc + at * row, .vc = vc + at * row, .n_tok = first};
     if (first < r->len)
-      pr[n_pr++] = (Q4xKvPutRun){k + (uint64_t)first * kv, v + (uint64_t)first * kv, kc, vc, r->len - first};
+      pr[n_pr++] = (Q4xKvPutRun){.k = k + (uint64_t)first * kv, .v = v + (uint64_t)first * kv, .kc = kc, .vc = vc,
+                                 .n_tok = r->len - first};
   }
   return q4x_kv_put_runs(pr, n_pr, kv, f->st);
 }
@@ -178,19 +186,18 @@ static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint3
 {
   /* defer: the step reads none of them (every read below sparse_from) - the closer's (osmos/gpu/lsa_close.h), the
      step's GPU never waiting on the host; a batch it refused closed here as before */
-  /* blocks from .. want: up to close_max a batch - their keys' index to the host in one copy and one wait, each
-     bucketed (lsa_block, in block order: the same buckets), then their centroids and members back in one copy each.
-     a block a wait was 30 (a 3K prompt) to 48 (a 4,096-token step) drains of the GPU's queue a step */
   for (uint32_t b0 = from; b0 < want; b0 += f->close_max)
   {
     const uint32_t k = want - b0 < f->close_max ? want - b0 : f->close_max;
-    if (defer && lsa_closer_queue(f->closer, s->ik[l] + (uint64_t)b0 * LSA_WINDOW * LSA_DIM, b0, k,
-                                  s->cent[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_DIM,
-                                  s->mem[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_CAP, &s->broken, f->st))
+    const int32_t *pg = s->kv.h_pages + b0;
+    if (defer && lsa_closer_queue(f->closer, f->ik_pool[l], b0, k, pg, f->cent_pool[l], f->mem_pool[l], &s->broken, f->st))
       continue;
-    if (hipMemcpyAsync(f->h_ik, s->ik[l] + (uint64_t)b0 * LSA_WINDOW * LSA_DIM, (uint64_t)k * LSA_WINDOW * LSA_DIM * F,
-                       hipMemcpyDeviceToHost, f->st) != hipSuccess ||
-        hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+    for (uint32_t i = 0; i < k; i++)
+      if (hipMemcpyAsync(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM,
+                         f->ik_pool[l] + (uint64_t)(uint32_t)pg[i] * LSA_WINDOW * LSA_DIM,
+                         (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, f->st) != hipSuccess)
+        return false;
+    if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
       return false;
     if (k > 1)
     {
@@ -202,14 +209,21 @@ static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint3
     else
     {
       for (uint32_t i = 0; i < k; i++)
-        if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i, f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
-                       f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
+        if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i,
+                       f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM, f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
           return false;
     }
-    if (hipMemcpy(s->cent[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_DIM, f->h_cent, (uint64_t)k * LSA_BUCKETS * LSA_DIM * F,
-                  hipMemcpyHostToDevice) != hipSuccess ||
-        hipMemcpy(s->mem[l] + (uint64_t)b0 * LSA_BUCKETS * LSA_CAP, f->h_mem, (uint64_t)k * LSA_BUCKETS * LSA_CAP * 4,
-                  hipMemcpyHostToDevice) != hipSuccess)
+    for (uint32_t i = 0; i < k; i++)
+    {
+      const uint64_t p = (uint32_t)pg[i];
+      if (hipMemcpyAsync(f->cent_pool[l] + p * LSA_BUCKETS * LSA_DIM,
+                         f->h_cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM, (uint64_t)LSA_BUCKETS * LSA_DIM * F,
+                         hipMemcpyHostToDevice, f->st) != hipSuccess ||
+          hipMemcpyAsync(f->mem_pool[l] + p * LSA_BUCKETS * LSA_CAP, f->h_mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
+                         (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, f->st) != hipSuccess)
+        return false;
+    }
+    if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
       return false;
   }
   return true;
@@ -227,8 +241,8 @@ static bool lsa_attention(Lfm3Forward *f, const Lfm3Run *R, int l, const float *
   const LsaDims fd = lfm3_free_dims(g);
   Lfm3Seq *s = R->s;
   *dense = n;
-  if (!lsa_index_gpu(f->kr + (uint64_t)R->off * kv, n, kv, KV, 1, hd, &fd, f->wk[l], true,
-                     s->ik[l] + (uint64_t)P * LSA_DIM, f->st))
+  if (!lsa_index_paged_gpu(f->kr + (uint64_t)R->off * kv, n, kv, KV, 1, hd, &fd, f->wk[l], true, f->ik_pool[l], P,
+                           s->kv.d_pages, KV_PAGE_TOKENS, f->st))
     return false;
   if (read)
   {
@@ -242,14 +256,15 @@ static bool lsa_attention(Lfm3Forward *f, const Lfm3Run *R, int l, const float *
     const AttnStep st = {.q = f->qr + at * q,
                          .n_tok = m,
                          .pos0 = P + d,
-                         .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = P + n, .lists = f->lists, .counts = f->counts,
+                         .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = P + n,
+                                  .block_table = s->kv.d_pages, .lists = f->lists, .counts = f->counts,
                                   .stride = LSA_READ_MAX},
                          .gate = gt + at * H,
                          .out = f->att + at * q,
                          .read = true};
     return lsa_index_gpu(f->qr + at * q, m, q, KV, H / KV, hd, &fd, f->wq[l], false, f->iqb, f->st) &&
-           lsa_read_batch_gpu(f->iqb, m, P + d, s->cent[l], s->mem[l], (P + n) / LSA_WINDOW, f->lsa_sc, f->sub_n,
-                              f->max_buckets, f->lists, f->counts, f->st) &&
+           lsa_read_batch_paged_gpu(f->iqb, m, P + d, f->cent_pool[l], f->mem_pool[l], (P + n) / LSA_WINDOW,
+                                    s->kv.d_pages, f->lsa_sc, f->sub_n, f->max_buckets, f->lists, f->counts, f->st) &&
            attn_core_run(f->attn[0], &st, f->st);
   }
   if (P + n <= f->sparse_from) /* a decode below sparse_from: the dense attention's, as a prompt's rows there (its
@@ -262,12 +277,14 @@ static bool lsa_attention(Lfm3Forward *f, const Lfm3Run *R, int l, const float *
     const uint32_t want = (P + t) / LSA_WINDOW;
     if (!close_blocks(f, s, l, want, closed, false) ||
         !lsa_index_gpu(f->qr + at * q, 1, q, KV, H / KV, hd, &fd, f->wq[l], false, f->iq, f->st) ||
-        !lsa_read_gpu(f->iq, P + t, s->cent[l], s->mem[l], want, f->lsa_s, f->list, f->list_n, f->st) ||
+        !lsa_read_paged_gpu(f->iq, P + t, f->cent_pool[l], f->mem_pool[l], want, s->kv.d_pages, f->lsa_s, f->list,
+                            f->list_n, f->st) ||
         !attn_core_run(f->attn[0],
                        &(AttnStep){.q = f->qr + at * q,
                                    .n_tok = 1,
                                    .pos0 = P + t,
-                                   .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = P + t + 1, .lists = f->list,
+                                   .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = P + t + 1,
+                                            .block_table = s->kv.d_pages, .lists = f->list,
                                             .counts = (const int32_t *)f->list_n, .stride = LSA_READ_MAX},
                                    .gate = gt + at * H,
                                    .out = f->att + at * q},
@@ -292,8 +309,9 @@ static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, i
   LsaIndexRun kidx[LFM3_MAX_RUNS], qidx[LFM3_MAX_RUNS];
   uint32_t sparse_run[LFM3_MAX_RUNS], n_qidx = 0;
   for (uint32_t r = 0; r < runs; r++)
-    kidx[r] = (LsaIndexRun){f->kr + (uint64_t)run[r].off * kv, run[r].s->ik[l] + (uint64_t)run[r].s->pos * LSA_DIM,
-                            run[r].len};
+    kidx[r] = (LsaIndexRun){.src = f->kr + (uint64_t)run[r].off * kv, .out = f->ik_pool[l], .n = run[r].len,
+                            .pos0 = (uint32_t)run[r].s->pos, .block_table = run[r].s->kv.d_pages,
+                            .page_size = KV_PAGE_TOKENS};
   bool ok = lsa_index_runs_gpu(kidx, runs, kv, KV, 1, hd, &fd, f->wk[l], true, f->st);
   for (uint32_t r = 0; ok && r < runs; r++)
   {
@@ -308,7 +326,8 @@ static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, i
         dsteps[(*n_dense)++] = (AttnStep){.q = f->qr + o * q,
                                           .n_tok = nr,
                                           .pos0 = P,
-                                          .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = f->max_ctx},
+                                          .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = f->max_ctx,
+                                                   .block_table = s->kv.d_pages},
                                           .gate = gt + o * H,
                                           .out = f->att + o * q};
       continue;
@@ -317,7 +336,7 @@ static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, i
     ok = close_blocks(f, s, l, want, s->closed, false);
     const uint32_t closed = want > s->closed ? want : s->closed;
     ok = ok && close_blocks(f, s, l, (P + nr) / LSA_WINDOW, closed, true);
-    qidx[n_qidx] = (LsaIndexRun){f->qr + o * q, f->iqb + o * LSA_DIM, nr};
+    qidx[n_qidx] = (LsaIndexRun){.src = f->qr + o * q, .out = f->iqb + o * LSA_DIM, .n = nr};
     sparse_run[n_qidx++] = r;
   }
   if (!ok || !n_qidx)
@@ -336,14 +355,15 @@ static bool lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, i
     for (uint32_t t = 0; ok && t < R->len; t++)
     {
       const uint64_t at = (uint64_t)R->off + t;
-      rb[nb] = (LsaReadRun){f->iqb + at * LSA_DIM, s->cent[l], s->mem[l], P + t, (P + t) / LSA_WINDOW,
-                            f->lists + at * LSA_READ_MAX, (uint32_t *)f->counts + at};
+      rb[nb] = (LsaReadRun){.iq = f->iqb + at * LSA_DIM, .cent = f->cent_pool[l], .members = f->mem_pool[l],
+                            .p = P + t, .blocks = (P + t) / LSA_WINDOW, .out = f->lists + at * LSA_READ_MAX,
+                            .n = (uint32_t *)f->counts + at, .block_table = s->kv.d_pages};
       ast[nb] = (AttnStep){.q = f->qr + at * q,
                            .n_tok = 1,
                            .pos0 = P + t,
-                           .keys = {.k = s->kc[l], .v = s->vc[l], .n_keys = P + t + 1,
-                                    .lists = f->lists + at * LSA_READ_MAX, .counts = f->counts + at,
-                                    .stride = LSA_READ_MAX},
+                           .keys = {.k = f->kc_pool[l], .v = f->vc_pool[l], .n_keys = P + t + 1,
+                                    .block_table = s->kv.d_pages, .lists = f->lists + at * LSA_READ_MAX,
+                                    .counts = f->counts + at, .stride = LSA_READ_MAX},
                            .gate = gt + at * H,
                            .out = f->att + at * q};
       if (++nb == LSA_RUNS_MAX)
@@ -423,8 +443,10 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
         dsteps[n_dense++] = (AttnStep){.q = f->qr + o * q,
                                        .n_tok = read ? dense : R->len,
                                        .pos0 = (uint32_t)R->s->pos,
-                                       .keys = {.k = R->s->kc[l], .v = R->s->vc[l],
-                                                .n_keys = sliding ? f->ring : f->max_ctx},
+                                       .keys = {.k = sliding ? R->s->kc[l] : f->kc_pool[l],
+                                                .v = sliding ? R->s->vc[l] : f->vc_pool[l],
+                                                .n_keys = sliding ? f->ring : f->max_ctx,
+                                                .block_table = sliding ? NULL : R->s->kv.d_pages},
                                        .gate = gt + o * H,
                                        .out = f->att + o * q,
                                        .read = read};
@@ -477,6 +499,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > LFM3_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past LFM3_MAX_RUNS runs");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   (void)lsa_closer_join(f->closer); /* every bucket an earlier step queued in place (a failed one: its sequence
@@ -520,6 +543,14 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= g->n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  {
+    KvSeqPages *sp[LFM3_MAX_RUNS];
+    uint64_t target[LFM3_MAX_RUNS];
+    for (uint32_t r = 0; r < runs; r++)
+      sp[r] = &run[r].s->kv, target[r] = (uint64_t)run[r].s->pos + run[r].len;
+    if (!kv_pool_reserve_gpu(f->kv_pool, sp, target, runs, f->st, &f->kv_full, err))
+      return false;
+  }
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   bool ok = true;
   for (uint32_t r = 0; r < runs; r++) /* a crossing: the full layers' cached keys turned to the new stage first */
@@ -527,8 +558,8 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     Lfm3Seq *s = run[r].s;
     for (int l = 0; ok && stage[r] != s->stage && l < g->n_layers; l++)
       if (g->kind[l] == LFM3_FULL)
-        ok = lfm3_kv_turn(s->kc[l], (uint32_t)s->pos, (uint32_t)g->n_kv_heads, (uint32_t)g->head_dim,
-                          &f->rope_full[s->stage], &f->rope_full[stage[r]], f->st);
+        ok = lfm3_kv_turn_paged(f->kc_pool[l], (uint32_t)s->pos, (uint32_t)g->n_kv_heads, (uint32_t)g->head_dim,
+                                &f->rope_full[s->stage], &f->rope_full[stage[r]], s->kv.d_pages, KV_PAGE_TOKENS, f->st);
     if (stage[r] != s->stage)
       s->stage = stage[r], s->turned = (uint32_t)s->pos, s->back = 0;
   }
@@ -565,8 +596,13 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   f->rows = ok && !over ? n : 0;
   if (!ok || over)
   {
+    (void)lsa_closer_join(f->closer);
+    (void)hipStreamSynchronize((hipStream_t)f->st);
     for (uint32_t r = 0; r < runs; r++)
+    {
+      kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
       run[r].s->broken = true;
+    }
     if (read)
       { char rerr_[OSMOS_ERR] = ""; overflow_reset(&f->ovf, rerr_); } /* (failing: owed, the next step says so) */
     return osmos_fail(err, "%s", over ? "an activation past f16's range in a read (the step refused)"

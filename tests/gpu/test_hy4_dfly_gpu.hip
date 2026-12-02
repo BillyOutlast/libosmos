@@ -77,10 +77,12 @@ int main() {
   Hy4Options o = {kPrompt, kPrompt + kGen + 64, HY4_DFLY_DRAFTS + 1, getenv("OSMOS_TEST_HY4_KV8") == nullptr};
   o.budget = FIT_BUDGET_NOW;
   o.dfly = dfly.c_str(), o.dfly_q8 = q8; /* (DFly2 made with the forward) */
+  o.kv_tokens = 2 * (kPrompt + kGen + 64) + 512;
   osmos_clear(err);
   Hy4Forward* f = hy4_forward_create(w, fds.data(), &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f && f->dfly);
+  hy4_forward_kv_shuffle(f, 0xDF12u);
   std::printf("[test_hy4_dfly_gpu] DFly2 loaded beside the forward (%s); a prompt of %u tokens\n", dfly.c_str(), kPrompt);
   std::vector<int32_t> ids(kPrompt);
   for (uint32_t t = 0; t < kPrompt; t++) ids[t] = (int32_t) fid[t];
@@ -115,6 +117,7 @@ int main() {
     const int k = hy4_seq_draft(f, b, y, HY4_DFLY_DRAFTS, 0.0f, 0.0f, d, c, err);
     if (k < 0) std::printf("  draft failed: %s\n", err);
     CHECK(k >= 0);
+    CHECK(hy4_seq_pages(b) == kv_pages_for((uint64_t) hy4_seq_position(b), KV_PAGE_TOKENS));
     if (rounds == 0) {
       CHECK(k == HY4_DFLY_DRAFTS);  // (the snapshot of the prompt's last row there)
       std::printf("  the first round's drafts after %d:", y);
@@ -152,7 +155,12 @@ int main() {
           const uint32_t lat = (uint32_t) geo->kv_lora, rd = (uint32_t) geo->rope_dim, rf = lat + rd;
           const uint64_t rb = hy4_mla_row_bytes(lat, rd, f->kv8);
           std::vector<uint8_t> raw((size_t) anchor * rb);
-          CHECK(hipMemcpy(raw.data(), b->cache[l], raw.size(), hipMemcpyDeviceToHost) == hipSuccess);
+          for (uint32_t lp = 0; (int32_t) (lp * KV_PAGE_TOKENS) < anchor; lp++) {
+            const uint32_t off = lp * KV_PAGE_TOKENS;
+            const uint32_t rows_p = (uint32_t) anchor - off < KV_PAGE_TOKENS ? (uint32_t) anchor - off : KV_PAGE_TOKENS;
+            const uint8_t* src_p = (const uint8_t*) f->cache_pool[l] + (uint64_t) b->kv.h_pages[lp] * KV_PAGE_TOKENS * rb;
+            CHECK(hipMemcpy(raw.data() + (size_t) off * rb, src_p, (size_t) rows_p * rb, hipMemcpyDeviceToHost) == hipSuccess);
+          }
           std::vector<float> rows((size_t) anchor * rf);  // (F32 for the oracle: a Q8_0 row's latent decoded)
           for (int32_t t = 0; t < anchor; t++) {
             const uint8_t* r = raw.data() + (size_t) t * rb;

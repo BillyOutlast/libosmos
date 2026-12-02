@@ -2,6 +2,7 @@
 #define DS4_IMPL_H
 
 #include "osmos/gpu/bufs.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -167,7 +168,13 @@ struct Forward
     uint64_t steps[2], tokens[2];
     double s[2][12], step_s[2];
   } pf;
-  AttnCore *latent; /* the attention (the core's latent: the window's FP8 ring, the selected FP4 rows) */
+  AttnCore *latent[OPS_MAX_RATIO + 1]; /* [0] window-only, [r] paged compressed KV (page_size = KV_PAGE_TOKENS / r) */
+  KvPool *kv_pool;                     /* shared physical page pool for compressed KV & indexer keys */
+  uint32_t kv_tokens, kv_pages;
+  uint64_t kv_bytes;
+  bool kv_full;
+  uint8_t *ckv_pool[WEIGHTS_MAX_LAYERS]; /* KV sources: kv_pages * (KV_PAGE_TOKENS / r) * KV_FP4_E4M3 row bytes */
+  uint8_t *ik_pool[WEIGHTS_MAX_LAYERS];  /* KV+IX sources: kv_pages * (KV_PAGE_TOKENS / r) * KV_FP4_POW2 row bytes */
   OverflowFlag ovf; /* b.overflow's reset (osmos/gpu/overflow.h): owed when one failed */
   float *xf0, *moe0, *mid0, *f_post0, *f_comb0; /* Scratch's xf .. f_comb whole (the sub-batches' views of them) */
   /* the experts' routing, a layer's every sub-batch at once: pinned, the picks [token][slot] and the tables
@@ -283,7 +290,8 @@ struct Forward
 struct Seq
 {
   Forward *f;
-  GpuBufs bufs; /* its GPU buffers, recorded as made (its forward's ledger's) */
+  GpuBufs bufs;  /* its GPU buffers, recorded as made (its forward's ledger's) */
+  KvSeqPages kv; /* logical-to-physical page map into f->kv_pool (compressed KV & indexer keys) */
   int32_t pos;
   int32_t prompt_end; /* seq_prompt's end (0: none) */
   int32_t staged;     /* its tokens placed so far in the step being placed */
@@ -296,7 +304,6 @@ struct Seq
   int32_t hi;
   bool broken; /* a step that failed once placed: last[] its tokens, pos not - refused until reset or loaded */
   uint8_t *ring[WEIGHTS_MAX_LAYERS];                             /* KV_FP8 rows (kvfmt.h) */
-  uint8_t *ckv[WEIGHTS_MAX_LAYERS], *ik[WEIGHTS_MAX_LAYERS];     /* KV_FP4_E4M3, KV_FP4_POW2 rows */
   float *pend_kvc[WEIGHTS_MAX_LAYERS], *pend_sc[WEIGHTS_MAX_LAYERS];
   uint8_t *dring; /* a drafter's rings, [block][window] KV_FP8 rows - made with the sequence */
   bool dseeded;   /* dring holds this sequence's context (drafter_seed's, or a state's): a reset or a load without

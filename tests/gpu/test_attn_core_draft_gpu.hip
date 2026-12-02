@@ -117,6 +117,76 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// paged Inkling MTP full layer (slots=0, page_size=512): single attn_core_run (short & long context) and
+// multi-seq attn_core_run_many, 0-ULP vs contiguous ring, plus paged refusals
+static void paged() {
+  const uint32_t row = kMtp.KH * kD;
+  const uint64_t row_bytes = (uint64_t) row * sizeof(uint16_t);
+  for (const Case& c : {Case{700, 0, 1024, 0}, Case{2400, 37, 4096, 0}}) {
+    float *q = up(rnd((size_t) kMtp.nq * kMtp.H * kD, 1.0f)), *kb = up(rnd((size_t) kMtp.nq * row, 1.0f)),
+          *vb = up(rnd((size_t) kMtp.nq * row, 1.0f)), *oc = dev<float>((size_t) kMtp.nq * kMtp.H * kD),
+          *op = dev<float>((size_t) kMtp.nq * kMtp.H * kD);
+    const std::vector<float> kr = rnd((size_t) c.ring * row, 1.0f), vr = rnd((size_t) c.ring * row, 1.0f);
+    std::vector<_Float16> k16(kr.size()), v16(vr.size());
+    for (size_t i = 0; i < kr.size(); i++) k16[i] = (_Float16) kr[i], v16[i] = (_Float16) vr[i];
+    uint16_t *dkr = dev<uint16_t>(k16.size()), *dvr = dev<uint16_t>(v16.size());
+    HIP_OK(hipMemcpy(dkr, k16.data(), k16.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dvr, v16.data(), v16.size() * 2, hipMemcpyHostToDevice));
+    PagedCopy pk = make_paged(dkr, 0, (uint32_t) c.pos0, row_bytes, 512, 211 + c.pos0);
+    PagedCopy pv = make_paged(dvr, 0, (uint32_t) c.pos0, row_bytes, 512, 211 + c.pos0);
+    AttnCoreDesc dc = desc(kMtp, c), dp = dc;
+    dp.slots = 0, dp.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&dc) * 2;
+    void* scratch = dev<uint8_t>(sb);
+    char ec[OSMOS_ERR] = "", ep[OSMOS_ERR] = "";
+    AttnCore *cc = attn_core_create(&dc, scratch, sb, ec), *cp = attn_core_create(&dp, scratch, sb, ep);
+    const size_t ob = (size_t) kMtp.nq * kMtp.H * kD * 4;
+    AttnStep st{};
+    st.q = q, st.n_tok = kMtp.nq, st.pos0 = (uint32_t) c.pos0, st.out = oc;
+    st.keys.k = dkr, st.keys.v = dvr, st.keys.key0 = (uint32_t) c.from, st.keys.own_k = kb, st.keys.own_v = vb;
+    const bool okc = cc && attn_core_run(cc, &st, nullptr);
+    const std::vector<uint8_t> ref = okc ? down(oc, ob) : std::vector<uint8_t>();
+    st.keys.k = pk.pool, st.keys.v = pv.pool, st.keys.block_table = pk.d_pages, st.out = op;
+    const bool okp = cp && attn_core_run(cp, &st, nullptr);
+    const std::vector<uint8_t> got = okp ? down(op, ob) : std::vector<uint8_t>();
+    check(okc && okp && same(ref, got),
+          std::string("MTP paged pos0=") + std::to_string(c.pos0) + " == contiguous");
+    // multi-seq attn_core_run_many with 2 copies (one at c.pos0, one shorter at 600)
+    float* op2 = dev<float>((size_t) kMtp.nq * kMtp.H * kD);
+    AttnStep st2 = st;
+    st2.pos0 = 600, st2.keys.key0 = 0, st2.out = oc;
+    st2.keys.k = dkr, st2.keys.v = dvr, st2.keys.block_table = nullptr;
+    const bool okc2 = cc && attn_core_run(cc, &st2, nullptr);
+    const std::vector<uint8_t> ref2 = okc2 ? down(oc, ob) : std::vector<uint8_t>();
+    AttnStep many[2] = {st, st2};
+    many[1].keys.k = pk.pool, many[1].keys.v = pv.pool, many[1].keys.block_table = pk.d_pages, many[1].out = op2;
+    HIP_OK(hipMemset(op, 0x7f, ob));
+    HIP_OK(hipMemset(op2, 0x7f, ob));
+    const bool okm = cp && attn_core_run_many(cp, many, 2, nullptr);
+    check(okm && same(ref, down(op, ob)) && same(ref2, down(op2, ob)),
+          std::string("MTP paged run_many pos0=") + std::to_string(c.pos0));
+    attn_core_destroy(cc), attn_core_destroy(cp);
+    free_paged(pk), free_paged(pv);
+    for (void* p : {(void*) q, (void*) kb, (void*) vb, (void*) oc, (void*) op, (void*) op2, (void*) dkr, (void*) dvr,
+                    scratch})
+      (void) hipFree(p);
+  }
+  // refusals: DFlash paged refused, MTP slots + page_size refused
+  {
+    AttnCoreDesc d = desc(kDf, {300, 0, 2048, 4096});
+    d.slots = 0, d.page_size = 512;
+    char err[OSMOS_ERR] = "";
+    check(!attn_core_create(&d, nullptr, 0, err) && std::strstr(err, "page_size"), "DFlash paged refusal");
+    AttnCoreDesc m = desc(kMtp, {700, 0, 1024, 0});
+    m.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&m);
+    void* scratch = dev<uint8_t>(sb);
+    err[0] = 0;
+    check(!attn_core_create(&m, scratch, sb, err) && std::strstr(err, "page_size"), "MTP slots + page_size refusal");
+    (void) hipFree(scratch);
+  }
+}
+
 int main() {
   // the MTP's (its test's): every context position in one span and past many, a local layer's window over a wrapping ring
   for (const Case& c : {Case{700, 0, 1024, 0}, Case{20000, 37, 20480, 0}, Case{3000, 1960, 1040, 1031}}) {
@@ -131,6 +201,7 @@ int main() {
             run(kDf, c, &why), why);
   }
   refusals();
+  paged();
   std::printf("attn_core draft: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

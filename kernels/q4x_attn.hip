@@ -85,7 +85,15 @@ __global__ void kv_put_runs_kernel(KvPutBatch<N> b, uint32_t bpr) {
   if (!x) return;
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= run.n_tok * bpr) return;
-  uint8_t* blk = dst + (uint64_t) i * Q4X_KV_BLOCK_BYTES;
+  uint64_t dst_blk = i;
+  if (run.block_table) {
+    const uint32_t t = i / bpr, bi = i % bpr;
+    const uint32_t lp = (uint32_t) run.pos0 + t;
+    const uint64_t pt = (uint64_t) (uint32_t) run.block_table[lp / run.page_size] * run.page_size +
+                        (lp & (run.page_size - 1u));
+    dst_blk = pt * bpr + bi;
+  }
+  uint8_t* blk = dst + dst_blk * Q4X_KV_BLOCK_BYTES;
   *(_Float16*) blk = (_Float16) q8_0_block<Q4X_KV_BLOCK>(x + (uint64_t) i * Q4X_KV_BLOCK, 1, blk + 2);
 }
 
@@ -182,7 +190,10 @@ extern "C" uint64_t q4x_kv_row_bytes(uint32_t values) {
 extern "C" bool q4x_kv_put_runs(const Q4xKvPutRun* runs, uint32_t n_runs, uint32_t values, void* stream) {
   if (!runs || !n_runs || !values || values % Q4X_KV_BLOCK) return false;
   for (uint32_t r = 0; r < n_runs; r++)
-    if (!runs[r].k || !runs[r].kc || (runs[r].v != nullptr) != (runs[r].vc != nullptr) || !runs[r].n_tok) return false;
+    if (!runs[r].k || !runs[r].kc || (runs[r].v != nullptr) != (runs[r].vc != nullptr) || !runs[r].n_tok ||
+        (runs[r].block_table != nullptr) != (runs[r].page_size != 0) ||
+        (runs[r].page_size && ((runs[r].page_size & (runs[r].page_size - 1u)) || runs[r].pos0 < 0)))
+      return false;
   const uint32_t bpr = values / Q4X_KV_BLOCK;
   const hipStream_t s = st(stream);
   for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_ATTN_RUNS_MAX) {
@@ -197,7 +208,13 @@ extern "C" bool q4x_kv_put_runs(const Q4xKvPutRun* runs, uint32_t n_runs, uint32
 
 extern "C" bool q4x_kv_put(const float* k, const float* v, uint32_t n_tok, uint32_t values, void* kc, void* vc,
                            void* stream) {
-  const Q4xKvPutRun run = {k, v, kc, vc, n_tok};
+  const Q4xKvPutRun run = {k, v, kc, vc, n_tok, 0, nullptr, 0};
+  return q4x_kv_put_runs(&run, 1, values, stream);
+}
+
+extern "C" bool q4x_kv_put_paged(const float* k, const float* v, uint32_t n_tok, uint32_t values, void* kc, void* vc,
+                                 int32_t pos0, const int32_t* block_table, uint32_t page_size, void* stream) {
+  const Q4xKvPutRun run = {k, v, kc, vc, n_tok, pos0, block_table, page_size};
   return q4x_kv_put_runs(&run, 1, values, stream);
 }
 

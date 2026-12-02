@@ -62,7 +62,8 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uin
   const float inv = 1.0f / (float)hc; /* the inject's scale (llama.cpp's 1 / hc before the sigmoid) */
   Q4xCache c[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
-    c[i] = (Q4xCache){r[i].s->kc[l], r[i].s->vc[l], r[i].s->ixk[l], r[i].s->ixr[l], r[i].s->pos, r[i].t0, r[i].n};
+    c[i] = (Q4xCache){f->kc_pool[l], f->vc_pool[l], f->ixk_pool[l], r[i].s->ixr[l], r[i].s->kv.d_pages,
+                      r[i].s->pos, r[i].t0, r[i].n};
   bool ok = true;
   if (pending && (l == g->ple_layer || f->probe))
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), pending = false;
@@ -252,6 +253,7 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   Q4xRun r[Q4X_MAX_RUNS];
   if (!f || !seqs || !lens || !tokens || !runs || runs > Q4X_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or runs not 1 .. Q4X_MAX_RUNS");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   for (uint32_t i = 0; i < runs; i++)
@@ -264,6 +266,14 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  {
+    KvSeqPages *qpages[Q4X_MAX_RUNS];
+    uint64_t need_tok[Q4X_MAX_RUNS];
+    for (uint32_t i = 0; i < runs; i++)
+      qpages[i] = &r[i].s->kv, need_tok[i] = (uint64_t)r[i].s->pos + r[i].n;
+    if (!kv_pool_reserve_gpu(f->kv_pool, qpages, need_tok, runs, NULL, &f->kv_full, err))
+      return false; /* non-breaking refusal: every sequence untouched and healthy */
+  }
   f->steps++;
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -304,12 +314,18 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
     membrane_end(f->mem); /* the step's holds ended (its experts' kernels done) */
   if (!done)
   {
+    for (uint32_t i = 0; i < runs; i++)
+      kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr);
     return osmos_fail(err, "a GPU call failed (%s)", stage);
   }
   if (!q4x_overflow_ok(f, err))
+  {
+    for (uint32_t i = 0; i < runs; i++)
+      kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
     return false;
+  }
   for (uint32_t i = 0; i < runs; i++)
     for (uint32_t t = 0; t < r[i].n; t++)
       b->slot[row0 + r[i].t0 + t] = t >= unwanted(&r[i]) ? (int32_t)(row0 + r[i].t0 + t) : -1;

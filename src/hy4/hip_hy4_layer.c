@@ -132,16 +132,17 @@ static bool engram(Hy4Forward *f, uint32_t n, int l)
 }
 
 /* a run's selections, HY4_SCORE_ROWS tokens at a time (the score scratch's) */
-static bool select_runs(Hy4Forward *f, const float *ixw, const float *groups, uint32_t off, uint32_t len, uint32_t IH,
-                        uint32_t ID, uint32_t pool, uint32_t top, bool read)
+static bool select_runs(Hy4Forward *f, const float *ixw, const float *groups, const int32_t *block_table, uint32_t off,
+                        uint32_t len, uint32_t IH, uint32_t ID, uint32_t pool, uint32_t top, bool read)
 {
   bool ok = true;
   for (uint32_t a = 0; ok && a < len; a += HY4_SCORE_ROWS)
   {
     const uint32_t m = len - a < HY4_SCORE_ROWS ? len - a : HY4_SCORE_ROWS, o = off + a;
     const uint32_t mg = (uint32_t)f->pin_pos[o + m - 1] / pool + 1;
-    ok = hy4_ix_select(f->ixq + (uint64_t)o * IH * ID, ixw + (uint64_t)o * IH, groups, IH, ID, pool, top, f->pos + o, m, mg,
-                       f->scores, f->sel + (uint64_t)o * top, f->n_sel + o, read, f->ix_spread, f->st);
+    ok = hy4_ix_select_paged(f->ixq + (uint64_t)o * IH * ID, ixw + (uint64_t)o * IH, groups, IH, ID, pool, top,
+                             f->pos + o, m, mg, f->scores, f->sel + (uint64_t)o * top, f->n_sel + o, read,
+                             f->ix_spread, block_table, KV_PAGE_TOKENS, f->st);
   }
   return ok;
 }
@@ -167,10 +168,10 @@ static bool indexer_runs(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32
     const uint32_t m = run[r].len;
     Hy4Seq *s = run[r].s;
     rruns[r] = (Hy4RowsAtRun){s->keys[l], f->ixkn + o * ID, f->pos + o, m};
-    pruns[r] = (Hy4IxPoolRun){s->keys[l], f->pos + o, s->groups[l], m};
+    pruns[r] = (Hy4IxPoolRun){s->keys[l], f->pos + o, f->groups_pool[l], m, s->kv.d_pages, KV_PAGE_TOKENS};
     const uint32_t mg = (uint32_t)f->pin_pos[o + m - 1] / pool + 1;
-    sruns[r] = (Hy4IxSelectRun){f->ixq + o * IH * ID, ixw + o * IH, s->groups[l], f->pos + o, f->sel + o * top,
-                                f->n_sel + o, m, mg};
+    sruns[r] = (Hy4IxSelectRun){f->ixq + o * IH * ID, ixw + o * IH, f->groups_pool[l], f->pos + o, f->sel + o * top,
+                                f->n_sel + o, m, mg, s->kv.d_pages, KV_PAGE_TOKENS};
     if (m > HY4_SCORE_ROWS)
       all_small = false;
   }
@@ -182,7 +183,7 @@ static bool indexer_runs(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32
   if (ok && all_small)
     return hy4_ix_select_runs(sruns, runs, IH, ID, pool, top, f->scores, score_floats, false, f->ix_spread, f->st);
   for (uint32_t r = 0; ok && r < runs; r++)
-    ok = select_runs(f, ixw, run[r].s->groups[l], run[r].off, run[r].len, IH, ID, pool, top, read);
+    ok = select_runs(f, ixw, f->groups_pool[l], run[r].s->kv.d_pages, run[r].off, run[r].len, IH, ID, pool, top, read);
   return ok;
 }
 
@@ -242,11 +243,14 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
     const uint64_t o = run[r].off;
     const uint32_t m = run[r].len;
     Hy4Seq *s = run[r].s;
-    kv_runs[r] = (Hy4KvRun){kva + o * row, f->pos + o, s->cache[l], m};
+    void *cache = sw ? (void *)s->cache[l] : f->cache_pool[l];
+    const int32_t *bt = sw ? NULL : s->kv.d_pages;
+    kv_runs[r] = (Hy4KvRun){kva + o * row, f->pos + o, cache, m, bt, sw ? 0u : KV_PAGE_TOKENS};
     asteps[r] = (AttnStep){.q = f->qa + o * H * row, .n_tok = m, .pos = f->pos + o, .sink = hy4_fv(f, L->sinks),
                            .out = f->olat + o * H * lat, .read = read,
-                           .keys = {.k = s->cache[l], .v = s->cache[l], .sel = sw ? NULL : f->sel + o * top,
-                                    .npick = sw ? NULL : f->n_sel + o, .stride = sw ? 0 : top}};
+                           .keys = {.k = cache, .v = cache, .sel = sw ? NULL : f->sel + o * top,
+                                    .npick = sw ? NULL : f->n_sel + o, .stride = sw ? 0 : top,
+                                    .block_table = bt}};
   }
   ok = ok && hy4_mla_kv_runs(kv_runs, runs, hy4_fv(f, L->kv_a_norm), lat, rd, g->rms_eps, freqs, sw ? f->ring : 0,
                              f->kv8, f->st) &&

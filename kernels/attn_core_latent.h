@@ -53,6 +53,8 @@ struct Keys {
   int32_t floor;  // no window key below it (a sequence's first position with the layer's state)
   const uint8_t* ckv;
   uint32_t ckv_fmt;
+  const int32_t* ckv_pages;
+  uint32_t ckv_page_shift;
   const int32_t* sel;
   const int32_t* n_sel;
   uint32_t sel_cap, hd, stride;  // stride: a score row's floats (the keys' bound, to a float4)
@@ -71,8 +73,13 @@ struct Keys {
   template <bool F> __device__ const uint8_t* row(uint32_t t, uint32_t k, uint32_t nw, uint32_t& fmt) const {
     fmt = k < nw ? ring_fmt : ckv_fmt;
     const uint64_t rb = F ? (uint64_t) hd * sizeof(float) : ring_bytes, cb = F ? rb : ckv_bytes;
-    return k < nw ? ring + (uint64_t) ((j0(t) + k) % slots) * rb
-                  : ckv + (uint64_t) sel[(uint64_t) t * sel_cap + k - nw] * cb;
+    if (k < nw) return ring + (uint64_t) ((j0(t) + k) % slots) * rb;
+    const uint32_t c = (uint32_t) sel[(uint64_t) t * sel_cap + k - nw];
+    const uint64_t prow = ckv_pages
+                              ? (((uint64_t) (uint32_t) ckv_pages[c >> ckv_page_shift] << ckv_page_shift) +
+                                 (c & ((1u << ckv_page_shift) - 1u)))
+                              : (uint64_t) c;
+    return ckv + prow * cb;
   }
   // F: every key F32 (the launch's, known when compiled): the loads plain, no format's branches
   template <bool F> __device__ kv::Raw fetch(const uint8_t* r, uint32_t fmt, uint32_t d) const {
@@ -298,16 +305,17 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
                                 const int32_t* pos, uint32_t window, int32_t floor, const void* ckv, uint32_t ckv_fmt,
                                 const int32_t* sel, const int32_t* n_sel, uint32_t sel_cap, uint32_t max_sel,
                                 const float* sink, float scale, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
-                                float* scores, float* o, void* stream) {
+                                float* scores, float* o, void* stream, const int32_t* ckv_pages = nullptr,
+                                uint32_t ckv_page_shift = 0) {
   if (!window || window > OPS_MAX_WINDOW || slots < window || sel_cap > OPS_MAX_SELECT || max_sel > sel_cap ||
       !heads || heads % kHeads || !head_dim || head_dim % kVdims || head_dim % kStep || !n_tok || !scores ||
       (ckv && (!sel || !n_sel)) || floor < 0 || ckv_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) ckv_fmt) ||
       (ring_fmt != KV_FP8 && ring_fmt != KV_F32) || head_dim % kv_block((KvFmt) ring_fmt))
     return false;
   const uint32_t keys = window + (ckv ? max_sel : 0);
-  const Keys K{(const uint8_t*) ring, ring_fmt, slots, pos, window, floor, (const uint8_t*) ckv, ckv_fmt, sel, n_sel,
-               sel_cap, head_dim, OPS_ATTN_ROW(keys), kv_row_bytes((KvFmt) ring_fmt, head_dim),
-               kv_row_bytes((KvFmt) ckv_fmt, head_dim)};
+  const Keys K{(const uint8_t*) ring, ring_fmt, slots, pos, window, floor, (const uint8_t*) ckv, ckv_fmt, ckv_pages,
+               ckv_page_shift, sel, n_sel, sel_cap, head_dim, OPS_ATTN_ROW(keys),
+               kv_row_bytes((KvFmt) ring_fmt, head_dim), kv_row_bytes((KvFmt) ckv_fmt, head_dim)};
   float* den = scores + (uint64_t) n_tok * heads * K.stride;
   if (ring_fmt == KV_F32 && (!ckv || ckv_fmt == KV_F32))
     launch<true>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
@@ -322,7 +330,7 @@ struct Ds4Tok {
   const float* q;
   const uint8_t* ring;
   const uint8_t* ckv;
-  const int32_t *pos, *sel, *n_sel;
+  const int32_t *pos, *sel, *n_sel, *ckv_pages;
   float* o;
   uint32_t ring_fmt, ckv_fmt, sel_cap;
   int32_t floor;
@@ -334,18 +342,19 @@ struct Ds4Batch {
   Ds4Tok t[N];
 };
 
-__device__ inline Keys keys_for(const Ds4Tok& tk, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride) {
-  return Keys{tk.ring, tk.ring_fmt, slots, tk.pos, window, tk.floor, tk.ckv, tk.ckv_fmt, tk.sel, tk.n_sel, tk.sel_cap,
-              hd, stride, tk.ring_bytes, tk.ckv_bytes};
+__device__ inline Keys keys_for(const Ds4Tok& tk, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride,
+                                uint32_t ckv_page_shift) {
+  return Keys{tk.ring, tk.ring_fmt, slots, tk.pos, window, tk.floor, tk.ckv, tk.ckv_fmt, tk.ckv_pages, ckv_page_shift,
+              tk.sel, tk.n_sel, tk.sel_cap, hd, stride, tk.ring_bytes, tk.ckv_bytes};
 }
 
 template <int HT, int SR, int SC, int SK, bool F, uint32_t N>
 __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_many_kernel(
-    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, float scale, uint32_t heads,
-    float* __restrict__ s) {
+    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, uint32_t ckv_page_shift,
+    float scale, uint32_t heads, float* __restrict__ s) {
   const uint32_t ti = blockIdx.z;
   const Ds4Tok& tk = b.t[ti];
-  scores_body<HT, SR, SC, SK, F>(keys_for(tk, slots, window, hd, stride), 0, tk.q, scale,
+  scores_body<HT, SR, SC, SK, F>(keys_for(tk, slots, window, hd, stride, ckv_page_shift), 0, tk.q, scale,
                                  s + (uint64_t) ti * heads * stride);
 }
 
@@ -355,25 +364,25 @@ __global__ __launch_bounds__(kSmThreads) void softmax_many_kernel(
     uint32_t heads, float* __restrict__ s, float* __restrict__ den) {
   const uint32_t ti = blockIdx.y;
   const Ds4Tok& tk = b.t[ti];
-  softmax_body(keys_for(tk, slots, window, hd, stride), 0, sink, heads, s + (uint64_t) ti * heads * stride,
+  softmax_body(keys_for(tk, slots, window, hd, stride, 0), 0, sink, heads, s + (uint64_t) ti * heads * stride,
                den + (uint64_t) ti * heads);
 }
 
 template <int HT, int VR, int VC, int VD, bool F, uint32_t N>
 __global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_many_kernel(
-    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, const float* __restrict__ p,
-    const float* __restrict__ den, uint32_t heads) {
+    Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, uint32_t ckv_page_shift,
+    const float* __restrict__ p, const float* __restrict__ den, uint32_t heads) {
   const uint32_t ti = blockIdx.z;
   const Ds4Tok& tk = b.t[ti];
-  values_body<HT, VR, VC, VD, F>(keys_for(tk, slots, window, hd, stride), 0, p + (uint64_t) ti * heads * stride,
-                                 den + (uint64_t) ti * heads, tk.o);
+  values_body<HT, VR, VC, VD, F>(keys_for(tk, slots, window, hd, stride, ckv_page_shift), 0,
+                                 p + (uint64_t) ti * heads * stride, den + (uint64_t) ti * heads, tk.o);
 }
 
 constexpr uint32_t kManyMax = 16;
 
 template <bool F, uint32_t N>
 inline bool launch_many(const Ds4Tok* toks, uint32_t nt, const AttnCoreDesc& d, const float* sink, uint32_t keys,
-                        uint32_t stride, float* scores, hipStream_t ss) {
+                        uint32_t stride, uint32_t ckv_page_shift, float* scores, hipStream_t ss) {
   Ds4Batch<N> b{};
   for (uint32_t i = 0; i < nt; i++) b.t[i] = toks[i];
   float* den = scores + (uint64_t) nt * d.heads * stride;
@@ -381,12 +390,12 @@ inline bool launch_many(const Ds4Tok* toks, uint32_t nt, const AttnCoreDesc& d, 
   constexpr int VT = (kSmallHeads / kSmallR) * (kSmallDims / kSmallC);
   scores_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallKeys, F, N>
       <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, d.heads / kSmallHeads, nt), ST, 0, ss>>>(
-          b, d.slots, d.window, d.dk, stride, d.scaling, d.heads, scores);
+          b, d.slots, d.window, d.dk, stride, ckv_page_shift, d.scaling, d.heads, scores);
   softmax_many_kernel<N><<<dim3((d.heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), nt), kSmThreads, 0, ss>>>(
       b, d.slots, d.window, d.dk, stride, sink, d.heads, scores, den);
   values_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F, N>
       <<<dim3(d.dk / kSmallDims, d.heads / kSmallHeads, nt), VT, 0, ss>>>(
-          b, d.slots, d.window, d.dk, stride, scores, den, d.heads);
+          b, d.slots, d.window, d.dk, stride, ckv_page_shift, scores, den, d.heads);
   return ok();
 }
 
@@ -394,6 +403,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                      uint64_t scratch_bytes, hipStream_t ss) {
   if (!scores) return false;
   const float* sink = steps[0].sink;
+  const uint32_t ckv_page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   bool any_ckv = false;
   for (uint32_t i = 0; i < n_steps; i++) any_ckv |= steps[i].keys.rows != nullptr;
   const uint32_t keys = d.window + (any_ckv ? d.max_sel : 0);
@@ -408,10 +418,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   bool all_f32 = true;
   auto flush = [&]() -> bool {
     if (!m) return true;
-    const bool r = all_f32 ? (m <= 8 ? launch_many<true, 8>(buf, m, d, sink, keys, stride, scores, ss)
-                                     : launch_many<true, kManyMax>(buf, m, d, sink, keys, stride, scores, ss))
-                           : (m <= 8 ? launch_many<false, 8>(buf, m, d, sink, keys, stride, scores, ss)
-                                     : launch_many<false, kManyMax>(buf, m, d, sink, keys, stride, scores, ss));
+    const bool r = all_f32 ? (m <= 8 ? launch_many<true, 8>(buf, m, d, sink, keys, stride, ckv_page_shift, scores, ss)
+                                     : launch_many<true, kManyMax>(buf, m, d, sink, keys, stride, ckv_page_shift,
+                                                                   scores, ss))
+                           : (m <= 8 ? launch_many<false, 8>(buf, m, d, sink, keys, stride, ckv_page_shift, scores, ss)
+                                     : launch_many<false, kManyMax>(buf, m, d, sink, keys, stride, ckv_page_shift,
+                                                                    scores, ss));
     m = 0, all_f32 = true;
     return r;
   };
@@ -430,6 +442,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                   stp.pos + t,
                   k.rows ? k.sel + (uint64_t) t * k.stride : nullptr,
                   k.rows ? k.npick + t : nullptr,
+                  k.rows && !k.rows_wide ? k.block_table : nullptr,
                   stp.out + (uint64_t) t * d.heads * d.dk,
                   rfmt,
                   cfmt,

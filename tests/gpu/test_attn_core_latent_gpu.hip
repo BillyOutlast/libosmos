@@ -159,6 +159,82 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// paged DeepSeek latent: FP8 window ring stays contiguous (slots=256), while selected FP4 ckv rows are paged at
+// page_size = 256 (r=2 layers) and page_size = 512 (r=1 layer); plus attn_core_run_many and unpacked rows_wide
+static void paged(const Keys& k) {
+  const uint32_t p0 = 6000;
+  const uint64_t fp4_row = kv_row_bytes(KV_FP4_E4M3, kHd);
+  for (uint32_t ps : {256u, 512u}) {
+    PagedCopy pckv = make_paged(k.rows, 0, kRows, fp4_row, ps, 173 + ps);
+    struct Case { const char* what; uint32_t H, n; };
+    for (const Case& c : {Case{"large tiles 24 tok", 64, 24}, {"small tiles 3 tok", 64, 3}, {"decode 1 tok", 64, 1},
+                          {"128 heads 20 tok", 128, 20}}) {
+      Step s = step(c.H, p0, c.n, kTop);
+      const Call call{k.ring, k.rows, KV_FP8, KV_FP4_E4M3, kSlots, kWindow, kTop, 0};
+      std::string why;
+      const std::vector<uint8_t> ref = run(s, call, &why);
+      AttnCoreDesc d = desc(c.H, call, c.n);
+      d.page_size = ps;
+      const uint64_t sb = attn_core_scratch(&d);
+      void* scratch = dev<uint8_t>(sb);
+      char err[OSMOS_ERR] = "";
+      AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+      const size_t ob = (size_t) c.n * c.H * kHd * 4;
+      HIP_OK(hipMemset(s.out, 0x7f, ob));
+      AttnStep st{};
+      st.q = s.q, st.n_tok = c.n, st.pos = s.pos, st.sink = s.sink, st.out = s.out;
+      st.keys.k = st.keys.v = k.ring, st.keys.rows = pckv.pool, st.keys.sel = s.sel, st.keys.npick = s.nsel,
+      st.keys.stride = OPS_MAX_SELECT, st.keys.block_table = pckv.d_pages;
+      const bool ok = ac && attn_core_run(ac, &st, nullptr);
+      const std::vector<uint8_t> got = ok ? down(s.out, ob) : std::vector<uint8_t>();
+      check(ok && !ref.empty() && same(ref, got),
+            std::string("latent paged ps=") + std::to_string(ps) + " " + c.what + " == contiguous");
+      attn_core_destroy(ac);
+      (void) hipFree(scratch);
+      free_step(s);
+    }
+    // multi-seq attn_core_run_many + window-only / unpacked rows_wide checks on the same paged core
+    {
+      Step s1 = step(64, p0, 2, kTop), s2 = step(64, p0, 1, kTop);
+      HIP_OK(hipMemcpy(s2.sink, s1.sink, 64 * sizeof(float), hipMemcpyDeviceToDevice));
+      const Call call{k.ring, k.rows, KV_FP8, KV_FP4_E4M3, kSlots, kWindow, kTop, 0};
+      std::string why;
+      const std::vector<uint8_t> r1 = run(s1, call, &why), r2 = run(s2, call, &why);
+      AttnCoreDesc d = desc(64, call, 16);
+      d.page_size = ps;
+      const uint64_t sb = attn_core_scratch(&d);
+      void* scratch = dev<uint8_t>(sb);
+      char err[OSMOS_ERR] = "";
+      AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+      AttnStep steps[2] = {};
+      steps[0].q = s1.q, steps[0].n_tok = s1.n, steps[0].pos = s1.pos, steps[0].sink = s1.sink, steps[0].out = s1.out;
+      steps[0].keys.k = steps[0].keys.v = k.ring, steps[0].keys.rows = pckv.pool, steps[0].keys.sel = s1.sel,
+      steps[0].keys.npick = s1.nsel, steps[0].keys.stride = OPS_MAX_SELECT, steps[0].keys.block_table = pckv.d_pages;
+      steps[1].q = s2.q, steps[1].n_tok = s2.n, steps[1].pos = s2.pos, steps[1].sink = s1.sink, steps[1].out = s2.out;
+      steps[1].keys.k = steps[1].keys.v = k.ring, steps[1].keys.rows = pckv.pool, steps[1].keys.sel = s2.sel,
+      steps[1].keys.npick = s2.nsel, steps[1].keys.stride = OPS_MAX_SELECT, steps[1].keys.block_table = pckv.d_pages;
+      const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+      check(ok && same(r1, down(s1.out, (size_t) s1.n * 64 * kHd * 4)),
+            std::string("latent paged ps=") + std::to_string(ps) + " run_many seq A");
+      check(ok && same(r2, down(s2.out, (size_t) s2.n * 64 * kHd * 4)),
+            std::string("latent paged ps=") + std::to_string(ps) + " run_many seq B");
+      // unpacked rows_wide on the same paged core: must pass block_table == NULL and match contiguous unpacked
+      AttnStep uw = steps[1];
+      uw.keys.rows = k.rows_f, uw.keys.rows_wide = true;
+      check(ac && !attn_core_run(ac, &uw, nullptr), "latent paged refusal rows_wide with non-NULL block_table");
+      uw.keys.block_table = nullptr;
+      const Call call_w{k.ring, k.rows_f, KV_FP8, KV_F32, kSlots, kWindow, kTop, 0};
+      const std::vector<uint8_t> rw = run(s2, call_w, &why);
+      check(ac && attn_core_run(ac, &uw, nullptr) && same(rw, down(s2.out, (size_t) s2.n * 64 * kHd * 4)),
+            std::string("latent paged ps=") + std::to_string(ps) + " rows_wide with NULL block_table");
+      attn_core_destroy(ac);
+      (void) hipFree(scratch);
+      free_step(s1), free_step(s2);
+    }
+    free_paged(pckv);
+  }
+}
+
 int main() {
   Keys k = keys();
   std::string why;
@@ -199,6 +275,7 @@ int main() {
     (void) hipFree(own), free_step(s);
   }
   refusals();
+  paged(k);
   std::printf("attn_core latent: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

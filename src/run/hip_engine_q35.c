@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q35/forward.h"
 
@@ -71,8 +72,21 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Q35Geometry *g = &m->w->geo;
+    const uint64_t kv_slab = (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
+    uint64_t page_b = 0;
+    for (int l = 0; l < g->n_layers; l++)
+      if (!g->recurrent[l])
+        page_b += 2 * kv_slab;
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   const uint32_t steps = osmos_step_tokens(o, Q35_STEP_TOKENS);
-  const Q35Options qo = {steps, o->max_ctx, Q35_LOGIT_ROWS, ledger};
+  const Q35Options qo = {.max_tokens = steps, .max_ctx = o->max_ctx, .logit_rows = Q35_LOGIT_ROWS, .ledger = ledger,
+                         .kv_tokens = kv_tokens};
   if (!(e->f = q35_forward_create_with(m->w, &qo, err)))
     return e_destroy(e), NULL;
   return e;
@@ -80,7 +94,12 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
 
 static uint64_t e_identity(const void *p) { return q35_identity(((const Eng *)p)->f); }
 
-static void e_stats(const void *p, OsmosStats *s) { (void)p, (void)s; }
+static void e_stats(const void *p, OsmosStats *s)
+{
+  const Q35Forward *f = ((const Eng *)p)->f;
+  s->kv_bytes = q35_forward_kv_bytes(f), s->kv_pages = q35_forward_kv_pages(f);
+  s->kv_used = q35_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+}
 
 /* the batch's sequences one step (each one's consecutive tokens a run), Q35_MAX_RUNS at a time, in a decode's math
    or (read) a prompt's; a sequence met again after another's refused */
@@ -128,6 +147,9 @@ static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_
   return q35_seq_mark_load(s, in, bytes, err);
 }
 
+static bool e_kv_full(const void *p) { return q35_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return q35_seq_pages(s); }
+
 const OsmosFamily osmos_q35 = {
     "qwen35",
     0, /* its options (engine_impl.h) */
@@ -138,4 +160,6 @@ const OsmosFamily osmos_q35 = {
     s_mark_bytes, s_mark_save, s_mark_load,
     NULL, /* (its reads apart always) */
     NULL, NULL,
+    e_kv_full,
+    s_pages,
 };

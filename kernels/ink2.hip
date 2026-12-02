@@ -515,12 +515,18 @@ __device__ inline void prep_row(const Ink2Prep& p, uint32_t b, float* lds, float
   __syncthreads();
   const uint64_t at = (uint64_t) t * KV + kvh;
   for (uint32_t d = threadIdx.x; d < D; d += kThreads) s.y[at * D + d] = row[d];
+  uint64_t dst_tok = t;
+  if (p.block_table) {
+    const uint32_t lp = p.tau.pos0 + t, pmask = p.page_size - 1u;
+    dst_tok = (uint64_t) (uint32_t) p.block_table[lp / p.page_size] * p.page_size + (lp & pmask);
+  }
+  const uint64_t dst_at = dst_tok * KV + kvh;
   if (!p.records)
-    for (uint32_t d = threadIdx.x; d < D; d += kThreads) ((_Float16*) s.store)[at * D + d] = (_Float16) row[d];
+    for (uint32_t d = threadIdx.x; d < D; d += kThreads) ((_Float16*) s.store)[dst_at * D + d] = (_Float16) row[d];
   else if (threadIdx.x < kPrepBlocks && (key || p.v8))
-    kv8_block(row, threadIdx.x, (uint8_t*) s.store + at * INK2_KV8_RECORD);
+    kv8_block(row, threadIdx.x, (uint8_t*) s.store + dst_at * INK2_KV8_RECORD);
   else if (threadIdx.x < kPrepBlocks)
-    kv5_block(row, threadIdx.x, (uint8_t*) s.store + at * INK2_KV5_RECORD);
+    kv5_block(row, threadIdx.x, (uint8_t*) s.store + dst_at * INK2_KV5_RECORD);
 }
 
 // a block `each` rows in turn, each prep_row's - the same work and order a row, so the same bits. a prompt's rows
@@ -567,7 +573,9 @@ __global__ void attn_prep_runs_kernel(Ink2PrepShared sh, PrepRuns<N> b, uint32_t
                       sh.records,
                       sh.v8,
                       {r.kx, sh.kw, r.kdyn, r.khist, r.ky, r.kkeep, r.kstore},
-                      {r.vx, sh.vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore}};
+                      {r.vx, sh.vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore},
+                      r.block_table,
+                      sh.page_size};
   const uint32_t rows = r.n_tok * (2 * sh.heads + 2 * sh.kv_heads);
   for (uint32_t i = 0; i < each; i++) {
     const uint32_t bi = blockIdx.x * each + i;
@@ -579,7 +587,8 @@ __global__ void attn_prep_runs_kernel(Ink2PrepShared sh, PrepRuns<N> b, uint32_t
 
 extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
   if (!p || !p->n_tok || !p->q || !p->rel || !p->heads || !p->kv_heads || p->head_dim != INK2_MAX_HEAD ||
-      !p->d_rel || p->taps < 2 || p->taps > INK2_MAX_TAPS || (p->tau.alpha > 0 && !(p->tau.floor > 0)))
+      !p->d_rel || p->taps < 2 || p->taps > INK2_MAX_TAPS || (p->tau.alpha > 0 && !(p->tau.floor > 0)) ||
+      (p->block_table != nullptr) != (p->page_size != 0) || (p->page_size && (p->page_size & (p->page_size - 1u))))
     return false;
   for (const Ink2PrepKv* s : {&p->k, &p->v})
     if (!s->x || !s->w || !s->y || !s->store) return false;
@@ -591,7 +600,8 @@ extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
 extern "C" bool ink2_attn_prep_runs(const Ink2PrepShared* sh, const Ink2PrepRun* runs, uint32_t n_runs, void* stream) {
   if (!sh || !runs || !n_runs || n_runs > INK2_RUNS_MAX || !sh->heads || !sh->kv_heads ||
       sh->head_dim != INK2_MAX_HEAD || !sh->d_rel || sh->taps < 2 || sh->taps > INK2_MAX_TAPS ||
-      (sh->alpha > 0 && !(sh->floor > 0)) || !sh->kw || !sh->vw)
+      (sh->alpha > 0 && !(sh->floor > 0)) || !sh->kw || !sh->vw ||
+      (sh->page_size && (sh->page_size & (sh->page_size - 1u))))
     return false;
   if (n_runs == 1) {
     const Ink2PrepRun& r = runs[0];
@@ -615,14 +625,18 @@ extern "C" bool ink2_attn_prep_runs(const Ink2PrepShared* sh, const Ink2PrepRun*
                         sh->records,
                         sh->v8,
                         {r.kx, sh->kw, r.kdyn, r.khist, r.ky, r.kkeep, r.kstore},
-                        {r.vx, sh->vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore}};
+                        {r.vx, sh->vw, r.vdyn, r.vhist, r.vy, r.vkeep, r.vstore},
+                        r.block_table,
+                        sh->page_size};
     return ink2_attn_prep(&p, stream);
   }
   const uint32_t per = 2 * sh->heads + 2 * sh->kv_heads;
   uint32_t max_rows = 0;
   for (uint32_t i = 0; i < n_runs; i++) {
     const Ink2PrepRun& r = runs[i];
-    if (!r.n_tok || !r.q || !r.rel || !r.kx || !r.ky || !r.kstore || !r.vx || !r.vy || !r.vstore) return false;
+    if (!r.n_tok || !r.q || !r.rel || !r.kx || !r.ky || !r.kstore || !r.vx || !r.vy || !r.vstore ||
+        (r.block_table != nullptr) != (sh->page_size != 0))
+      return false;
     const uint32_t rows = r.n_tok * per;
     if (rows > max_rows) max_rows = rows;
   }

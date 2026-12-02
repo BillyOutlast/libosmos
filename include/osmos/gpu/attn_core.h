@@ -102,6 +102,10 @@ typedef struct AttnCoreDesc
   uint32_t max_sel;         /* a latent's selected rows a query at most (0: its window alone) */
   uint32_t max_tokens;      /* a step's queries at most */
   uint32_t max_keys;        /* a query's keys at most (positions: the context; lists: their stride) */
+  uint32_t page_size;       /* 0: contiguous (or ring when slots != 0); else a power of two (rows per physical page
+                               in the shared KV pool: logical row r -> block_table[r / page_size] * page_size +
+                               r % page_size). For ATTN_ROWS_FP8 (latent), applies to keys.rows (ckv) while slots
+                               remains the FP8 window ring */
 } AttnCoreDesc;
 
 typedef struct AttnCore AttnCore;
@@ -135,6 +139,8 @@ typedef struct AttnKeys
   int32_t floor;
   bool k_wide, rows_wide;
   const float *own_k, *own_v; /* a draft block's own keys and values: [n_tok][kv_heads][dk] */
+  const int32_t *block_table; /* NULL when page_size == 0 (or latent without paged rows); else device page table
+                                 [ceil(max_rows / page_size)] mapping logical page -> physical page id */
 } AttnKeys;
 
 /* a step: n_tok queries at positions pos0 .. pos0 + n_tok - 1 (with positions: each a key, pos0 + t - key0 < n_keys) */

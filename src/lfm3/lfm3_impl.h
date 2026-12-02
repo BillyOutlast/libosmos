@@ -6,6 +6,7 @@
 
 #include "osmos/gpu/lsa_close.h"
 #include "osmos/gpu/attn_core.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/lsa_ops.h"
@@ -98,6 +99,13 @@ struct Lfm3Forward
   uint32_t npu_slices;
   const void **npu_wg, **npu_wu;
   void **npu_c0, **npu_c1;
+  /* shared paged KV + LSA pool across all sequences (LFM3_FULL layers only; 1 page == LSA_WINDOW == 512 tokens) */
+  KvPool *kv_pool;
+  uint64_t kv_bytes;
+  bool kv_full;
+  void *kc_pool[LFM3_MAX_LAYERS], *vc_pool[LFM3_MAX_LAYERS];
+  float *ik_pool[LFM3_MAX_LAYERS], *cent_pool[LFM3_MAX_LAYERS];
+  int32_t *mem_pool[LFM3_MAX_LAYERS];
   GpuBufs bufs; /* the step's buffers (want[]'s): freed from it */
 };
 
@@ -105,18 +113,14 @@ struct Lfm3Seq
 {
   GpuBufs bufs; /* its GPU buffers, recorded as made (its forward's ledger's) */
   Lfm3Forward *f;
+  KvSeqPages kv; /* physical page table for LFM3_FULL layers' kc/vc + LSA ik/cent/mem */
   int32_t pos;
   uint32_t stage, turned; /* its YaRN stage; the position its last crossing turned the keys at (a rollback's floor) */
   uint32_t back, prompt_end, cur; /* the reach; the prompt's end (0: none); the convolutions' current slot */
   bool broken;
-  float *conv[LFM3_MAX_LAYERS];         /* a convolution layer's state ring (LFM3_CONV_SLOTS x (taps - 1) x D) */
-  void *kc[LFM3_MAX_LAYERS], *vc[LFM3_MAX_LAYERS]; /* an attention layer's Q8_0 cache: a full layer's a row a
-                                                       position, a sliding layer's a ring of f->ring rows */
-  /* with LSA a full layer's index vectors (a row a position), its closed blocks' centroids and buckets; the closed
-     blocks' count (every full layer's the same) */
-  float *ik[LFM3_MAX_LAYERS], *cent[LFM3_MAX_LAYERS];
-  int32_t *mem[LFM3_MAX_LAYERS];
-  uint32_t closed;
+  float *conv[LFM3_MAX_LAYERS];                   /* a convolution layer's state ring (LFM3_CONV_SLOTS x (taps - 1) x D) */
+  void *kc[LFM3_MAX_LAYERS], *vc[LFM3_MAX_LAYERS]; /* LFM3_SLIDING layers' O(1) Q8_0 ring of f->ring rows */
+  uint32_t closed;                                /* with LSA, closed blocks count (every full layer's the same) */
   /* the last step's rows (its taps': positions step_pos0 .., rows step_t0 .. of step step_id), and with a drafter
      each of its layers' key and value rings (df_ring rows, position p at p % df_ring) holding df_lo .. df_pos - 1 */
   int32_t step_pos0;

@@ -2,6 +2,7 @@
    the public shapes. hip_engine.c dispatches through it; hip_engine_<family>.c fills one */
 #pragma once
 
+#include "osmos/mem/kv_pool.h"
 #include "osmos/mem/ledger.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/run/engine.h"
@@ -11,6 +12,20 @@ static inline uint32_t osmos_step_tokens(const OsmosOptions *o, uint32_t family_
 {
   const uint32_t t = o->max_tokens ? o->max_tokens : family_default;
   return t < o->max_ctx ? t : o->max_ctx;
+}
+
+/* convert an optional kv_bytes cap to kv_tokens (0 leaves *out unchanged); refuses caps smaller than one page */
+static inline bool osmos_kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, uint32_t *out, char err[OSMOS_ERR])
+{
+  if (!kv_bytes)
+    return true;
+  if (!page_bytes || kv_bytes < page_bytes)
+    return osmos_fail(err, "kv_bytes (%.2f MiB) smaller than one KV page (%.2f MiB)",
+                      (double)kv_bytes / (1024.0 * 1024.0), (double)page_bytes / (1024.0 * 1024.0));
+  const uint64_t pages = kv_bytes / page_bytes;
+  const uint64_t max_pages = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
+  *out = (uint32_t)((pages < max_pages ? pages : max_pages) * KV_PAGE_TOKENS);
+  return true;
 }
 
 /* the options a family takes (OsmosFamily's takes): one set past the family's refused by osmos_create, the option
@@ -71,6 +86,8 @@ typedef struct OsmosFamily
                                      Inkling's: their int8 decode on) - read then honored, a prompt's math at any size */
   bool (*whole)(const void *eng); /* or NULL: !facts.streams (every routed expert resident in GPU memory) */
   uint32_t (*round_tokens)(const void *eng); /* or NULL: facts.round_tokens (decode round's most tokens) */
+  bool (*kv_full)(const void *eng); /* true iff the last step/load/draft failed due to shared KV pool exhaustion */
+  uint32_t (*seq_pages)(const void *seq); /* physical KV pages currently held by seq */
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -129,6 +146,7 @@ struct Osmos
   OsmosLedger *ledger; /* the engine's memory, one count (osmos/mem/ledger.h): its own, every family's build borrowing it */
   uint64_t ram_kept; /* the system's RAM a build leaves free: OsmosOptions' fill, else FIT_RAM_FREE */
   bool apart;        /* reads apart: its family's, or its build's (OsmosFamily's apart) */
+  bool kv_refused;   /* the last step refused for the KV pool's free pages (osmos_kv_full): no earlier failure's */
   bool streams;      /* facts.streams: fallback for osmos_whole when fam->whole is NULL */
   uint32_t round_tokens; /* facts.round_tokens: fallback for osmos_round_tokens when fam->round_tokens is NULL */
 };

@@ -17,6 +17,7 @@ namespace attn {
 struct AttnArgs {
   uint32_t heads, kv_heads, d_rel, extent, window;
   float scaling;
+  uint32_t page_shift;
 };
 
 // the prompt's attention on WMMA (16 x 16 x 16, f16 in, f32 sums): a block a 16-token tile and KV head, a wave a
@@ -131,10 +132,10 @@ __device__ inline fa_h8 kv5_vals(const Kv5Raw& r) {  // (kv8_vals' f16 product: 
 template <int G, int RT, class KV, bool SPLIT, int W = G * RT, bool TAIL = false>
 __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const float* q, const float* rel,
                                                               const float* sink, const float* gate, uint32_t n_tok,
-                                                              const KV* k, const KV* v, uint32_t n_keys, uint32_t pos0,
-                                                              const float* rel_proj, float* out, uint32_t u0,
-                                                              float* part, uint32_t start_keys = 0,
-                                                              const float* gml_in = nullptr) {
+                                                              const KV* k, const KV* v, const int32_t* block_table,
+                                                              uint32_t n_keys, uint32_t pos0, const float* rel_proj,
+                                                              float* out, uint32_t u0, float* part,
+                                                              uint32_t start_keys = 0, const float* gml_in = nullptr) {
   // W waves: the prompt's G RT (a row tile's heads); a split decode's as many as its (token, head) rows fill - a wave
   // without rows still holds its registers, so a decode's token runs one wave, not G (more blocks resident)
   static_assert(SPLIT || W == G * RT, "the prompt's waves its row tiles' heads");
@@ -254,20 +255,32 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   Kv5Raw v5[kV5 ? kVItems : 1];
   uint2 kq[kKD ? kFaHead / kVec : 1];  // (K-direct: the lane's key's record - its int8s 8 a piece, a scale a block)
   _Float16 ksc[kKD ? kFaHead / ATTN_KV8_BLOCK : 1];
+  const uint32_t page_mask = block_table ? (1u << a.page_shift) - 1u : 0u;
+  auto phys_at = [&](uint32_t k_idx) -> uint64_t {
+    const uint32_t ak = pos0 + k_idx;
+    return ((uint64_t) (uint32_t) block_table[ak >> a.page_shift] << a.page_shift) + (ak & page_mask);
+  };
   // K-direct: the lane's key's record, loaded after this tile's scores (its only reader), in flight under the rest
   auto fetch_k = [&](uint32_t kb) {
     const bool in = kb + col < n_keys;
-    const uint8_t* rec = (const uint8_t*) k + ((uint64_t) (kb + col) * a.kv_heads + kvh) * ATTN_KV8_RECORD;
+    const uint64_t pbase = block_table ? phys_at(kb) : (uint64_t) kb;
+    const uint8_t* rec = (const uint8_t*) k + ((pbase + col) * a.kv_heads + kvh) * ATTN_KV8_RECORD;
     for (int i = 0; i < kFaHead / kVec; i++) kq[i] = in ? *(const uint2*) (rec + i * kVec) : uint2{0, 0};
     for (int b = 0; b < kFaHead / ATTN_KV8_BLOCK; b++)
       ksc[b] = in ? *(const _Float16*) (rec + ATTN_HEAD + 2 * b) : (_Float16) 0.0f;
   };
   auto fetch = [&](uint32_t kb) {
+    const uint64_t p0 = block_table ? phys_at(kb) : (uint64_t) kb;
+    const uint64_t p1 = (ST > 1 && block_table && kb + kFaTile < n_keys) ? phys_at(kb + kFaTile) : p0 + kFaTile;
+    auto prow = [&](uint32_t r) -> uint64_t {
+      if constexpr (ST == 1) return p0 + r;
+      else return r < (uint32_t) kFaTile ? p0 + r : p1 + (r - kFaTile);
+    };
     if constexpr (kQ8)
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;  // (a wave's threads its keys: V^T's stores apart)
         const bool in = i < (uint32_t) kVecs && kb + r < n_keys;
-        const uint64_t at = (uint64_t) (kb + r) * a.kv_heads + kvh;
+        const uint64_t at = prow(r) * a.kv_heads + kvh;
         if constexpr (!kKD) k8[it] = in ? kv8_raw((const uint8_t*) k + at * ATTN_KV8_RECORD, d) : Kv8Raw{};
         if constexpr (kV5)
           v5[it] = in ? kv5_raw((const uint8_t*) v + at * kVRec, d) : Kv5Raw{};
@@ -278,14 +291,14 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;  // (a wave's threads its keys: V^T's stores apart)
         const bool in = i < (uint32_t) kVecs && kb + r < n_keys;
-        const uint64_t at = ((uint64_t) (kb + r) * a.kv_heads + kvh) * kFaHead + d;
+        const uint64_t at = (prow(r) * a.kv_heads + kvh) * kFaHead + d;
         kh[it] = in ? *(const fa_h8*) (k + at) : fa_h8{}, vh[it] = in ? *(const fa_h8*) (v + at) : fa_h8{};
       }
     else
       for (int it = 0; it < kItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i / kFaHead, d = i % kFaHead, key = kb + r;
         const bool in = i < kStage * kFaHead && key < n_keys;
-        const uint64_t at = ((uint64_t) key * a.kv_heads + kvh) * kFaHead + d;
+        const uint64_t at = (prow(r) * a.kv_heads + kvh) * kFaHead + d;
         kr[it] = in ? (float) k[at] : 0.0f, vr[it] = in ? (float) v[at] : 0.0f;
       }
   };
@@ -443,8 +456,9 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
 template <int G, int RT, class KV, int W = G * RT>
 __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, const float* rel, const float* sink,
                                                     const float* gate, uint32_t n_tok, const KV* k, const KV* v,
-                                                    uint32_t n_keys, uint32_t pos0, const float* rel_proj, float* out) {
-  fa_body<G, RT, KV, false, W>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0, rel_proj, out, 0, nullptr);
+                                                    const int32_t* block_table, uint32_t n_keys, uint32_t pos0,
+                                                    const float* rel_proj, float* out) {
+  fa_body<G, RT, KV, false, W>(a, q, rel, sink, gate, n_tok, k, v, block_table, n_keys, pos0, rel_proj, out, 0, nullptr);
 }
 
 // long-context full-attention interior pass: runs keys [0, end_keys) where (pos0 + end_keys) % kFaUnit == 0 and every
@@ -454,11 +468,14 @@ __global__ __launch_bounds__(W * 32) void fa_kernel(AttnArgs a, const float* q, 
 // for 0-ULP bit identity, handing (gm, gl) via gml_out to fa_tail_kernel for [end_keys, khi]).
 // finite f16 Q/K dot products are bounded by 128 * 65504^2 << FLT_MAX and every interior key is unmasked, so scores
 // are finite and branchless 8-row expf(s - mn) preserves exact bits.
-template <int G, int RT, class KV, int W = G * RT>
+// PAGED=true walks physical pages via block_table in uniform SGPRs, capping stages at page boundaries so every fetch
+// stays within one physical page and prefetches across page boundaries behind the last 2 WMMA tiles (0 extra VGPRs).
+template <int G, int RT, class KV, bool PAGED = false, int W = G * RT>
 __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const float* __restrict__ q,
                                                              const float* __restrict__ sink, uint32_t n_tok,
                                                              const KV* __restrict__ k, const KV* __restrict__ v,
-                                                             uint32_t pos0, uint32_t end_keys, float* __restrict__ out,
+                                                             const int32_t* __restrict__ block_table, uint32_t pos0,
+                                                             uint32_t end_keys, float* __restrict__ out,
                                                              float* __restrict__ gml_out) {
   static_assert(sizeof(KV) <= 2 && W == G * RT, "interior pass: f16 / Q8 / Q85 caches only");
   constexpr int ST = 3, kStage = kFaTile * ST, kVKey = kStage + 8;
@@ -495,12 +512,14 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
   fa_h8 kh[kQ8 ? 1 : kVItems], vh[kQ8 ? 1 : kVItems];
   Kv8Raw k8[kQ8 ? kVItems : 1], v8[kQ8 && !kV5 ? kVItems : 1];
   Kv5Raw v5[kV5 ? kVItems : 1];
-  auto fetch = [&](uint32_t kb) {
+  const uint32_t page_size = PAGED ? (1u << a.page_shift) : 0u;
+  const uint32_t page_mask = page_size - 1u;
+  auto fetch = [&](uint64_t phys_base, uint32_t valid_len) {
     if constexpr (kQ8)
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
-        const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && kb + r < end_keys;
-        const uint64_t at = (uint64_t) (kb + r) * a.kv_heads + kvh;
+        const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && r < valid_len;
+        const uint64_t at = (phys_base + r) * a.kv_heads + kvh;
         k8[it] = in ? kv8_raw((const uint8_t*) k + at * ATTN_KV8_RECORD, d) : Kv8Raw{};
         if constexpr (kV5)
           v5[it] = in ? kv5_raw((const uint8_t*) v + at * kVRec, d) : Kv5Raw{};
@@ -510,14 +529,33 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
     else
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
-        const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && kb + r < end_keys;
-        const uint64_t at = ((uint64_t) (kb + r) * a.kv_heads + kvh) * kFaHead + d;
+        const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && r < valid_len;
+        const uint64_t at = ((phys_base + r) * a.kv_heads + kvh) * kFaHead + d;
         kh[it] = in ? *(const fa_h8*) (k + at) : fa_h8{}, vh[it] = in ? *(const fa_h8*) (v + at) : fa_h8{};
       }
   };
+  auto stage_info = [&](uint32_t kb, uint32_t& len, uint64_t& phys) {
+    const uint32_t rem_end = end_keys - kb;
+    if constexpr (PAGED) {
+      const uint32_t abs_k = pos0 + kb;
+      const uint32_t lp = abs_k >> a.page_shift, po = abs_k & page_mask;
+      const uint32_t rem_page = page_size - po;
+      const uint32_t seg = rem_page < rem_end ? rem_page : rem_end;
+      len = seg < (uint32_t) kStage ? seg : (uint32_t) kStage;
+      phys = ((uint64_t) (uint32_t) block_table[lp] << a.page_shift) + po;
+    } else {
+      len = rem_end < (uint32_t) kStage ? rem_end : (uint32_t) kStage;
+      phys = (uint64_t) kb;
+    }
+  };
 
-  if (end_keys > 0) fetch(0);
-  for (uint32_t kb0 = 0; kb0 < end_keys; kb0 += kStage) {
+  uint32_t cur_len = 0;
+  if (end_keys > 0) {
+    uint64_t p0;
+    stage_info(0, cur_len, p0);
+    fetch(p0, cur_len);
+  }
+  for (uint32_t kb0 = 0; kb0 < end_keys;) {
     __syncthreads();
     for (int it = 0; it < kVItems; it++) {
       const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
@@ -535,12 +573,18 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       for (int e = 0; e < kVec; e++) vt[(d + e) * kVKey + r] = vv[e];
     }
     __syncthreads();
-    if (kb0 + kStage < end_keys) fetch(kb0 + kStage);
+    const uint32_t next_kb0 = kb0 + cur_len;
+    uint32_t next_len = 0;
+    if (next_kb0 < end_keys) {
+      uint64_t np;
+      stage_info(next_kb0, next_len, np);
+      fetch(np, next_len);
+    }
 
 #pragma clang loop unroll(disable)
     for (int sub = 0; sub < ST; sub++) {
+      if ((uint32_t) sub * kFaTile >= cur_len) break;
       const uint32_t kb = kb0 + (uint32_t) sub * kFaTile;
-      if (kb >= end_keys) break;
 
       fa_f8 sacc = {};
       const _Float16* kp = ks + (sub * kFaTile + col) * kFaRow;
@@ -606,6 +650,8 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
         }
       }
     }
+    kb0 = next_kb0;
+    cur_len = next_len;
   }
   for (int j = 0; j < 8; j++) {
     const uint32_t t = t0 + 2 * j + half;
@@ -619,16 +665,18 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
 template <int G, int RT, class KV, int W = G * RT>
 __global__ __launch_bounds__(W * 32) void fa_tail_kernel(AttnArgs a, const float* q, const float* rel,
                                                          const float* gate, uint32_t n_tok, const KV* k, const KV* v,
-                                                         uint32_t n_keys, uint32_t pos0, uint32_t start_keys,
-                                                         const float* rel_proj, float* out, const float* gml_in) {
-  fa_body<G, RT, KV, false, W, true>(a, q, rel, nullptr, gate, n_tok, k, v, n_keys, pos0, rel_proj, out, 0, nullptr,
-                                     start_keys, gml_in);
+                                                         const int32_t* block_table, uint32_t n_keys, uint32_t pos0,
+                                                         uint32_t start_keys, const float* rel_proj, float* out,
+                                                         const float* gml_in) {
+  fa_body<G, RT, KV, false, W, true>(a, q, rel, nullptr, gate, n_tok, k, v, block_table, n_keys, pos0, rel_proj, out, 0,
+                                     nullptr, start_keys, gml_in);
 }
 
 template <class KV>
 struct FaRun {
   const float *q, *rel;
   const KV *k, *v;
+  const int32_t* block_table;
   float* part;
   uint32_t n_tok, n_keys, pos0, u0, units;
 };
@@ -642,8 +690,8 @@ template <int G, class KV, int W, uint32_t N>
 __global__ __launch_bounds__(W * 32) void fa_split_many_kernel(AttnArgs a, FaBatch<KV, N> b, const float* rel_proj) {
   const FaRun<KV>& run = b.r[blockIdx.x];
   if (blockIdx.z >= run.units) return;
-  fa_body<G, 1, KV, true, W>(a, run.q, run.rel, nullptr, nullptr, run.n_tok, run.k, run.v, run.n_keys, run.pos0,
-                             rel_proj, nullptr, run.u0, run.part);
+  fa_body<G, 1, KV, true, W>(a, run.q, run.rel, nullptr, nullptr, run.n_tok, run.k, run.v, run.block_table, run.n_keys,
+                             run.pos0, rel_proj, nullptr, run.u0, run.part);
 }
 
 struct FaFoldRun {

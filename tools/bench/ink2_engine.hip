@@ -114,8 +114,11 @@ int main(int argc, char** argv) {
     mtp = ink2_mtp_create(dg, W, err);
     CHECK(mtp);
   }
-  const Ink2Options o = {T + 16, maxs, (uint64_t) (room * (double) (1ull << 30)), picks.empty() ? nullptr : picks.data(),
-                         mtp, 0, 0, std::getenv("KVQ8") && std::atoi(std::getenv("KVQ8"))};
+  Ink2Options o = {};
+  o.max_ctx = T + 16, o.max_tokens = maxs, o.room = (uint64_t) (room * (double) (1ull << 30));
+  o.picks = picks.empty() ? nullptr : picks.data(), o.mtp = mtp;
+  o.values_q8 = std::getenv("KVQ8") && std::atoi(std::getenv("KVQ8"));
+  o.kv_tokens = check ? 2 * (T + 16) : 0;
   uint32_t drafted = 0, accepted = 0, rounds = 0;
   auto t0 = std::chrono::steady_clock::now();
   Ink2Forward* f = ink2_forward_create(W, &o, err);

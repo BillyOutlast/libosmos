@@ -37,8 +37,8 @@ static bool pend_runs(Forward *f, int l, uint32_t r)
     for (run = 1; i + run < n && f->bs[i + run] == f->bs[i]; run++)
       ;
     Seq *s = f->bs[i];
-    pk[nr] = (OpsPutRun){s->pend_kvc[l], b->kvc + (uint64_t)i * hd, b->pos + i, run};
-    ps[nr] = (OpsPutRun){s->pend_sc[l], b->scg + (uint64_t)i * hd, b->pos + i, run};
+    pk[nr] = (OpsPutRun){s->pend_kvc[l], b->kvc + (uint64_t)i * hd, b->pos + i, run, NULL, 0};
+    ps[nr] = (OpsPutRun){s->pend_sc[l], b->scg + (uint64_t)i * hd, b->pos + i, run, NULL, 0};
     cr[nr] = (OpsCompressRun){s->pend_kvc[l], s->pend_sc[l], b->pos + i, b->lat + (uint64_t)i * hd, run};
     nr++;
   }
@@ -47,12 +47,12 @@ static bool pend_runs(Forward *f, int l, uint32_t r)
          ops_compress_runs(cr, nr, pend, r, hd, NULL);
 }
 
-/* each run's finished rows into its sequence's: the indexer's keys (index sources), then the rows, batched */
+/* each run's finished rows into its sequence's paged pool slabs: the indexer's keys (index sources), then the rows */
 static bool keep_runs(Forward *f, int l, uint32_t r)
 {
   const Geometry *g = f->g;
   Scratch *b = &f->b;
-  const uint32_t rows = f->max_ctx / r + 1, n = f->n;
+  const uint32_t page_rows = KV_PAGE_TOKENS / r, n = f->n;
   const uint32_t ib = (uint32_t)kv_row_bytes(KV_FP4_POW2, g->ix_head_dim);
   const uint32_t lb = (uint32_t)kv_row_bytes(KV_FP4_E4M3, g->head_dim);
   OpsPutRun pik[FWD_MAX_BATCH], pckv[FWD_MAX_BATCH];
@@ -62,12 +62,12 @@ static bool keep_runs(Forward *f, int l, uint32_t r)
     for (run = 1; i + run < n && f->bs[i + run] == f->bs[i]; run++)
       ;
     Seq *s = f->bs[i];
-    pik[nr] = (OpsPutRun){s->ik[l], b->ikr_p + (uint64_t)i * ib, b->pos + i, run};
-    pckv[nr] = (OpsPutRun){s->ckv[l], b->lat_p + (uint64_t)i * lb, b->pos + i, run};
+    pik[nr] = (OpsPutRun){f->ik_pool[l], b->ikr_p + (uint64_t)i * ib, b->pos + i, run, s->kv.d_pages, page_rows};
+    pckv[nr] = (OpsPutRun){f->ckv_pool[l], b->lat_p + (uint64_t)i * lb, b->pos + i, run, s->kv.d_pages, page_rows};
     nr++;
   }
-  return (!g->ix_source[l] || ops_put_rows_runs(pik, nr, rows, r, KV_FP4_POW2, g->ix_head_dim, NULL)) &&
-         ops_put_rows_runs(pckv, nr, rows, r, KV_FP4_E4M3, g->head_dim, NULL);
+  return (!g->ix_source[l] || ops_put_rows_runs(pik, nr, 0, r, KV_FP4_POW2, g->ix_head_dim, NULL)) &&
+         ops_put_rows_runs(pckv, nr, 0, r, KV_FP4_E4M3, g->head_dim, NULL);
 }
 
 /* a KV source's compressor over the batch, every step batched: the projections; each sequence's positions into its
@@ -105,11 +105,13 @@ static bool compress_rows(Forward *f, int l, char *err)
     return osmos_fail(err, "a GPU call failed (the compressor)");
   /* a probe's row: the kept one read back, then packed again (a forced probe may have stood the oracle's in) */
   const uint64_t lb = kv_row_bytes(KV_FP4_E4M3, hd);
+  const uint32_t pr = KV_PAGE_TOKENS / r;
   for (uint32_t i = 0; ok && f->probe && i < n; i++)
     if ((uint32_t)(f->pin->pos[i] + 1) % r == 0)
     {
       const int32_t m = (f->pin->pos[i] + 1) / (int32_t)r - 1;
-      uint8_t *row = f->bs[i]->ckv[l] + (uint64_t)m * lb;
+      const uint64_t phys_m = (uint64_t)(uint32_t)f->bs[i]->kv.h_pages[(uint32_t)m / pr] * pr + ((uint32_t)m % pr);
+      uint8_t *row = f->ckv_pool[l] + phys_m * lb;
       ok = ops_kv_unpack(KV_FP4_E4M3, row, 1, hd, b->row_f, NULL);
       fwd_probe(f, "ckv", l, m, b->row_f, hd, false);
       ok = ok && ops_kv_pack(KV_FP4_E4M3, b->row_f, 1, hd, row, NULL);
@@ -163,9 +165,9 @@ static bool select_rows(Forward *f, int l, int src, char *err)
       if (!max_n)
         continue;
       float *sc = b->score + (uint64_t)(i - c0) * f->score_stride;
-      iruns[n_iruns++] = (OpsIndexRun){b->qix + (uint64_t)i * nh * ih, f->bs[i]->ik[src], b->wix + (uint64_t)i * nh,
+      iruns[n_iruns++] = (OpsIndexRun){b->qix + (uint64_t)i * nh * ih, f->ik_pool[src], b->wix + (uint64_t)i * nh,
                                        b->pos + i, b->clist + (uint64_t)(i - c0) * CB, b->clist_n + (i - c0), sc, run,
-                                       max_n};
+                                       max_n, f->bs[i]->kv.d_pages, KV_PAGE_TOKENS / ratio};
     }
     if (ok && n_iruns)
     {
@@ -175,8 +177,9 @@ static bool select_rows(Forward *f, int l, int src, char *err)
         ok = ops_index_score_dot4_runs(iruns, n_iruns, ratio, nh, ih, f->score_stride, NULL, NULL);
       else
         for (uint32_t r = 0; ok && r < n_iruns; r++)
-          ok = ops_index_score_fp4(iruns[r].q, iruns[r].keys, iruns[r].w, iruns[r].pos, ratio, iruns[r].max_n, nh, ih,
-                                   iruns[r].n_tok, iruns[r].score, f->score_stride, NULL, NULL);
+          ok = ops_index_score_fp4_paged(iruns[r].q, iruns[r].keys, iruns[r].w, iruns[r].pos, ratio, iruns[r].max_n, nh,
+                                         ih, iruns[r].n_tok, iruns[r].score, f->score_stride, NULL,
+                                         iruns[r].block_table, iruns[r].page_rows, NULL);
     }
     ok = ok && (l != g->cand_source || !need ||
                 ops_cand_blocks_max(b->score, f->score_stride, b->pos + c0, ratio, (uint32_t)g->cand_block,
@@ -266,6 +269,7 @@ bool fwd_attention(Forward *f, int l, char *err)
     const uint32_t vis = (uint32_t)(f->at + 1) / ratio;
     fwd_probe(f, "sel", l, f->at, b->sel, vis < (uint32_t)g->ix_topk ? vis : (uint32_t)g->ix_topk, true);
   }
+  AttnCore *core = f->latent[ratio];
   AttnStep asteps[FWD_MAX_BATCH];
   uint32_t n_asteps = 0;
   bool any_unpack = false;
@@ -273,7 +277,7 @@ bool fwd_attention(Forward *f, int l, char *err)
   {
     for (run = 1; i + run < n && f->bs[i + run] == f->bs[i]; run++)
       ;
-    const uint8_t *ckv = ratio ? f->bs[i]->ckv[src] : NULL;
+    const uint8_t *ckv = ratio ? f->ckv_pool[src] : NULL;
     int32_t last = 0;
     for (uint32_t k = i; k < i + run; k++)
       last = f->pin->pos[k] > last ? f->pin->pos[k] : last;
@@ -287,16 +291,17 @@ bool fwd_attention(Forward *f, int l, char *err)
                                     .keys = {.k = f->bs[i]->ring[l], .v = f->bs[i]->ring[l], .rows = ckv,
                                              .k_wide = false, .rows_wide = false, .floor = floor,
                                              .sel = ckv ? b->sel + (uint64_t)i * OPS_MAX_SELECT : NULL,
-                                             .npick = ckv ? b->n_sel + i : NULL, .stride = ckv ? OPS_MAX_SELECT : 0}};
+                                             .npick = ckv ? b->n_sel + i : NULL, .stride = ckv ? OPS_MAX_SELECT : 0,
+                                             .block_table = ckv ? f->bs[i]->kv.d_pages : NULL}};
   }
   if (ok && !any_unpack)
-    ok = attn_core_run_many(f->latent, asteps, n_asteps, NULL);
+    ok = attn_core_run_many(core, asteps, n_asteps, NULL);
   else
     for (uint32_t i = 0, run; ok && i < n; i += run) /* a prompt run unpacks into shared ckv_f / ring_f */
     {
       for (run = 1; i + run < n && f->bs[i + run] == f->bs[i]; run++)
         ;
-      const uint8_t *ckv = ratio ? f->bs[i]->ckv[src] : NULL;
+      const uint8_t *ckv = ratio ? f->ckv_pool[src] : NULL;
       uint32_t fmt = KV_FP4_E4M3;
       int32_t last = 0;
       for (uint32_t k = i; k < i + run; k++)
@@ -304,7 +309,8 @@ bool fwd_attention(Forward *f, int l, char *err)
       const uint32_t rows = ckv ? (uint32_t)(last + 1) / ratio : 0;
       if (rows && rows <= f->ckv_f_rows && (uint64_t)run * (uint32_t)g->ix_topk > rows)
       {
-        ok = ops_kv_unpack(KV_FP4_E4M3, ckv, rows, HD, b->ckv_f, NULL);
+        ok = ops_kv_unpack_paged(KV_FP4_E4M3, ckv, rows, HD, f->bs[i]->kv.d_pages, KV_PAGE_TOKENS / ratio, b->ckv_f,
+                                 NULL);
         ckv = (const uint8_t *)b->ckv_f, fmt = KV_F32;
       }
       const void *ring = f->bs[i]->ring[l];
@@ -315,14 +321,16 @@ bool fwd_attention(Forward *f, int l, char *err)
         ring = b->ring_f, rfmt = KV_F32;
       }
       const int32_t floor = f->dec >= 0 && l > f->dec ? f->bs[i]->dec_from : 0;
-      ok = ok && attn_core_run(f->latent,
+      ok = ok && attn_core_run(core,
                                &(AttnStep){.q = b->q + (uint64_t)i * H * HD, .n_tok = run, .pos = b->pos + i,
                                            .sink = F(f, L->sinks), .out = b->o + (uint64_t)i * H * HD,
                                            .keys = {.k = ring, .v = ring, .rows = ckv, .k_wide = rfmt == KV_F32,
                                                     .rows_wide = fmt == KV_F32, .floor = floor,
                                                     .sel = ckv ? b->sel + (uint64_t)i * OPS_MAX_SELECT : NULL,
                                                     .npick = ckv ? b->n_sel + i : NULL,
-                                                    .stride = ckv ? OPS_MAX_SELECT : 0}},
+                                                    .stride = ckv ? OPS_MAX_SELECT : 0,
+                                                    .block_table = (ckv && fmt != KV_F32) ? f->bs[i]->kv.d_pages
+                                                                                           : NULL}},
                                NULL);
     }
   if (!ok)

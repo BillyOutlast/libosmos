@@ -206,13 +206,18 @@ int main() {
   std::vector<int32_t> ids(T);
   for (uint32_t t = 0; t < T; t++) ids[t] = (int32_t) fid[t];
   const bool kv8 = getenv("OSMOS_TEST_HY4_KV8") != nullptr;  // (the engine's Q8_0 cache; default F32: strict)
-  Hy4Options o = {T, T + HY4_MAX_BACK, last, !kv8};
+  const uint32_t seq_pages = (T + 600 + 511) / 512;
+  const uint32_t t_pages = (T + 511) / 512;
+  Hy4Options o = {T, T + 600, last, !kv8};
   o.budget = FIT_BUDGET_NOW;
+  o.kv_tokens = (t_pages * 2 + 1 > seq_pages + 1 ? t_pages * 2 + 1 : seq_pages + 1) * 512;
   osmos_clear(err);
   Hy4Forward* f = hy4_forward_create(w, fds.data(), &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f);
-  std::printf("[test_hy4_forward_gpu] %u ids, %d layers; the last %u rows' logits\n", T, w->geo.n_layers, last);
+  hy4_forward_kv_shuffle(f, 0x485934u);
+  std::printf("[test_hy4_forward_gpu] %u ids, %d layers; the last %u rows' logits (pool %u pages, %.1f MB)\n", T,
+              w->geo.n_layers, last, hy4_forward_kv_pages(f), (double) hy4_forward_kv_bytes(f) / (1024.0 * 1024.0));
 
   // the prompt in one step of each math: every layer's streams at the kept rows, the last rows' logits
   const Stats dec = measure(f, ids, last, false), rd = measure(f, ids, last, true);
@@ -315,8 +320,66 @@ int main() {
   CHECK(!hy4_seq_load_from(s3, saved.size(), source, &src, err) && hy4_seq_position(s3) == 0);
   std::printf("  saved (%zu MB) and loaded into another sequence: its next step the same bits; damaged, refused\n",
               saved.size() >> 20);
+
+  // tight-pool non-breaking refusal: load s3 back to T (now s2 + s3 use 2 * t_pages, leaving 1 free page if
+  // kv_pages == 2 * t_pages + 1), verify an oversized step on s4 refuses cleanly with kv_full == true and leaves s4
+  // healthy so a 1-page step succeeds
+  saved[saved.size() / 2] ^= 1;  // restore valid saved state
+  src.at = 0;
+  osmos_clear(err);
+  CHECK(hy4_seq_load_from(s3, saved.size(), source, &src, err) && hy4_seq_position(s3) == (int32_t) T);
+  {
+    const uint32_t used_before = hy4_forward_kv_used(f);
+    const uint32_t free_pages = hy4_forward_kv_pages(f) - used_before;
+    CHECK(free_pages >= 1);
+    const uint32_t over_tok = (free_pages + 1) * 512;
+    if (over_tok <= T) {
+      osmos_clear(err);
+      Hy4Seq* s4 = hy4_seq_create(f, err);
+      CHECK(s4 && hy4_seq_prompt(s4, over_tok));
+      osmos_clear(err);
+      CHECK(!hy4_step_read(f, &s4, &over_tok, 1, ids.data(), err) && hy4_forward_kv_full(f));
+      CHECK(hy4_seq_position(s4) == 0 && hy4_seq_pages(s4) == 0 && hy4_forward_kv_used(f) == used_before);
+      const uint32_t ok_tok = 4;
+      CHECK(hy4_seq_prompt(s4, 0));
+      osmos_clear(err);
+      CHECK(hy4_step_runs(f, &s4, &ok_tok, 1, ids.data(), err) && hy4_seq_position(s4) == 4 &&
+            hy4_seq_pages(s4) == 1);
+      hy4_seq_destroy(s4);
+      CHECK(hy4_forward_kv_used(f) == used_before);
+      std::printf("  tight-pool refusal (%u free pages, asked %u tokens): refused non-breaking, recovered\n",
+                  free_pages, over_tok);
+    }
+  }
   hy4_seq_destroy(s3);
+
+  // lightweight mark save/load: save mark at T, advance s2 across a 512-token page boundary (+1 page), load mark back
+  // to T -> pages trimmed back to t_pages, next step matches first bit-for-bit
+  {
+    const uint64_t mbytes = hy4_seq_mark_bytes(s2);
+    CHECK(mbytes > 0);
+    std::vector<uint8_t> mark(mbytes);
+    osmos_clear(err);
+    CHECK(hy4_seq_mark_save(s2, mark.data(), mbytes, err));
+    const uint32_t pages_at_t = hy4_seq_pages(s2);
+    const uint32_t adv = 516;
+    std::vector<int32_t> extra(adv);
+    for (uint32_t i = 0; i < adv; i++) extra[i] = ids[i % T];
+    CHECK(hy4_seq_prompt(s2, T + adv));
+    osmos_clear(err);
+    CHECK(hy4_step_read(f, &s2, &adv, 1, extra.data(), err));
+    CHECK(hy4_seq_pages(s2) > pages_at_t);
+    osmos_clear(err);
+    CHECK(hy4_seq_mark_load(s2, mark.data(), mbytes, err) && hy4_seq_position(s2) == (int32_t) T);
+    CHECK(hy4_seq_pages(s2) == pages_at_t && hy4_forward_kv_used(f) == pages_at_t);
+    osmos_clear(err);
+    CHECK(hy4_step(f, s2, more, 4, 4, err));
+    CHECK(std::memcmp(hy4_logits(f), first.data(), first.size() * sizeof(float)) == 0);
+    std::printf("  lightweight mark (%.1f MB): crossed page boundary (+%u tok), trimmed pages on load, next step bit-exact\n",
+                (double) mbytes / (1024.0 * 1024.0), adv);
+  }
   hy4_seq_destroy(s2);
+  CHECK(hy4_forward_kv_used(f) == 0);
   hy4_forward_destroy(f);
   for (int fd : fds) close(fd);
   hy4_weights_destroy(w);

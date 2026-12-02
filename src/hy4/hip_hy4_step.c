@@ -78,6 +78,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > HY4_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past HY4_MAX_RUNS runs");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   f->rows = 0; /* no row kept until the step runs: a refused one leaves none, not the step before's through a
@@ -106,6 +107,14 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  { /* atomic page reservation before mutating any sequence state: pool-full refusal is non-breaking */
+    KvSeqPages *sp[HY4_MAX_RUNS];
+    uint64_t need[HY4_MAX_RUNS];
+    for (uint32_t r = 0; r < runs; r++)
+      sp[r] = &run[r].s->kv, need[r] = (uint64_t)run[r].s->pos + run[r].len;
+    if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
+      return false;
+  }
   for (uint32_t r = 0; r < runs; r++)
     for (uint32_t t = 0; t < run[r].len; t++)
     {
@@ -142,7 +151,11 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   {
     (void)rowstream_wait(&f->eg_rs);
     for (uint32_t r = 0; r < runs; r++)
+    {
+      if (drained)
+        kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
       run[r].s->broken = true;
+    }
     { char rerr_[OSMOS_ERR] = ""; overflow_reset(&f->ovf, rerr_); } /* (failing: owed, the next step says so) */
     return osmos_fail(err, "%s", over    ? "an activation past f16's range (the step refused)"
                                  : fault ? "the router picked an expert out of range or twice (the step refused)"

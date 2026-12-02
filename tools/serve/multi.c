@@ -11,6 +11,7 @@
 #include "libevt/runtime/context.h"
 #include "multi.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/err.h"
 
 typedef struct LineEv
@@ -84,6 +85,137 @@ static int pick_lane(const Multi *m, const Gen *g)
   return best >= 0 ? best : lru;
 }
 
+static uint32_t pages_for(uint32_t tokens, uint32_t pt)
+{
+  return tokens ? (tokens + pt - 1) / pt : 0;
+}
+
+uint32_t multi_kv_page_tokens(const Multi *m)
+{
+  OsmosStats st;
+  osmos_stats(m->sv->e, &st);
+  return st.kv_page_tokens ? st.kv_page_tokens : KV_PAGE_TOKENS;
+}
+
+uint32_t multi_kv_free(const Multi *m, uint32_t *total_out)
+{
+  OsmosStats st;
+  osmos_stats(m->sv->e, &st);
+  if (total_out)
+    *total_out = st.kv_pages;
+  return st.kv_pages > st.kv_used ? st.kv_pages - st.kv_used : 0;
+}
+
+static uint32_t count_state(const Multi *m, LaneState st)
+{
+  uint32_t n = 0;
+  for (int i = 0; i < m->n; i++)
+    n += m->lane[i].st == st;
+  return n;
+}
+
+/* uncommitted prompt pages already promised to READING lanes */
+static uint32_t committed_reading_pages(const Multi *m, uint32_t pt)
+{
+  uint32_t sum = 0;
+  for (int i = 0; i < m->n; i++)
+  {
+    const Lane *ln = &m->lane[i];
+    if (ln->st != READING)
+      continue;
+    const uint32_t want = pages_for(ln->g.n, pt), cur = oseq_pages(ln->c.s);
+    if (want > cur)
+      sum += want - cur;
+  }
+  return sum;
+}
+
+static bool grow_wait(Multi *m)
+{
+  if (m->nwait < m->capwait)
+    return true;
+  const int ncap = m->capwait ? 2 * m->capwait : 16;
+  Gen *nw = realloc(m->wait, (size_t)ncap * sizeof *m->wait);
+  if (!nw)
+    return false;
+  m->wait = nw, m->capwait = ncap;
+  return true;
+}
+
+/* Tier 1: evict LRU IDLE lanes holding GPU KV pages (saving to Slots if kept) until free_pages >= want */
+uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane)
+{
+  uint32_t free_p = multi_kv_free(m, NULL);
+  while (free_p < want)
+  {
+    int victim = -1;
+    for (int i = 0; i < m->n; i++)
+    {
+      if (i == skip_lane || m->lane[i].st != IDLE || !oseq_pages(m->lane[i].c.s))
+        continue;
+      if (victim < 0 || m->lane[i].used < m->lane[victim].used)
+        victim = i;
+    }
+    if (victim < 0)
+      break;
+    Lane *ln = &m->lane[victim];
+    const uint32_t had = oseq_pages(ln->c.s);
+    conv_set_aside(&ln->c, m->sv);
+    if (!conv_restart(&ln->c, m->sv))
+      conv_failed(&ln->c, m->sv);
+    free_p = multi_kv_free(m, NULL);
+    out("NOTE kv-pool: evicted idle lane %d (%u pages freed, %u free)\n", victim, had, free_p);
+  }
+  return free_p;
+}
+
+/* Tier 3: losslessly preempt the youngest READING lane admitted after `after` (0 tokens emitted) back to the front of
+   m->wait[] - never one older than the lane it makes room for (0: any) */
+bool multi_preempt_reading(Multi *m, uint64_t after)
+{
+  int victim = -1;
+  for (int i = 0; i < m->n; i++)
+  {
+    if (m->lane[i].st != READING || m->lane[i].used <= after || !oseq_pages(m->lane[i].c.s))
+      continue;
+    if (victim < 0 || m->lane[i].used > m->lane[victim].used)
+      victim = i;
+  }
+  if (victim < 0 || !grow_wait(m))
+    return false;
+  Lane *ln = &m->lane[victim];
+  const uint32_t had = oseq_pages(ln->c.s);
+  if (!conv_cancel_read(&ln->c, m->sv))
+    conv_failed(&ln->c, m->sv);
+  conv_set_aside(&ln->c, m->sv);
+  if (!conv_restart(&ln->c, m->sv))
+    conv_failed(&ln->c, m->sv);
+  memmove(m->wait + 1, m->wait, (size_t)m->nwait * sizeof *m->wait);
+  m->wait[0] = ln->g, m->nwait++;
+  ln->g.ids = NULL, ln->st = IDLE;
+  out("NOTE kv-pool: preempted reading lane %d rid=%lld (%u pages freed, %u free)\n", victim, m->wait[0].rid, had,
+      multi_kv_free(m, NULL));
+  return true;
+}
+
+/* Tier 1 + Tier 2 admission gate: verify free pages (after reclaiming other IDLE lanes) cover g's prompt plus
+   already-committed READING pages and 1 reserve page per ANSWERING lane */
+static bool can_admit(Multi *m, const Gen *g, int lane_idx)
+{
+  uint32_t total_p = 0;
+  multi_kv_free(m, &total_p);
+  if (!total_p)
+    return true;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t want_p = pages_for(g->n, pt);
+  const uint32_t had_i = oseq_pages(m->lane[lane_idx].c.s);
+  const uint32_t committed = committed_reading_pages(m, pt);
+  const uint32_t reserve = count_state(m, ANSWERING);
+  const uint32_t target = want_p + committed + reserve;
+  const uint32_t need_before = target > had_i ? target - had_i : 0;
+  return multi_reclaim_idle(m, need_before, lane_idx) >= need_before;
+}
+
 /* a request into lane i: its conversation continued (or another taken back), its prompt read from there */
 static void admit(Multi *m, int i, Gen *g)
 {
@@ -104,12 +236,13 @@ static void admit(Multi *m, int i, Gen *g)
   }
 }
 
+/* Strict FIFO admission: only ever consider m->wait[0], never jumping smaller requests ahead of it */
 static void admit_waiting(Multi *m)
 {
   while (m->nwait)
   {
     const int i = pick_lane(m, &m->wait[0]);
-    if (i < 0)
+    if (i < 0 || !can_admit(m, &m->wait[0], i))
       return;
     Gen g = m->wait[0];
     memmove(m->wait, m->wait + 1, (size_t)--m->nwait * sizeof *m->wait);
@@ -169,9 +302,13 @@ static void gen(Multi *m, char *line)
     out("ERR %s\n", why);
     return;
   }
+  uint32_t total_p = 0;
+  multi_kv_free(m, &total_p);
   const char *bad = m->framed && !g.has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
                     : g.spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
                     : g.n >= m->sv->max_ctx ? "a prompt past the context"
+                    : total_p && pages_for(g.n + 1, multi_kv_page_tokens(m)) > total_p
+                        ? "a prompt past the KV cache pool (its answer's first token included)"
                     : m->framed && (lane_of(m, g.rid) || waiting_rid(m, g.rid)) ? "a rid already running"
                                                                                  : NULL;
   if (bad)
@@ -184,25 +321,20 @@ static void gen(Multi *m, char *line)
     return;
   }
   g.spec = server_spec(m->sv, &g); /* (resolved: the lane's rounds read it as 0 or 1) */
-  const int i = pick_lane(m, &g);
-  if (i >= 0)
+  /* Strict FIFO: if any request is already queued, append behind it rather than jumping ahead */
+  const int i = !m->nwait ? pick_lane(m, &g) : -1;
+  if (i >= 0 && can_admit(m, &g, i))
     admit(m, i, &g);
   else
   {
-    if (m->nwait == m->capwait)
+    if (!grow_wait(m))
     {
-      const int ncap = m->capwait ? 2 * m->capwait : 16;
-      Gen *nw = realloc(m->wait, (size_t)ncap * sizeof *m->wait);
-      if (!nw)
-      {
-        if (m->framed)
-          out("ERR %lld out of memory\n", g.rid);
-        else
-          out("ERR out of memory\n");
-        free(g.ids);
-        return;
-      }
-      m->wait = nw, m->capwait = ncap;
+      if (m->framed)
+        out("ERR %lld out of memory\n", g.rid);
+      else
+        out("ERR out of memory\n");
+      free(g.ids);
+      return;
     }
     m->wait[m->nwait++] = g;
   }
@@ -239,25 +371,98 @@ static void on_line(void *scope)
   queue_turn(m);
 }
 
+/* the pages lane ln's next piece adds: its prompt's next max_tokens from held */
+static uint32_t piece_need(const Multi *m, const Lane *ln, uint32_t pt)
+{
+  const uint32_t rem = ln->g.n - ln->c.held.n, k = rem < m->sv->max_tokens ? rem : m->sv->max_tokens;
+  const uint32_t cur = oseq_pages(ln->c.s), want = pages_for(ln->c.held.n + k, pt);
+  return want > cur ? want - cur : 0;
+}
+
+/* pages free now plus those IDLE lanes hold (Tier 1's to reclaim) */
+static uint32_t pages_reachable(const Multi *m)
+{
+  uint32_t p = multi_kv_free(m, NULL);
+  for (int i = 0; i < m->n; i++)
+    if (m->lane[i].st == IDLE)
+      p += oseq_pages(m->lane[i].c.s);
+  return p;
+}
+
+/* Tier 2 prefill pacing: lane ln's next piece fits beside 1 reserve page per ANSWERING lane */
+static bool piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve)
+{
+  const uint32_t need = piece_need(m, ln, pt);
+  return !need || reach >= need + reserve;
+}
+
+/* Tier 2: true if at least one READING lane can advance a piece without breaching the decode reserve */
+static bool can_read_piece(const Multi *m)
+{
+  const uint32_t pt = multi_kv_page_tokens(m), reach = pages_reachable(m), reserve = count_state(m, ANSWERING);
+  for (int i = 0; i < m->n; i++)
+    if (m->lane[i].st == READING && piece_fits(m, &m->lane[i], pt, reach, reserve))
+      return true;
+  return false;
+}
+
 /* a piece: the next step of one prompt - one whole in a piece first (a short question ahead of long reads), else in
-   turn; its last piece picks the answer's first token */
+   turn, either one whose piece fits (Tier 2); none fitting, the oldest reading lane while no lane answers (younger
+   reads preempted for it, Tier 3), else none - the answering lanes' rounds go on. its last piece picks the answer's
+   first token */
 static void piece(Multi *m)
 {
   Server *sv = m->sv;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t n_ans = count_state(m, ANSWERING), reach = pages_reachable(m);
   int pick = -1;
   for (int i = 0; i < m->n && pick < 0; i++)
-    if (m->lane[i].st == READING && m->lane[i].g.n - m->lane[i].c.held.n <= sv->max_tokens)
+    if (m->lane[i].st == READING && m->lane[i].g.n - m->lane[i].c.held.n <= sv->max_tokens &&
+        piece_fits(m, &m->lane[i], pt, reach, n_ans))
       pick = i;
   for (int s = 1; s <= m->n && pick < 0; s++)
-    if (m->lane[(m->rr + s) % m->n].st == READING)
-      pick = m->rr = (m->rr + s) % m->n;
+  {
+    const int i = (m->rr + s) % m->n;
+    if (m->lane[i].st == READING && piece_fits(m, &m->lane[i], pt, reach, n_ans))
+      pick = m->rr = i;
+  }
+  if (pick < 0 && !n_ans)
+    for (int i = 0; i < m->n; i++)
+      if (m->lane[i].st == READING && (pick < 0 || m->lane[i].used < m->lane[pick].used))
+        pick = i;
   if (pick < 0)
     return;
   Lane *ln = &m->lane[pick];
-  const uint32_t n = ln->g.n, k = n - ln->c.held.n < sv->max_tokens ? n - ln->c.held.n : sv->max_tokens;
-  uint32_t row = 0;
-  if (!conv_read(&ln->c, sv, ln->g.ids, k, n, ln->g.mark, ln->g.spec, &row))
+  const uint32_t n = ln->g.n;
+  const uint32_t end = ln->c.held.n + (n - ln->c.held.n < sv->max_tokens ? n - ln->c.held.n : sv->max_tokens);
+  const uint32_t need = piece_need(m, ln, pt);
+  if (need)
   {
+    uint32_t free_p = multi_reclaim_idle(m, need + n_ans, -1);
+    while (!n_ans && free_p < need && multi_preempt_reading(m, ln->used))
+      free_p = multi_kv_free(m, NULL);
+  }
+  uint32_t row = 0;
+  for (;;)
+  {
+    /* (a refused sub-piece leaves those before it read: the piece goes on from held, never past its end) */
+    if (conv_read(&ln->c, sv, ln->g.ids, end - ln->c.held.n, n, ln->g.mark, ln->g.spec, &row))
+      break;
+    if (osmos_kv_full(sv->e))
+    {
+      const uint32_t before = multi_kv_free(m, NULL);
+      uint32_t after = multi_reclaim_idle(m, before + 1, -1);
+      if (after <= before && !n_ans && multi_preempt_reading(m, ln->used))
+        after = multi_kv_free(m, NULL);
+      if (after > before)
+        continue;
+      if (n_ans) /* paused, not refused (Tier 2): the answering lanes' rounds free pages as they end */
+      {
+        osmos_clear(ln->c.err);
+        return;
+      }
+      osmos_fail(ln->c.err, "KV cache pool full");
+    }
     lane_fail(m, ln);
     return;
   }
@@ -286,7 +491,8 @@ static void turn(void *scope)
   bool answering = false, reading = false;
   for (int i = 0; i < m->n; i++)
     answering |= m->lane[i].st == ANSWERING, reading |= m->lane[i].st == READING;
-  if (answering && (!reading || m->last_piece))
+  const bool read_ok = reading && (!answering || can_read_piece(m));
+  if (answering && (!read_ok || m->last_piece))
     round_all(m), m->last_piece = false;
   else if (reading)
     piece(m), m->last_piece = true;

@@ -117,12 +117,17 @@ __global__ void pack_kernel(uint32_t fmt, const float* src, uint64_t blocks, uin
   if (!lane) row[dim / 2 + j / block] = (uint8_t) scale;
 }
 
-// four values a thread: kvload.h's reading
-__global__ void unpack_kernel(uint32_t fmt, const uint8_t* src, uint64_t quads, uint32_t dim, float* dst) {
+// four values a thread: kvload.h's reading (optional paged source when block_table != nullptr)
+__global__ void unpack_kernel(uint32_t fmt, const uint8_t* src, uint64_t quads, uint32_t dim,
+                              const int32_t* block_table, uint32_t page_shift, float* dst) {
   const uint64_t q = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (q >= quads) return;
   const uint64_t i = q * 4, r = i / dim;
-  *(kv::f4*) (dst + i) = kv::load4(fmt, src + r * kv_row_bytes((KvFmt) fmt, dim), dim, (uint32_t) (i % dim));
+  const uint64_t pr = block_table
+                          ? (((uint64_t) (uint32_t) block_table[r >> page_shift] << page_shift) +
+                             (r & ((1u << page_shift) - 1u)))
+                          : r;
+  *(kv::f4*) (dst + i) = kv::load4(fmt, src + pr * kv_row_bytes((KvFmt) fmt, dim), dim, (uint32_t) (i % dim));
 }
 
 __global__ void bf16_kernel(float* x, uint64_t n) {
@@ -161,11 +166,19 @@ extern "C" bool ops_kv_pack(uint32_t fmt, const float* src, uint64_t rows, uint3
   return ok();
 }
 
-extern "C" bool ops_kv_unpack(uint32_t fmt, const void* src, uint64_t rows, uint32_t dim, float* dst, void* stream) {
-  if (fmt > KV_FP4_POW2 || !rows || !dim || dim % kv_block((KvFmt) fmt) || dim % 4) return false;
+extern "C" bool ops_kv_unpack_paged(uint32_t fmt, const void* src, uint64_t rows, uint32_t dim,
+                                    const int32_t* block_table, uint32_t page_rows, float* dst, void* stream) {
+  if (fmt > KV_FP4_POW2 || !src || !dst || !rows || !dim || dim % kv_block((KvFmt) fmt) || dim % 4) return false;
+  if (block_table && (!page_rows || (page_rows & (page_rows - 1u)) != 0)) return false;
   const uint64_t quads = rows * dim / 4;
-  unpack_kernel<<<grid(quads), kThreads, 0, st(stream)>>>(fmt, (const uint8_t*) src, quads, dim, dst);
+  const uint32_t shift = block_table ? (uint32_t) __builtin_ctz(page_rows) : 0u;
+  unpack_kernel<<<grid(quads), kThreads, 0, st(stream)>>>(fmt, (const uint8_t*) src, quads, dim, block_table, shift,
+                                                          dst);
   return ok();
+}
+
+extern "C" bool ops_kv_unpack(uint32_t fmt, const void* src, uint64_t rows, uint32_t dim, float* dst, void* stream) {
+  return ops_kv_unpack_paged(fmt, src, rows, dim, nullptr, 0, dst, stream);
 }
 
 extern "C" bool ops_round_bf16(float* x, uint64_t n, void* stream) {

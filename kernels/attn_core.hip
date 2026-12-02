@@ -25,6 +25,8 @@ struct AttnCore {
 namespace {
 
 bool refuse(char* err, const char* what) { return osmos_fail(err, "the attention core: %s", what); }
+bool pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
+uint32_t log2_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
 
 // the keys' and values' type in memory for the desc's rows (the kernels' KV); false: a pairing not made
 enum class Kv { F32, F16, KV8, KV85, NONE };
@@ -39,7 +41,7 @@ Kv kv_of(const AttnCoreDesc& d) {
 template <class KV>
 bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_steps, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
-  const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling};
+  const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling, log2_u32(d.page_size)};
   const uint32_t G = d.heads / d.kv_heads;
   const float* rel_proj = steps[0].rel_proj;
   _Float16* x16 = (_Float16*) steps[0].x16;
@@ -100,7 +102,9 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
       if (!flush(false)) return false;
     }
     float* part_r = c.part + used_floats;
-    sb.r[nr] = {s.q, s.rel, (const KV*) s.keys.k, (const KV*) s.keys.v, part_r, n_tok, n_keys, pos0, u0, units};
+    sb.r[nr] = {s.q,    s.rel,  (const KV*) s.keys.k, (const KV*) s.keys.v, s.keys.block_table,
+                part_r, n_tok,  n_keys,               pos0,                 u0,
+                units};
     fb.r[nr] = {part_r, s.sink, s.gate, s.out, units, n_tok, tok_acc, s.x16_row0};
     nr++;
     used_floats += need_f;
@@ -116,9 +120,10 @@ template <class KV>
 bool launch(const AttnCore& c, const AttnStep& s, const KV* k, const KV* v, hipStream_t stream) {
   if (s.n_tok <= (uint32_t) kFaTile) return launch_split_many<KV>(c, &s, 1, stream);
   const AttnCoreDesc& d = c.d;
-  const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling};
+  const AttnArgs a = {d.heads, d.kv_heads, d.d_rel, d.extent, d.window, d.scaling, log2_u32(d.page_size)};
   const uint32_t n_tok = s.n_tok, n_keys = s.keys.n_keys, pos0 = s.keys.key0;
   const float *q = s.q, *rel = s.rel, *sink = s.sink, *gate = s.gate, *rel_proj = s.rel_proj;
+  const int32_t* bt = s.keys.block_table;
   float* out = s.out;
   const uint32_t G = d.heads / d.kv_heads;
   // a block's waves G R: Mini's 3 heads a KV head 8 row tiles (24 waves, Small's 6 x 4) - every key tile decoded once
@@ -135,25 +140,29 @@ bool launch(const AttnCore& c, const AttnStep& s, const KV* k, const KV* v, hipS
       const uint32_t end_keys = abs_end > pos0 ? (uint32_t) (abs_end - pos0) : 0;
       const uint64_t need_gml = (uint64_t) n_tok * d.heads * 2 * sizeof(float);
       if (end_keys >= kFaUnit && c.part && need_gml <= c.scratch_bytes) {
-#define FA2(g, r)                                                                                                  \
-  if (G == g && R == r) {                                                                                          \
-    fa_interior_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, sink, n_tok, k, v, pos0, end_keys, out, \
-                                                                     c.part);                                      \
-    if (hipGetLastError() != hipSuccess) return false;                                                             \
-    fa_tail_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, gate, n_tok, k, v, n_keys, pos0,       \
-                                                                 end_keys, rel_proj, out, c.part);                 \
-    return hipGetLastError() == hipSuccess;                                                                        \
+#define FA2(g, r)                                                                                                   \
+  if (G == g && R == r) {                                                                                           \
+    if (bt)                                                                                                         \
+      fa_interior_kernel<g, r, KV, true><<<grid_fa, g * r * 32, 0, stream>>>(a, q, sink, n_tok, k, v, bt, pos0,     \
+                                                                             end_keys, out, c.part);                \
+    else                                                                                                            \
+      fa_interior_kernel<g, r, KV, false><<<grid_fa, g * r * 32, 0, stream>>>(a, q, sink, n_tok, k, v, nullptr,     \
+                                                                              pos0, end_keys, out, c.part);         \
+    if (hipGetLastError() != hipSuccess) return false;                                                              \
+    fa_tail_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, gate, n_tok, k, v, bt, n_keys, pos0,    \
+                                                                 end_keys, rel_proj, out, c.part);                  \
+    return hipGetLastError() == hipSuccess;                                                                         \
   }
         FA2(3, 8) FA2(6, 4)
 #undef FA2
       }
     }
   }
-#define FA(g, r)                                                                                                 \
-  if (G == g && R == r) {                                                                                        \
-    fa_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, n_keys, pos0,    \
-                                                            rel_proj, out);                                      \
-    return hipGetLastError() == hipSuccess;                                                                      \
+#define FA(g, r)                                                                                                   \
+  if (G == g && R == r) {                                                                                          \
+    fa_kernel<g, r, KV><<<grid_fa, g * r * 32, 0, stream>>>(a, q, rel, sink, gate, n_tok, k, v, bt, n_keys, pos0,  \
+                                                            rel_proj, out);                                        \
+    return hipGetLastError() == hipSuccess;                                                                        \
   }
   FA(1, 4) FA(2, 4) FA(3, 8) FA(4, 4) FA(6, 4) FA(8, 4)
 #undef FA
@@ -179,6 +188,9 @@ const char* mla_bad(const AttnCoreDesc& d) {
          : !d.apart ? "apart: MLA's prompt and decode read apart"
          : d.window > HY4_MLA_MAX_KEYS ? "window: past HY4_MLA_MAX_KEYS"
          : d.slots && d.slots < d.window ? "slots: a ring short of its window"
+         : d.page_size && (!pow2(d.page_size) || d.page_size < attn_hy4::kSplitKeys)
+               ? "page_size: a power of two, at least 32"
+         : d.page_size && d.slots ? "page_size: not with a ring's slots"
          : d.ratio && d.window ? "ratio: groups under no window"
          : d.max_keys > HY4_MLA_MAX_KEYS ? "max_keys: past HY4_MLA_MAX_KEYS"
                                           : nullptr;
@@ -190,10 +202,11 @@ bool mla_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnKeys& k = s.keys;
   if (!s.pos || !s.sink || k.k != k.v || k.lists || (k.sel != nullptr) != (d.ratio != 0) ||
       (k.sel && (!k.npick || !k.stride || (uint64_t) k.stride * d.ratio > d.max_keys)) || s.x16 || !s.n_tok ||
-      s.n_tok > d.max_tokens)
+      s.n_tok > d.max_tokens || (k.block_table != nullptr) != (d.page_size != 0))
     return false;
   return attn_hy4::run(s.q, k.k, d.slots, d.k_rows == ATTN_ROWS_MLA_Q8, s.sink, d.heads, d.dv, d.dk - d.dv, d.window,
-                       k.sel, k.npick, k.stride, d.ratio, d.scaling, s.pos, s.n_tok, s.out, c.part, s.read, stream);
+                       k.sel, k.npick, k.stride, d.ratio, d.scaling, s.pos, s.n_tok, s.out, c.part, s.read, stream,
+                       k.block_table, log2_u32(d.page_size));
 }
 
 // a latent's rows (DeepSeek's: one row a key, its value the same row, for every head)
@@ -209,6 +222,9 @@ const char* latent_bad(const AttnCoreDesc& d) {
          : !d.window || d.window > OPS_MAX_WINDOW ? "window: 1 .. OPS_MAX_WINDOW"
          : d.slots < d.window ? "slots: a ring short of its window"
          : d.max_sel > OPS_MAX_SELECT ? "max_sel: past OPS_MAX_SELECT"
+         : d.page_size && (!pow2(d.page_size) || d.page_size < ATTN_TILE)
+               ? "page_size: a power of two, at least ATTN_TILE"
+         : d.page_size && !d.max_sel ? "page_size: no selected rows (max_sel is 0)"
          : d.s_rows != ATTN_ROWS_FP4 && d.s_rows != ATTN_ROWS_F32 ? "s_rows: a latent's selected rows FP4 or F32"
          : d.term != ATTN_TERM_NONE ? "term: a latent's none"
          : d.sink != ATTN_SINK_HEAD ? "sink: a latent's a head's logit"
@@ -224,17 +240,20 @@ const char* latent_bad(const AttnCoreDesc& d) {
 bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
   const AttnKeys& k = s.keys;
+  const bool need_bt = d.page_size != 0 && k.rows != nullptr && !k.rows_wide;
   if (!s.pos || !s.sink || k.k != k.v || k.lists || !s.n_tok || s.n_tok > d.max_tokens || k.floor < 0 || s.x16 ||
-      (k.rows && (!k.sel || !k.npick || k.stride < d.max_sel || !d.max_sel)) || (!k.rows && k.sel))
+      (k.rows && (!k.sel || !k.npick || k.stride < d.max_sel || !d.max_sel)) || (!k.rows && k.sel) ||
+      (k.block_table != nullptr) != need_bt)
     return false;
   const uint32_t rfmt = k.k_wide ? KV_F32 : KV_FP8;
   const uint32_t fmt = k.rows_wide || d.s_rows == ATTN_ROWS_F32 ? KV_F32 : KV_FP4_E4M3;
   return attn_ds4::run(s.q, k.k, rfmt, d.slots, s.pos, d.window, k.floor, k.rows, fmt, k.rows ? k.sel : nullptr,
                        k.rows ? k.npick : nullptr, k.rows ? k.stride : 0, k.rows ? d.max_sel : 0, s.sink, d.scaling,
-                       d.heads, d.dk, s.n_tok, c.part, s.out, stream);
+                       d.heads, d.dk, s.n_tok, c.part, s.out, stream, need_bt ? k.block_table : nullptr,
+                       log2_u32(d.page_size));
 }
 
-// a drafter's block desc (Inkling's MTP: an f16 ring; Qwen's DFlash: an F32 ring): its refusal, or nullptr
+// a drafter's block desc (Inkling's MTP: an f16 ring or paged pool; Qwen's DFlash: an F32 ring): its refusal, or nullptr
 const char* draft_bad(const AttnCoreDesc& d) {
   const bool mtp = d.k_rows == ATTN_ROWS_F16;
   const uint32_t G = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0;
@@ -244,7 +263,11 @@ const char* draft_bad(const AttnCoreDesc& d) {
              ? "k_rows / v_rows: a drafter's ring f16 (Inkling's MTP) or F32 (Qwen's DFlash)"
          : !d.max_tokens ? "max_tokens: 0"
          : mtp && (uint64_t) d.max_tokens * G > attn_mtp::kRows ? "max_tokens: a block's rows past the MTP's 48"
-         : !d.slots ? "slots: the ring's rows"
+         : d.page_size && !mtp ? "page_size: a drafter's paged cache MTP (f16) alone"
+         : d.page_size && (!pow2(d.page_size) || d.page_size < ATTN_TILE)
+               ? "page_size: a power of two, at least ATTN_TILE"
+         : d.page_size && d.slots ? "page_size: not with a ring's slots"
+         : !d.page_size && !d.slots ? "slots: the ring's rows"
          : !mtp && (!d.window || d.window < d.max_tokens) ? "window: DFlash's at least its block"
          : !mtp && ((uint64_t) d.slots + d.max_tokens) * sizeof(float) + 1536 > 65536
                ? "slots: past the LDS DFlash's scores take"
@@ -261,11 +284,12 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
   const AttnKeys& k = s.keys;
   if (!k.own_k || !k.own_v || !s.n_tok || s.n_tok > d.max_tokens || k.key0 > s.pos0 || k.lists || k.sel || s.x16 ||
-      s.pos0 > (uint32_t) INT32_MAX)
+      s.pos0 > (uint32_t) INT32_MAX || (k.block_table != nullptr) != (d.page_size != 0))
     return false;
   if (d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const uint16_t*) k.k, (const uint16_t*) k.v,
-                         d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream);
+                         d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream, k.block_table,
+                         log2_u32(d.page_size));
   return attn_df::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const float*) k.k, (const float*) k.v, d.slots,
                       (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream);
 }
@@ -283,6 +307,9 @@ const char* heads_bad(const AttnCoreDesc& d) {
          : d.sink != ATTN_SINK_NONE ? "sink: a heads block's none"
          : d.gate == ATTN_GATE_NONE ? "gate: a heads block's a value's or a head's"
          : d.slots && (!d.window || d.slots < d.window + d.max_tokens - 1) ? "slots: a ring of the window and a step past it"
+         : d.page_size && (!pow2(d.page_size) || d.page_size < (uint32_t) attn_q4x::kChunk)
+               ? "page_size: a power of two, at least 128"
+         : d.page_size && d.slots ? "page_size: not with a ring's slots"
          : d.ratio == 1 || (d.ratio && attn_q4x::kChunk % d.ratio) ? "ratio: picks' blocks of 2 or more, a chunk's divisor"
          : d.ratio && d.window ? "ratio: picks under no window"
          : d.unit != (uint32_t) attn_q4x::kChunk ? "unit: a heads block's 128 (its chunks: the families' bits)"
@@ -298,28 +325,29 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnKeys& k = s.keys;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1, gstride = d.heads * d.dv / span;  // a token's gates
   const AttnShape sh = {span, d.window, d.slots};
+  const uint32_t psh = log2_u32(d.page_size);
   const uint64_t qs = (uint64_t) d.heads * d.dk, os = (uint64_t) d.heads * d.dv;
   if (k.lists) {
     if (d.apart && !s.read) {
       for (uint32_t t = 0; t < s.n_tok; t++)
         if (!attn_q35::run(s.q + t * qs, k.k, k.v, 1, d.heads, d.kv_heads, d.dk, &sh, 0, k.lists + (uint64_t) t * k.stride,
                            (const uint32_t*) k.counts + t, k.stride, s.gate + (uint64_t) t * gstride, c.part,
-                           s.out + t * os, stream))
+                           s.out + t * os, stream, k.block_table, psh))
           return false;
       return true;
     }
     if (d.dk != Q4X_QK_HEAD_NARROW || d.heads / d.kv_heads > (uint32_t) attn_q4x::kListGqa || d.window || d.slots)
       return false;
     attn_q4x::fa_list_kernel<<<dim3(s.n_tok, d.kv_heads), 32, 0, stream>>>(
-        s.q, (const uint8_t*) k.k, (const uint8_t*) k.v, d.heads, d.kv_heads, k.lists, k.counts, k.stride, s.gate, span,
-        d.scaling, s.out);
+        s.q, (const uint8_t*) k.k, (const uint8_t*) k.v, d.heads, d.kv_heads, k.lists, k.counts, k.stride,
+        k.block_table, psh, s.gate, span, d.scaling, s.out);
     return hipGetLastError() == hipSuccess;
   }
   if (d.apart && !s.read) {
     for (uint32_t t0 = 0; t0 < s.n_tok; t0 += Q35_ATTN_DECODE_MAX) {
       const uint32_t m = s.n_tok - t0 < Q35_ATTN_DECODE_MAX ? s.n_tok - t0 : Q35_ATTN_DECODE_MAX;
       if (!attn_q35::run(s.q + t0 * qs, k.k, k.v, m, d.heads, d.kv_heads, d.dk, &sh, s.pos0 + t0, nullptr, nullptr, 0,
-                         s.gate + (uint64_t) t0 * gstride, c.part, s.out + t0 * os, stream))
+                         s.gate + (uint64_t) t0 * gstride, c.part, s.out + t0 * os, stream, k.block_table, psh))
         return false;
     }
     return true;
@@ -328,10 +356,11 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const Q4xX16 side = {s.x16, s.overflow, d.heads * d.dv, s.x16_row0};
   return d.dk == Q4X_HEAD_DIM
              ? attn_q4x::attn<Q4X_HEAD_DIM>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, s.gate,
-                                            k.sel ? &pick : nullptr, sh, c.part, s.out, s.x16 ? &side : nullptr, stream)
+                                            k.sel ? &pick : nullptr, sh, c.part, s.out, s.x16 ? &side : nullptr, stream,
+                                            k.block_table, psh)
              : attn_q4x::attn<Q4X_QK_HEAD_NARROW>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, s.gate,
                                                   k.sel ? &pick : nullptr, sh, c.part, s.out, s.x16 ? &side : nullptr,
-                                                  stream);
+                                                  stream, k.block_table, psh);
 }
 
 }  // namespace
@@ -391,6 +420,9 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
                     : d->sink != ATTN_SINK_TOKEN ? "sink: a (token, head)'s logit alone (B2: Inkling's)"
                     : d->gate == ATTN_GATE_HEAD ? "gate: a value's or none (B2: Inkling's)"
                     : d->block != ATTN_BLOCK_TOKENS ? "block: not a block made"
+                    : d->page_size && (!pow2(d->page_size) || d->page_size < ATTN_UNIT)
+                          ? "page_size: a power of two, at least ATTN_UNIT"
+                    : d->page_size && d->slots ? "page_size: not with a ring's slots"
                     : !d->max_tokens ? "max_tokens: 0"
                     : !d->max_keys ? "max_keys: 0"
                     : !scratch || scratch_bytes < attn_core_scratch(d) ? "max_keys: past the scratch given"
@@ -412,16 +444,20 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   const AttnKeys& k = s.keys;
   if (d.block == ATTN_BLOCK_DRAFT)
     return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
-           !s.x16 && s.pos0 <= (uint32_t) INT32_MAX;
+           !s.x16 && s.pos0 <= (uint32_t) INT32_MAX && (k.block_table != nullptr) == (d.page_size != 0);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d))
     return s.pos && s.sink && k.k == k.v && !k.lists && (k.sel != nullptr) == (d.ratio != 0) &&
            (!k.sel || (k.npick && k.stride && (uint64_t) k.stride * d.ratio <= d.max_keys)) && !s.x16 && s.n_tok &&
-           s.n_tok <= d.max_tokens;
-  if (d.block == ATTN_BLOCK_HEADS && is_latent(d))
+           s.n_tok <= d.max_tokens && (k.block_table != nullptr) == (d.page_size != 0);
+  if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) {
+    const bool need_bt = d.page_size != 0 && k.rows != nullptr && !k.rows_wide;
     return s.pos && s.sink && k.k == k.v && !k.lists && s.n_tok && s.n_tok <= d.max_tokens && k.floor >= 0 && !s.x16 &&
-           (!k.rows || (k.sel && k.npick && k.stride >= d.max_sel && d.max_sel)) && (k.rows || !k.sel);
+           (!k.rows || (k.sel && k.npick && k.stride >= d.max_sel && d.max_sel)) && (k.rows || !k.sel) &&
+           (k.block_table != nullptr) == need_bt;
+  }
   if (d.block == ATTN_BLOCK_HEADS) {
     if (!s.n_tok || s.n_tok > d.max_tokens || k.key0 || k.n_keys > d.max_keys || !s.gate ||
+        (k.block_table != nullptr) != (d.page_size != 0) ||
         (!k.lists && !d.slots && s.pos0 + s.n_tok > k.n_keys) || (k.lists && (!k.counts || !k.stride || k.sel)) ||
         (k.sel != nullptr) != (k.npick != nullptr) || (k.sel && (!d.ratio || !k.stride)) || (s.x16 && !s.overflow) ||
         (s.x16 && (k.lists || (d.apart && !s.read))))
@@ -434,7 +470,8 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   }
   if (!s.rel || !s.rel_proj || !s.sink) return false;
   if (!s.n_tok || s.n_tok > d.max_tokens || k.n_keys > d.max_keys || s.n_tok > k.n_keys || k.key0 % ATTN_TILE ||
-      k.lists || k.sel || k.npick || (s.x16_row0 && !s.x16) || s.pos0 != k.key0 + k.n_keys - s.n_tok)
+      (k.block_table != nullptr) != (d.page_size != 0) || k.lists || k.sel || k.npick || (s.x16_row0 && !s.x16) ||
+      s.pos0 != k.key0 + k.n_keys - s.n_tok)
     return false;
   if (s.x16 && (s.n_tok > (uint32_t) kFaTile || !s.overflow)) return false;
   return true;

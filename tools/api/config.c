@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "osmos/mem/kv_pool.h"
 #include "osmos/run/engine.h" /* (OSMOS_MAX_LANES: osmos-serve's lanes at most) */
 #include "config.h"
 #include "osmos/err.h"
@@ -163,6 +164,15 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
   if (!strcmp(k, "rope_stages")) /* (its form osmos-serve's to refuse: lfm3_stages_parse) */
     return v->type == JSON_STRING && v->s[0] ? str(v, c->rope_stages, sizeof c->rope_stages, k, err)
                                              : fail(err, "a string, from:factor,...", k);
+  if (!strcmp(k, "kv_gb"))
+    return num(v, &c->kv_gb, k, err) && (c->kv_gb <= 1e6 || fail(err, "a positive number of GiB", k));
+  if (!strcmp(k, "kv_tokens"))
+  {
+    if (v->type != JSON_INT || !num(v, &x, k, err) || x < KV_PAGE_TOKENS || x > UINT32_MAX)
+      return fail(err, "an integer from 512 (one KV page) to 4294967295", k);
+    c->kv_tokens = (unsigned)x;
+    return true;
+  }
   if (!strcmp(k, "max_context") || !strcmp(k, "parallel") || !strcmp(k, "max_tokens"))
   {
     if (v->type != JSON_INT || !num(v, &x, k, err) || x > 1e7)
@@ -199,6 +209,8 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return fail(err, "pack, model and max_context are needed", NULL);
   if (ok && c->npu_share > 0 && !c->npu[0])
     return fail(err, "is nothing without npu (its kernels' directory)", "npu_share");
+  if (ok && c->kv_tokens && c->kv_gb > 0)
+    return fail(err, "cannot both be set with kv_gb", "kv_tokens");
   return ok;
 }
 
@@ -277,6 +289,16 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
   {
     snprintf(c->num[5], sizeof c->num[5], "%g", c->fill_gib);
     argv[n++] = "--fill", argv[n++] = c->num[5];
+  }
+  if (c->kv_tokens)
+  {
+    snprintf(c->num[12], sizeof c->num[12], "%u", c->kv_tokens);
+    argv[n++] = "--kv-tokens", argv[n++] = c->num[12];
+  }
+  else if (c->kv_gb > 0)
+  {
+    snprintf(c->num[12], sizeof c->num[12], "%g", c->kv_gb);
+    argv[n++] = "--kv-gb", argv[n++] = c->num[12];
   }
   argv[n] = NULL;
   (void)err;

@@ -211,8 +211,8 @@ void conv_set_aside(Conv *c, const Server *sv)
   if (!sv->slots || !c->held.n)
     return;
   const uint64_t ev0 = slots_evictions(sv->slots);
-  /* if the family's mark IS a full state (DS4/Hy4) and prompt point is valid, save directly from host RAM without
-     uploading the prompt state back to GPU and downloading it again */
+  /* a family without a mark of its own (its mark a full state: none since 0.22.0, every family's mark lightweight)
+     with a prompt point: saved straight from host RAM, never uploaded to the GPU and downloaded again */
   if (oseq_mark_is_state(c->s) && c->prompt.n && c->prompt.buf && c->held.n >= c->prompt.n)
   {
     if (!slots_keeps(sv->slots, c->prompt.n))

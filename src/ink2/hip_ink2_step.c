@@ -183,7 +183,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     const Ink2PrepShared psh = {H, KV, D, R, taps, d->q_clip, d->rel_clip, d->k_conv, d->v_conv,
                                 g->q_clip, g->rel_clip, g->k_clip, g->rms_eps, conv_res,
                                 full ? dyn_scale : conv_scale, full ? g->log_alpha : 0.0f, (float)g->log_floor,
-                                full, f->v8};
+                                full, f->v8, full ? KV_PAGE_TOKENS : 0u};
     for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX) /* each sequence's conv tails, keys, prep */
     {
       const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
@@ -194,38 +194,42 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
         const uint32_t r = r0 + i;
         Ink2Seq *s = seqs[r];
         const uint32_t nr = lens[r], a = at[r], pos = (uint32_t)s->pos;
-        /* the keys: a full layer's every row to its position, a sliding layer's window (its last window - 1 and these) */
-        Ink2Tail *tk = &s->kw[slot], *tv = &s->vw[slot];
+        /* the keys: a full layer's paged pool (every row to pos + nr), a sliding layer's O(1) window tail */
+        Ink2Tail *ck = &s->conv[slot][INK2_CONV_K], *cv = &s->conv[slot][INK2_CONV_V];
+        const float *hk = ink2_tail_last(ck, taps - 1), *hv = ink2_tail_last(cv, taps - 1);
+        float *keep_k = ink2_tail_claim(ck, nr), *keep_v = ink2_tail_claim(cv, nr);
         uint32_t n_keys = pos + nr;
+        void *store_k, *store_v;
+        const void *keys, *vals;
+        const int32_t *bt = full ? s->kv.d_pages : NULL;
         if (full)
-          tk->held = tv->held = pos; /* the rows to its position, then these */
+        {
+          store_k = f->k_pool[slot], store_v = f->v_pool[slot];
+          keys = f->k_pool[slot], vals = f->v_pool[slot];
+        }
         else
         {
+          Ink2Tail *tk = &s->kw[slot], *tv = &s->vw[slot];
           GPU(ink2_tail_room(tk, nr) && ink2_tail_room(tv, nr));
           /* the window's keys from a position a multiple of ATTN_TILE: a query's tiles the same in every step */
           const uint32_t want = tk->held < (uint32_t)g->window - 1 ? tk->held : (uint32_t)g->window - 1;
           n_keys = want + (pos - want) % ATTN_TILE + nr;
+          store_k = ink2_tail_claim(tk, nr), store_v = ink2_tail_claim(tv, nr);
+          if (!store_k || !store_v)
+            return osmos_fail(err, "a layer's keys past its cache's room");
+          keys = ink2_tail_last(tk, n_keys), vals = ink2_tail_last(tv, n_keys);
         }
-        /* the convs, clips, v's norm and the caches' rows in one launch (ink2_attn_prep_runs); a conv tail past its room
-           takes its rows after (ink2_tail_put) */
-        Ink2Tail *ck = &s->conv[slot][INK2_CONV_K], *cv = &s->conv[slot][INK2_CONV_V];
-        const float *hk = ink2_tail_last(ck, taps - 1), *hv = ink2_tail_last(cv, taps - 1);
-        float *keep_k = ink2_tail_claim(ck, nr), *keep_v = ink2_tail_claim(cv, nr);
-        void *store_k = ink2_tail_claim(tk, nr), *store_v = ink2_tail_claim(tv, nr);
-        if (!store_k || !store_v)
-          return osmos_fail(err, "a layer's keys past its cache's room");
         float *kr = f->k + (uint64_t)a * KV * D, *vr = f->v + (uint64_t)a * KV * D;
         const uint64_t dyn_at = (uint64_t)a * KV * taps;
         cks[i] = ck, cvs[i] = cv;
         pruns[i] = (Ink2PrepRun){nr, pos, f->q + (uint64_t)a * H * D, f->rel + (uint64_t)a * H * R,
                                  kr, dyn_k ? dyn_k + dyn_at : NULL, hk, vr, dyn_v ? dyn_v + dyn_at : NULL, hv,
                                  f->kc + (uint64_t)a * KV * D, keep_k, f->vc + (uint64_t)a * KV * D, keep_v,
-                                 store_k, store_v};
-        const void *keys = full ? tk->d : ink2_tail_last(tk, n_keys), *vals = full ? tv->d : ink2_tail_last(tv, n_keys);
+                                 store_k, store_v, bt};
         /* key 0's position: a full layer's 0, a window's its first's (a tile's start); a decode's units split */
         const uint32_t pos0 = full ? 0 : pos + nr - n_keys;
         steps[r] = (AttnStep){f->q + (uint64_t)a * H * D, nr, pos, NULL,
-                              {keys, vals, pos0, n_keys, NULL, NULL, NULL, NULL, 0, NULL, 0, false, false, NULL, NULL},
+                              {.k = keys, .v = vals, .key0 = pos0, .n_keys = n_keys, .block_table = bt},
                               f->rel + (uint64_t)a * H * R, d->rel_proj, f->sink + (uint64_t)a * H,
                               f->gate + (uint64_t)a * H * D, f->att + (uint64_t)a * H * D, att16 ? f->x16 : NULL,
                               att16 ? f->overflow : NULL, att16 ? a : 0, false};
@@ -396,6 +400,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > INK2_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or a step's runs not 1 .. INK2_MAX_RUNS");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   uint64_t total = 0, kept = 0;
@@ -422,6 +427,14 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   for (uint64_t i = 0; i < total; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  {
+    KvSeqPages *qpages[INK2_MAX_RUNS];
+    uint64_t need_tok[INK2_MAX_RUNS];
+    for (uint32_t i = 0; i < runs; i++)
+      qpages[i] = &seqs[i]->kv, need_tok[i] = (uint64_t)seqs[i]->pos + lens[i];
+    if (!kv_pool_reserve_gpu(f->kv_pool, qpages, need_tok, runs, f->st, &f->kv_full, err))
+      return false; /* non-breaking refusal: sequences remain untouched and healthy */
+  }
   f->n = 0;
   for (uint32_t r = 0; r < f->max_tokens; r++) /* (no row kept until the step keeps it) */
     f->slot[r] = -1;
@@ -442,7 +455,10 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   if (!ok)
   {
     for (uint32_t i = 0; i < runs; i++)
+    {
+      kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint32_t)seqs[i]->pos);
       ink2_seq_fail(seqs[i]);
+    }
     return false;
   }
   f->n = (uint32_t)total;

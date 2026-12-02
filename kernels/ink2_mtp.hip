@@ -71,6 +71,16 @@ __global__ void kv_put_kernel(_Float16* ring, uint32_t ring_rows, const float* x
   ring[(uint64_t) ((uint32_t) (pos0 + (int32_t) t) % ring_rows) * row + c] = (_Float16) x[i];
 }
 
+__global__ void kv_put_paged_kernel(_Float16* pool, const int32_t* block_table, uint32_t page_shift, const float* x,
+                                    uint32_t n, uint32_t row, int32_t pos0) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  if (i >= (uint64_t) n * row) return;
+  const uint32_t t = (uint32_t) (i / row), c = (uint32_t) (i % row);
+  const uint32_t p = (uint32_t) (pos0 + (int32_t) t), pmask = (1u << page_shift) - 1u;
+  const uint64_t prow = ((uint64_t) (uint32_t) block_table[p >> page_shift] << page_shift) + (p & pmask);
+  pool[prow * row + c] = (_Float16) x[i];
+}
+
 // the blocks' parts merged: the greatest (the lowest id among equals) and its probability, 1 / sum exp(x - max)
 constexpr uint32_t kPickBlocks = 80;  // gfx1151's 40 CUs, two blocks each: every CU's bandwidth on the logits
 static_assert(kPickBlocks <= kThreads, "a merge thread a block");
@@ -209,6 +219,16 @@ extern "C" bool ink2_mtp_kv_put(uint16_t* ring, uint32_t ring_rows, const float*
                                 void* stream) {
   if (!ring || !x || !n || !row || !ring_rows) return false;
   kv_put_kernel<<<grid((uint64_t) n * row), kThreads, 0, st(stream)>>>((_Float16*) ring, ring_rows, x, n, row, pos0);
+  return ok();
+}
+
+extern "C" bool ink2_mtp_kv_put_paged(uint16_t* pool, const int32_t* block_table, uint32_t page_size, const float* x,
+                                      uint32_t n, uint32_t row, int32_t pos0, void* stream) {
+  if (!pool || !block_table || !x || !n || !row || !page_size || (page_size & (page_size - 1u)) || pos0 < 0)
+    return false;
+  const uint32_t psh = (uint32_t) __builtin_ctz(page_size);
+  kv_put_paged_kernel<<<grid((uint64_t) n * row), kThreads, 0, st(stream)>>>((_Float16*) pool, block_table, psh, x, n,
+                                                                             row, pos0);
   return ok();
 }
 

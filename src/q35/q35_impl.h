@@ -3,6 +3,7 @@
 #pragma once
 
 #include "osmos/gpu/attn_core.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/gpu/bufs.h"
 #include <stdbool.h>
@@ -53,6 +54,13 @@ struct Q35Forward
   uint32_t *list, *list_n; /* a read and its count (device) */
   float *h_ik, *h_cent;
   int32_t *h_mem;
+  /* shared paged KV + LSA pool across all sequences (attention layers; 1 page == LSA_WINDOW == 512 tokens) */
+  KvPool *kv_pool;
+  uint64_t kv_bytes;
+  bool kv_full;
+  void *kc_pool[Q35_MAX_LAYERS], *vc_pool[Q35_MAX_LAYERS];
+  float *ik_pool[Q35_MAX_LAYERS], *cent_pool[Q35_MAX_LAYERS];
+  int32_t *mem_pool[Q35_MAX_LAYERS];
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made (q35_alloc, the step's want[]) -
                    freed from the record at its destroy */
 };
@@ -61,16 +69,13 @@ struct Q35Seq
 {
   GpuBufs bufs; /* its GPU buffers, recorded as made (its forward's ledger's) */
   Q35Forward *f;
+  KvSeqPages kv; /* physical page table for attention layers' kc/vc + LSA ik/cent/mem */
   int32_t pos;
   uint32_t cur, back;      /* the rings' current slot, and the tokens kept behind it (q35_seq_rollback's reach) */
   uint32_t prompt_end;     /* q35_seq_prompt's: rows before end - 1 not kept */
   bool broken;             /* a failed step's: refused until a load */
   float *conv[Q35_MAX_LAYERS], *ssm[Q35_MAX_LAYERS]; /* a DeltaNet's conv histories and states, Q35_SLOTS each */
-  void *kc[Q35_MAX_LAYERS], *vc[Q35_MAX_LAYERS];      /* an attention's cache, Q8_0 rows (q4x_kv_put) */
-  /* with LSA: an attention layer's keys' index vectors (max_ctx x LSA_DIM), its closed blocks' buckets */
-  float *ik[Q35_MAX_LAYERS], *cent[Q35_MAX_LAYERS];
-  int32_t *mem[Q35_MAX_LAYERS];
-  uint32_t closed[Q35_MAX_LAYERS];
+  uint32_t closed[Q35_MAX_LAYERS];                   /* with LSA: closed blocks per attention layer */
 };
 
 /* a sequence's per-layer bytes: a DeltaNet state slot, a conv history slot, an attention cache row */

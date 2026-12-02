@@ -12,6 +12,8 @@
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
 #include "osmos/mem/host_slots.h"
+#include "osmos/mem/kv_pool.h"
+#include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/gpu/overflow.h"
@@ -87,10 +89,10 @@ struct Ink2Seq
   uint32_t reach, prompt_end;
   bool failed;
   Ink2Tail conv[INK2_MAX_LAYERS][INK2_CONVS]; /* each layer's short convs' inputs */
-  Ink2Tail kw[INK2_MAX_LAYERS], vw[INK2_MAX_LAYERS]; /* a sliding layer's window, f16; a full layer's max_ctx rows, keys Q8, values Q5 */
-  /* the drafter's: each layer's context keys and values (f16 rings of mrows: a local layer's window and a block, a
-     full one's max_ctx), the last seeded position's taps (the Markov head's features), the context seeded mfrom ..
-     mend - 1; the last step's taps' first row and its position */
+  Ink2Tail kw[INK2_MAX_LAYERS], vw[INK2_MAX_LAYERS]; /* sliding layers' O(1) window tails (f16); full slots use f->kv_pool */
+  KvSeqPages kv; /* shared KV pool page table (full target slots + full MTP layers) */
+  /* the drafter's: local layers' O(1) f16 rings (full layers live in f->mk_pool / mv_pool), the last seeded position's
+     taps (the Markov head's features), the context seeded mfrom .. mend - 1; the last step's taps' first row & pos */
   uint16_t *mk[INK2_MTP_MAX_LAYERS], *mv[INK2_MTP_MAX_LAYERS];
   uint32_t mrows[INK2_MTP_MAX_LAYERS];
   float *mlast;
@@ -140,6 +142,11 @@ struct Ink2Forward
   uint32_t maxbank;
   void *tap_arg;
   Ink2MtpDev md;
+  KvPool *kv_pool; /* shared physical KV page pool across all sequences */
+  void *k_pool[INK2_MAX_LAYERS], *v_pool[INK2_MAX_LAYERS]; /* full slots' physical KV slabs; NULL on sliding slots */
+  uint16_t *mk_pool[INK2_MTP_MAX_LAYERS], *mv_pool[INK2_MTP_MAX_LAYERS]; /* full MTP layers' physical f16 slabs */
+  uint64_t kv_bytes; /* total bytes of physical KV pool slabs (counted in fixed_bytes / bufs) */
+  bool kv_full; /* true when the last step or load was refused because the KV pool had too few free pages */
   uint32_t max_ctx, max_tokens, maxb, vocab;
   Ink2Dev L[INK2_MAX_LAYERS];
   void *embed, *output;

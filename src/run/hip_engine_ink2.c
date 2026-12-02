@@ -11,6 +11,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/ink2_ops.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/weights.h"
 #include "osmos/model/gguf.h"
@@ -165,9 +166,30 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     else if (!(e->mtp = ink2_mtp_create(e->mg, m->w, ierr)))
       return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
   }
+  uint32_t kv_tokens = o->kv_tokens;
+  if (o->kv_bytes)
+  {
+    const Ink2Geometry *g = &m->w->geo;
+    const uint64_t kv_r = (uint64_t)KV_PAGE_TOKENS * (uint64_t)g->n_kv_heads *
+                          (INK2_KV8_RECORD + (o->kv_q8 ? INK2_KV8_RECORD : INK2_KV5_RECORD));
+    uint64_t page_b = 0;
+    for (int sl = 0; sl < g->n_slots; sl++)
+      if (!ink2_slot_sliding(g, sl))
+        page_b += kv_r;
+    if (e->mtp)
+    {
+      const uint64_t mb = (uint64_t)KV_PAGE_TOKENS * (uint64_t)e->mtp->n_kv_heads * INK2_MTP_HEAD * sizeof(uint16_t);
+      for (int l = 0; l < e->mtp->n_layers; l++)
+        if (!e->mtp->local[l])
+          page_b += 2 * mb;
+    }
+    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
-  const Ink2Options io = {o->max_ctx, step, 0, e->picks, e->mtp, o->budget,
-                          INK2_LOGIT_ROWS, o->kv_q8, ledger, o->profile, o->no_int8, e->df};
+  const Ink2Options io = {.max_ctx = o->max_ctx, .max_tokens = step, .picks = e->picks, .mtp = e->mtp,
+                          .budget = o->budget, .logit_rows = INK2_LOGIT_ROWS, .values_q8 = o->kv_q8, .ledger = ledger,
+                          .profile = o->profile, .no_int8 = o->no_int8, .dflash = e->df, .kv_tokens = kv_tokens};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
@@ -180,7 +202,10 @@ static uint64_t e_identity(const void *p) { return ink2_identity(((const Eng *)p
 
 static void e_stats(const void *p, OsmosStats *s)
 {
-  s->budget = ink2_forward_bytes(((const Eng *)p)->f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  const Ink2Forward *f = ((const Eng *)p)->f;
+  s->budget = ink2_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
+  s->kv_bytes = ink2_forward_kv_bytes(f), s->kv_pages = ink2_forward_kv_pages(f);
+  s->kv_used = ink2_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence
@@ -303,6 +328,9 @@ static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_
   return ink2_seq_mark_load(s, in, bytes, err);
 }
 
+static bool e_kv_full(const void *p) { return ink2_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return ink2_seq_pages(s); }
+
 const OsmosFamily osmos_ink2 = {
     "inkling2",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE, /* its options (engine_impl.h) */
@@ -314,4 +342,6 @@ const OsmosFamily osmos_ink2 = {
     e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
     e_whole,
     e_round_tokens,
+    e_kv_full,
+    s_pages,
 };

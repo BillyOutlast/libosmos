@@ -160,25 +160,63 @@ static void long_step(const Q4xWeights* w, const std::vector<int32_t>& ids, uint
   CHECK(q4x_batch(f, s, tl.data() + MM_MAX_TOKENS, kLong - MM_MAX_TOKENS, 0, ferr));
   const std::vector<float> rl1 = rows(0, kAround), rl_last = rows(kLong - MM_MAX_TOKENS - 1, 1);
   q4x_seq_destroy(s);
-  // two sequences in one long step
+  // two sequences in one long step (on shuffled non-contiguous physical pages across 6 pages / past QSA 2048!)
+  q4x_forward_kv_shuffle(f, 42);
   Q4xSeq *a = q4x_seq_create(f, ferr), *b = q4x_seq_create(f, ferr);
   Q4xSeq* seqs[] = {a, b};
   const uint32_t lens[] = {kA, kB};
   std::vector<int32_t> both(ta);
   both.insert(both.end(), tb.begin(), tb.end());
   CHECK(a && b && q4x_step(f, seqs, lens, 2, both.data(), 0, ferr));
+  CHECK(q4x_seq_pages(a) == 2 && q4x_seq_pages(b) == 4 && q4x_forward_kv_used(f) == 6);
   CHECK(rows(kA - 1, 1) == ra && rows(kA + bound_b - kAround, 2 * kAround) == rb && rows(kLong - 1, 1) == rb_last);
   CHECK(q4x_seq_position(a) == (int32_t) kA && q4x_seq_position(b) == (int32_t) kB);
   q4x_seq_destroy(a), q4x_seq_destroy(b);
-  // one sequence of the long step's whole
+  CHECK(q4x_forward_kv_used(f) == 0);
+  // one sequence of the long step's whole (shuffled across 6 pages, plus mark_load & rollback page trimming)
+  q4x_forward_kv_shuffle(f, 1337);
   s = q4x_seq_create(f, ferr);
   CHECK(s && q4x_batch(f, s, tl.data(), kLong, 0, ferr));
+  CHECK(q4x_seq_pages(s) == 6 && q4x_forward_kv_used(f) == 6);
   CHECK(rows(MM_MAX_TOKENS - kAround, kAround) == rl0 && rows(MM_MAX_TOKENS, kAround) == rl1 &&
         rows(kLong - 1, 1) == rl_last);
+  // rollback across 512 boundary + mark_load page trim
+  CHECK(q4x_seq_reset_to(s, ferr) && q4x_seq_pages(s) == 0 && q4x_forward_kv_used(f) == 0);
+  CHECK(q4x_batch(f, s, tl.data(), 400, 0, ferr) && q4x_seq_pages(s) == 1);
+  std::vector<uint8_t> mk(q4x_seq_mark_bytes(s));
+  CHECK(q4x_seq_mark_save(s, mk.data(), mk.size(), ferr));
+  CHECK(q4x_batch(f, s, tl.data() + 400, 114, 0, ferr) && q4x_seq_pages(s) == 2 && q4x_forward_kv_used(f) == 2);
+  CHECK(q4x_seq_rollback(s, 4) && q4x_seq_position(s) == 510 && q4x_seq_pages(s) == 1 && q4x_forward_kv_used(f) == 1);
+  CHECK(q4x_batch(f, s, tl.data() + 510, 4, 0, ferr) && q4x_seq_pages(s) == 2);
+  CHECK(q4x_seq_mark_load(s, mk.data(), mk.size(), ferr) && q4x_seq_position(s) == 400 && q4x_seq_pages(s) == 1 &&
+        q4x_forward_kv_used(f) == 1);
   q4x_seq_destroy(s);
+  CHECK(q4x_forward_kv_used(f) == 0);
   q4x_forward_destroy(f);
-  std::printf("  a step of 3,000 (1,000 + 2,000, and one of 3,000): the rows across MM_MAX_TOKENS's bound and each "
-              "one's last the bits of steps within it\n");
+  // Tight 1-page pool (kv_tokens = 512): non-breaking refusal keeps both sequences healthy
+  {
+    Q4xOptions to = {};
+    to.max_ctx = 1024, to.max_tokens = 256, to.stream_ngram = true, to.budget = FIT_BUDGET_NOW, to.kv_tokens = 512;
+    Q4xForward* tf = q4x_forward_create_with(w, nullptr, &to, ferr);
+    CHECK(tf && q4x_forward_kv_pages(tf) == 1 && q4x_forward_kv_used(tf) == 0 && q4x_forward_kv_bytes(tf) > 0);
+    Q4xSeq *ta_s = q4x_seq_create(tf, ferr), *tb_s = q4x_seq_create(tf, ferr);
+    CHECK(ta_s && tb_s);
+    CHECK(q4x_batch(tf, ta_s, tl.data(), 16, 0, ferr) && q4x_seq_pages(ta_s) == 1 && q4x_forward_kv_used(tf) == 1);
+    CHECK(!q4x_batch(tf, tb_s, tl.data(), 4, 0, ferr) && q4x_forward_kv_full(tf));
+    CHECK(q4x_seq_position(tb_s) == 0 && q4x_seq_pages(tb_s) == 0 && q4x_forward_kv_used(tf) == 1);
+    CHECK(q4x_batch(tf, ta_s, tl.data() + 16, 256, 0, ferr) && q4x_batch(tf, ta_s, tl.data() + 272, 228, 0, ferr));
+    CHECK(q4x_seq_position(ta_s) == 500 && !q4x_forward_kv_full(tf));
+    CHECK(!q4x_batch(tf, ta_s, tl.data() + 500, 20, 0, ferr) && q4x_forward_kv_full(tf));
+    CHECK(q4x_seq_position(ta_s) == 500 && q4x_seq_pages(ta_s) == 1);
+    CHECK(q4x_batch(tf, ta_s, tl.data() + 500, 12, 0, ferr) && q4x_seq_position(ta_s) == 512);
+    CHECK(q4x_seq_reset_to(ta_s, ferr) && q4x_forward_kv_used(tf) == 0);
+    CHECK(q4x_batch(tf, tb_s, tl.data(), 4, 0, ferr) && q4x_seq_position(tb_s) == 4 && q4x_seq_pages(tb_s) == 1);
+    q4x_seq_destroy(ta_s), q4x_seq_destroy(tb_s);
+    CHECK(q4x_forward_kv_used(tf) == 0);
+    q4x_forward_destroy(tf);
+  }
+  std::printf("  a step of 3,000 (1,000 + 2,000, and one of 3,000) on shuffled pages, mark/rollback trim & tight-pool "
+              "non-breaking refusal: bit-exact\n");
 }
 
 int main() {

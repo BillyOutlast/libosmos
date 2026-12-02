@@ -219,6 +219,101 @@ static void refusals() {
   (void) hipFree(scratch);
 }
 
+// paged LFM3 & Q35: dense prompt (fa_span_kernel / fa_whole_kernel), decode/verify (attn_q35::decode_kernel),
+// LSA prompt lists (fa_list_kernel), LSA decode read, and multi-seq attn_core_run_many (decode_many_kernel)
+static void paged() {
+  for (const Shape* sh : {&kLfm3, &kQ35}) {
+    const uint64_t row = q4x_kv_row_bytes(sh->KV * sh->D);
+    // 1. dense prompt (read=true) + decode/verify (read=false)
+    {
+      const uint32_t K = 1600, n = 400, pos0 = K - n;
+      Cache c = cache(*sh, K);
+      Step sp = step(*sh, n), sd = step(*sh, 4);
+      PagedCopy pk = make_paged(c.kc, 0, K, row, 512, 61 + sh->D);
+      PagedCopy pv = make_paged(c.vc, 0, K, row, 512, 61 + sh->D);
+      std::string why;
+      AttnKeys kc{};
+      kc.k = c.kc, kc.v = c.vc, kc.n_keys = K;
+      AttnKeys kp{};
+      kp.k = pk.pool, kp.v = pv.pool, kp.n_keys = K, kp.block_table = pk.d_pages;
+      AttnCoreDesc dc = desc(*sh, 0, 0, n, K), dp = dc;
+      dp.page_size = 512;
+      const std::vector<uint8_t> ref_p = core(*sh, dc, sp, kc, pos0, true, &why);
+      const std::vector<uint8_t> got_p = core(*sh, dp, sp, kp, pos0, true, &why);
+      check(!ref_p.empty() && same(ref_p, got_p), std::string(sh->name) + " paged dense prompt == contiguous");
+      AttnCoreDesc ddc = desc(*sh, 0, 0, 16, K), ddp = ddc;
+      ddp.page_size = 512;
+      const std::vector<uint8_t> ref_d = core(*sh, ddc, sd, kc, K - 4, false, &why);
+      const std::vector<uint8_t> got_d = core(*sh, ddp, sd, kp, K - 4, false, &why);
+      check(!ref_d.empty() && same(ref_d, got_d), std::string(sh->name) + " paged decode/verify == contiguous");
+      free_paged(pk), free_paged(pv), free_step(sp), free_step(sd);
+      (void) hipFree(c.kc), (void) hipFree(c.vc);
+    }
+    // 2. LSA lists (prompt list for 128 + decode read + run_many mixed dense & LSA list)
+    {
+      const uint32_t K = 2200, n = 24, stride = 600;
+      Cache c = cache(*sh, K);
+      PagedCopy pk = make_paged(c.kc, 0, K, row, 512, 83 + sh->D);
+      PagedCopy pv = make_paged(c.vc, 0, K, row, 512, 83 + sh->D);
+      std::vector<uint32_t> lst((size_t) n * stride);
+      std::vector<int32_t> cnt(n);
+      for (uint32_t t = 0; t < n; t++) {
+        const uint32_t p = K - n + t, len = 100 + (t * 23) % 450;
+        cnt[t] = (int32_t) len;
+        for (uint32_t i = 0; i < len; i++) lst[(size_t) t * stride + i] = (i * 37 + t * 13) % (p + 1);
+      }
+      uint32_t* dl = dev<uint32_t>(lst.size());
+      int32_t* dc_cnt = dev<int32_t>(n);
+      HIP_OK(hipMemcpy(dl, lst.data(), lst.size() * 4, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dc_cnt, cnt.data(), n * 4, hipMemcpyHostToDevice));
+      AttnKeys kc{}, kp{};
+      kc.k = c.kc, kc.v = c.vc, kc.n_keys = K, kc.lists = dl, kc.counts = dc_cnt, kc.stride = stride;
+      kp = kc, kp.k = pk.pool, kp.v = pv.pool, kp.block_table = pk.d_pages;
+      std::string why;
+      if (sh->D == Q4X_QK_HEAD_NARROW) {
+        Step s = step(*sh, n);
+        AttnCoreDesc d0 = desc(*sh, 0, 0, n, K), d1 = d0;
+        d1.page_size = 512;
+        const std::vector<uint8_t> ref = core(*sh, d0, s, kc, K - n, true, &why);
+        const std::vector<uint8_t> got = core(*sh, d1, s, kp, K - n, true, &why);
+        check(!ref.empty() && same(ref, got), std::string(sh->name) + " paged LSA prompt lists == contiguous");
+        free_step(s);
+      }
+      // decode_many_kernel: 2 steps (one LSA list, one dense decode)
+      {
+        Step s1 = step(*sh, 1), s2 = step(*sh, 2);
+        AttnKeys kc1 = kc, kp1 = kp;
+        kc1.lists = dl + (size_t) (n - 1) * stride, kc1.counts = dc_cnt + (n - 1);
+        kp1.lists = kc1.lists, kp1.counts = kc1.counts;
+        AttnKeys kc2{}, kp2{};
+        kc2.k = c.kc, kc2.v = c.vc, kc2.n_keys = K;
+        kp2.k = pk.pool, kp2.v = pv.pool, kp2.n_keys = K, kp2.block_table = pk.d_pages;
+        AttnCoreDesc d0 = desc(*sh, 0, 0, 16, K), d1 = d0;
+        d1.page_size = 512;
+        const std::vector<uint8_t> ref1 = core(*sh, d0, s1, kc1, K - 1, false, &why);
+        const std::vector<uint8_t> ref2 = core(*sh, d0, s2, kc2, K - 2, false, &why);
+        const uint64_t sb = attn_core_scratch(&d1);
+        void* scratch = dev<uint8_t>(sb);
+        char err[OSMOS_ERR] = "";
+        AttnCore* ac = attn_core_create(&d1, scratch, sb, err);
+        AttnStep steps[2] = {};
+        steps[0].q = s1.q, steps[0].n_tok = 1, steps[0].pos0 = K - 1, steps[0].keys = kp1, steps[0].gate = s1.gate,
+        steps[0].out = s1.out;
+        steps[1].q = s2.q, steps[1].n_tok = 2, steps[1].pos0 = K - 2, steps[1].keys = kp2, steps[1].gate = s2.gate,
+        steps[1].out = s2.out;
+        const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+        check(ok && same(ref1, out_of(*sh, s1)), std::string(sh->name) + " paged run_many LSA read == contiguous");
+        check(ok && same(ref2, out_of(*sh, s2)), std::string(sh->name) + " paged run_many dense decode == contiguous");
+        attn_core_destroy(ac);
+        (void) hipFree(scratch);
+        free_step(s1), free_step(s2);
+      }
+      free_paged(pk), free_paged(pv);
+      (void) hipFree(dl), (void) hipFree(dc_cnt), (void) hipFree(c.kc), (void) hipFree(c.vc);
+    }
+  }
+}
+
 int main() {
   for (const Shape* sh : {&kLfm3, &kQ35}) {
     dense_prompt(*sh);
@@ -227,6 +322,7 @@ int main() {
     lists(*sh);
   }
   refusals();
+  paged();
   std::printf("attn_core apart: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

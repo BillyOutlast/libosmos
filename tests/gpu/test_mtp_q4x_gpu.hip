@@ -117,10 +117,38 @@ static void restored(Osmos* e, const std::vector<int32_t>& ids) {
               "mark gone back to: the bits of the conversation never set aside\n", k);
 }
 
+// 0.22.0: a prompt seeded from its last rows alone (serve seeds a long prompt's last window) drafts the same bits
+// whatever another conversation left in the pool's pages or mixr ring (reused via oseq_reset): the head's unwritten
+// rows and mixr tail below its seed are zeroed, never read as its own
+static void window_seeded(Osmos* e, const std::vector<int32_t>& ids) {
+  char err[OSMOS_ERR] = "";
+  int32_t d[2][OSMOS_MAX_BLOCK];
+  float c[2][OSMOS_MAX_BLOCK];
+  int k[2];
+  OsmosSeq* s = oseq_create(e, err);
+  CHECK(s);
+  for (int run = 0; run < 2; run++) {
+    prompt(e, s, ids, true, run ? 0 : 56, 144);  // pollutes both the shared KV page and s->mixr
+    CHECK(oseq_reset(s, err));
+    std::vector<OsmosSeq*> ss(kPrompt, s);
+    int32_t y;
+    CHECK(osmos_batch(e, ss.data(), ids.data(), kPrompt, err) && oseq_seed(s, kPrompt - 50, kPrompt, err) &&
+          osmos_greedy(e, kPrompt - 1, 1, &y, err));
+    k[run] = oseq_draft(s, y, 0.0f, 0.0f, d[run], c[run], err);
+    CHECK(k[run] > 0);
+    CHECK(oseq_reset(s, err));
+  }
+  oseq_destroy(s);
+  CHECK(k[0] == k[1] && !std::memcmp(d[0], d[1], k[0] * 4) && !std::memcmp(c[0], c[1], k[0] * 4));
+  std::printf("  the head's %d drafts after a seed of the prompt's last 50 rows (reused seq): the same bits whatever "
+              "another conversation left on its page or mixr\n", k[0]);
+}
+
 // greedy decode plain, then drafted the server's way, on an engine with the drafter at path: the same tokens
 static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path, const char* name) {
   char err[OSMOS_ERR] = "";
-  const OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
+  OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
+  o.kv_tokens = 2048;  // drafted_together holds 3 live sequences (up to 4 pages with near_the_end)
   Osmos* e = osmos_create(m, &o, err);
   if (!e) std::fprintf(stderr, "  %s\n", err);
   CHECK(e);
@@ -168,7 +196,7 @@ static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::s
               (double) (kGen - 1) / rounds);
   CHECK(accepted > 0);
   oseq_destroy(s);
-  if (!std::strcmp(name, "the MTP head")) restored(e, ids);
+  if (!std::strcmp(name, "the MTP head")) restored(e, ids), window_seeded(e, ids);
   drafted_together(e, ids, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, false);
   drafted_together(e, ids, 0.0f, 0.0f, true);  // the first's drafts cut at the context's end, the others' whole
   osmos_destroy(e);

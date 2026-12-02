@@ -151,7 +151,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false};
+                            false, 0, NULL, NULL, 0, NULL, false, 0};
   return forward_create_with(w, &o, err);
 }
 
@@ -165,6 +165,12 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return osmos_fail(err, "no weights, or layers, a context or a step it cannot run"), NULL;
   if (w->n_files > FWD_MAX_FILES)
     return osmos_fail(err, "more files than this build maps"), NULL;
+  for (int l = 0; l < n_layers; l++)
+  {
+    const int r = w->geo.compress[l];
+    if (r && (r < 1 || r > OPS_MAX_RATIO || (r & (r - 1)) != 0 || KV_PAGE_TOKENS % r != 0))
+      return osmos_fail(err, "ds4: compress ratio must be a power of two dividing KV_PAGE_TOKENS"), NULL;
+  }
   Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
@@ -232,16 +238,47 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (ok && !(freqs(f) && scratch(f)))
     ok = osmos_fail(err, "a GPU allocation refused");
   if (ok)
-  { /* the attention: a token's window over the ring, then its selected compressed rows (ix_topk at most) */
+  { /* the attention cores: [0] window-only, [r] paged compressed KV (page_size = KV_PAGE_TOKENS / r) borrowing b.att */
     const Geometry *g = f->g;
-    const AttnCoreDesc d = {.heads = g->n_heads, .kv_heads = 1, .dk = g->head_dim, .dv = g->head_dim,
-                            .k_rows = ATTN_ROWS_FP8, .v_rows = ATTN_ROWS_FP8, .s_rows = ATTN_ROWS_FP4,
-                            .max_sel = (uint32_t)g->ix_topk, .window = (uint32_t)g->window, .slots = f->slots,
-                            .scaling = (float)pow(g->head_dim, -0.5), .term = ATTN_TERM_NONE, .sink = ATTN_SINK_HEAD,
-                            .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_HEADS, .max_tokens = (uint32_t)f->step,
-                            .max_keys = (uint32_t)g->window + (uint32_t)g->ix_topk};
-    ok = (f->latent = attn_core_create(&d, f->b.att, OPS_ATTN_SCRATCH(f->step, g->n_heads, (uint64_t)g->window + g->ix_topk) * sizeof(float),
-                                       err)) != NULL;
+    const uint64_t sb = OPS_ATTN_SCRATCH(f->step, g->n_heads, (uint64_t)g->window + g->ix_topk) * sizeof(float);
+    bool want_r[OPS_MAX_RATIO + 1] = {true};
+    for (int l = 0; l < n_layers; l++)
+      if (g->compress[l])
+        want_r[g->compress[l]] = true;
+    for (uint32_t r = 0; ok && r <= OPS_MAX_RATIO; r++)
+    {
+      if (!want_r[r])
+        continue;
+      const AttnCoreDesc d = {.heads = g->n_heads, .kv_heads = 1, .dk = g->head_dim, .dv = g->head_dim,
+                              .k_rows = ATTN_ROWS_FP8, .v_rows = ATTN_ROWS_FP8, .s_rows = ATTN_ROWS_FP4,
+                              .max_sel = (uint32_t)g->ix_topk, .window = (uint32_t)g->window, .slots = f->slots,
+                              .scaling = (float)pow(g->head_dim, -0.5), .term = ATTN_TERM_NONE, .sink = ATTN_SINK_HEAD,
+                              .gate = ATTN_GATE_NONE, .block = ATTN_BLOCK_HEADS, .max_tokens = (uint32_t)f->step,
+                              .max_keys = (uint32_t)g->window + (uint32_t)g->ix_topk,
+                              .page_size = r ? KV_PAGE_TOKENS / r : 0u};
+      ok = (f->latent[r] = attn_core_create(&d, f->b.att, sb, err)) != NULL;
+    }
+  }
+  if (ok)
+  { /* shared paged KV + indexer pool for KV sources, allocated before fwd_experts so built(f) accounts for it */
+    const Geometry *g = f->g;
+    f->kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
+    f->kv_pages = kv_pages_for(f->kv_tokens, KV_PAGE_TOKENS);
+    f->kv_pool = kv_pool_create(f->kv_pages, KV_PAGE_TOKENS, err);
+    ok = f->kv_pool != NULL;
+    for (int l = 0; ok && l < n_layers; l++)
+    {
+      if (!g->kv_source[l])
+        continue;
+      const uint64_t rows = (uint64_t)f->kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->compress[l]);
+      const uint64_t ckb = rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)g->head_dim);
+      const uint64_t ikb = g->ix_source[l] ? rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim) : 0;
+      ok = (fwd_alloc(&f->bufs, &f->ckv_pool[l], ckb) &&
+            (!ikb || fwd_alloc(&f->bufs, &f->ik_pool[l], ikb))) ||
+           osmos_fail(err, "GPU memory refused (the shared KV pool)");
+      if (ok)
+        f->kv_bytes += ckb + ikb;
+    }
   }
   /* made whole (ForwardOptions'): the lane and the drafter, then the experts in what the whole build's budget leaves
      past them, then the NPU (it maps the experts' host slots) */
@@ -291,7 +328,9 @@ void forward_destroy(Forward *f)
   }
   (void)hipDeviceSynchronize(); /* a failed step's kernels done: what is freed or unlocked, the GPU is past */
   fwd_drafter_destroy(f->drafter); /* first: it borrows the forward (its taps, its head) */
-  attn_core_destroy(f->latent);
+  for (int r = 0; r <= OPS_MAX_RATIO; r++)
+    attn_core_destroy(f->latent[r]);
+  kv_pool_destroy(f->kv_pool);
   membrane_destroy(f->mem);
   fwd_npu_destroy(f); /* before host_slots_destroy: NPU holds registered host/GPU buffers */
   host_slots_destroy(f->hs), host_slots_destroy(f->hs_stream); /* after the membrane: no unit still in them */
@@ -344,6 +383,15 @@ void forward_probe(Forward *f, forward_probe_fn fn, void *arg)
 
 const float *forward_stream(const Forward *f) { return f->b.h; }
 bool forward_whole(const Forward *f) { return f && f->mem && membrane_whole(f->mem); }
+uint64_t forward_kv_bytes(const Forward *f) { return f ? f->kv_bytes : 0; }
+uint32_t forward_kv_pages(const Forward *f) { return f ? f->kv_pages : 0; }
+uint32_t forward_kv_used(const Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
+bool forward_kv_full(const Forward *f) { return f && f->kv_full; }
+void forward_kv_shuffle(Forward *f, uint64_t seed)
+{
+  if (f && f->kv_pool)
+    kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
+}
 const uint64_t *forward_picks(const Forward *f) { return f->picks; }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {

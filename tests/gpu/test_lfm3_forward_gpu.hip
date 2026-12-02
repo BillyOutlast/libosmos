@@ -94,11 +94,13 @@ int main() {
   const uint32_t T = (uint32_t) fid.size(), V = (uint32_t) w->geo.n_vocab, last = 64 < T ? 64 : T;
   std::vector<int32_t> ids(T);
   for (uint32_t t = 0; t < T; t++) ids[t] = (int32_t) fid[t];
-  const Lfm3Options o = {T, T, last, LFM3_HEAD_FILE, nullptr, 0, nullptr, 0, 0, 0};  // the reference's head: the file's BF16
+  Lfm3Options o = {T, T, last, LFM3_HEAD_FILE, nullptr, 0, nullptr, 0, 0, 0};  // the reference's head: the file's BF16
+  o.kv_tokens = (T < 512 ? 512 : T) * 4;
   osmos_clear(err);
   Lfm3Forward* f = lfm3_forward_create(w, &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f);
+  lfm3_forward_kv_shuffle(f, 0x1f30220ULL);
   std::printf("[test_lfm3_forward_gpu] %u ids, %d layers; the last %u rows' logits\n", T, w->geo.n_layers, last);
 
   Taps taps;
@@ -258,6 +260,49 @@ int main() {
     for (Lfm3Seq* q : {a1, b1, a2, b2, c}) lfm3_seq_destroy(q);
   }
 
+  // lightweight mark (crossing a 512-token page boundary: trims tail page back, bit-exact on replay)
+  if (T >= 520) {
+    osmos_clear(err);
+    Lfm3Seq* mk = lfm3_seq_create(f, err);
+    CHECK(mk && lfm3_step(f, mk, ids.data(), 510, 1, err) && lfm3_seq_pages(mk) == 1);
+    const uint64_t mb = lfm3_seq_mark_bytes(mk);
+    CHECK(mb > 0 && mb < lfm3_seq_state_bytes(mk));
+    std::vector<uint8_t> mark(mb);
+    osmos_clear(err);
+    CHECK(lfm3_seq_mark_save(mk, mark.data(), mark.size(), err));
+    osmos_clear(err);
+    CHECK(lfm3_step(f, mk, ids.data() + 510, 10, 10, err) && lfm3_seq_pages(mk) == 2);
+    const std::vector<float> ref10(lfm3_logits(f), lfm3_logits(f) + (size_t) 10 * V);
+    osmos_clear(err);
+    CHECK(lfm3_seq_mark_load(mk, mark.data(), mark.size(), err) && lfm3_seq_position(mk) == 510 && lfm3_seq_pages(mk) == 1);
+    osmos_clear(err);
+    CHECK(lfm3_step(f, mk, ids.data() + 510, 10, 10, err) && lfm3_seq_pages(mk) == 2);
+    CHECK(std::memcmp(lfm3_logits(f), ref10.data(), ref10.size() * 4) == 0);
+    std::printf("  lightweight mark (%.1f MB): trims tail page across 512, next 10 tokens bit-exact\n", mb / 1e6);
+    lfm3_seq_destroy(mk);
+  }
+
+  // tight 1-page pool: non-breaking refusal when full, sequence remains healthy within page 0
+  if (T >= 600) {
+    Lfm3Options ot = {T, T, 4, LFM3_HEAD_FILE, nullptr, 0, nullptr, 0, 0, 0};
+    ot.kv_tokens = 512;
+    osmos_clear(err);
+    Lfm3Forward* ft = lfm3_forward_create(w, &ot, err);
+    CHECK(ft && lfm3_forward_kv_pages(ft) == 1 && lfm3_forward_kv_used(ft) == 0);
+    osmos_clear(err);
+    Lfm3Seq* st = lfm3_seq_create(ft, err);
+    CHECK(st && lfm3_step(ft, st, ids.data(), 400, 1, err) && lfm3_seq_pages(st) == 1 && lfm3_forward_kv_used(ft) == 1);
+    osmos_clear(err);
+    CHECK(!lfm3_step(ft, st, ids.data() + 400, 200, 1, err) && lfm3_forward_kv_full(ft) && lfm3_seq_position(st) == 400);
+    // sequence stays healthy and can still advance within page 0
+    osmos_clear(err);
+    CHECK(lfm3_step(ft, st, ids.data() + 400, 100, 1, err) && !lfm3_forward_kv_full(ft) && lfm3_seq_position(st) == 500);
+    lfm3_seq_destroy(st);
+    CHECK(lfm3_forward_kv_used(ft) == 0);
+    lfm3_forward_destroy(ft);
+    std::printf("  tight 1-page pool: non-breaking refusal on page 2, sequence stays healthy inside page 1\n");
+  }
+
   // the sliding layers' rings wrapping: another forward, steps of 300 (its rings 256 + 300 + LFM3_MAX_BACK rows) -
   // the prompt in its steps the one step's last rows, bit for bit
   {
@@ -315,10 +360,12 @@ int main() {
     FILE* mf = std::fopen(maps.c_str(), "rb");
     if (T == 2048 && mf) {
       std::fclose(mf);
-      const Lfm3Options os = {T, T, last, LFM3_HEAD_FILE, maps.c_str(), 0, nullptr, 0, 0, 1024};
+      Lfm3Options os = {T, T, last, LFM3_HEAD_FILE, maps.c_str(), 0, nullptr, 0, 0, 1024};
+      os.kv_tokens = 2 * T + 1024;
       osmos_clear(err);
       Lfm3Forward* fs = lfm3_forward_create(w, &os, err);
       CHECK(fs);
+      lfm3_forward_kv_shuffle(fs, 0x5a1a220ULL);
       osmos_clear(err);
       Lfm3Seq *one = lfm3_seq_create(fs, err), *three = lfm3_seq_create(fs, err);
       osmos_clear(err);
@@ -342,7 +389,31 @@ int main() {
       CHECK(std::memcmp(lfm3_logits(fs), sp.data() + (size_t) (last - tail) * V, (size_t) tail * V * 4) == 0);
       std::printf("  sparse, in read steps of %u, %u and %u: the last %u rows the one step's, bit for bit\n", a, b, c,
                   tail);
-      lfm3_seq_destroy(one), lfm3_seq_destroy(three), lfm3_forward_destroy(fs);
+      lfm3_seq_destroy(one), lfm3_seq_destroy(three);
+      // mark across LSA block close (0 -> 1 at 512): joins closer, un-closes block, trims pages (2 -> 1), continuation bit-exact
+      {
+        osmos_clear(err);
+        Lfm3Seq* sm = lfm3_seq_create(fs, err);
+        CHECK(sm && lfm3_step(fs, sm, ids.data(), 500, 1, err) && lfm3_seq_pages(sm) == 1);
+        std::vector<uint8_t> mk(lfm3_seq_mark_bytes(sm));
+        osmos_clear(err);
+        CHECK(lfm3_seq_mark_save(sm, mk.data(), mk.size(), err));
+        osmos_clear(err);
+        // step 20 different tokens across the 512 LSA block boundary so block 0 closes with different keys
+        std::vector<int32_t> detour(20);
+        for (uint32_t i = 0; i < 20; i++) detour[i] = (ids[500 + i] + 17) % (int32_t) w->geo.n_vocab;
+        CHECK(lfm3_step(fs, sm, detour.data(), 20, 1, err) && lfm3_seq_pages(sm) == 2);
+        osmos_clear(err);
+        CHECK(lfm3_seq_mark_load(sm, mk.data(), mk.size(), err) && lfm3_seq_position(sm) == 500 &&
+              lfm3_seq_pages(sm) == 1);
+        osmos_clear(err);
+        CHECK(lfm3_step(fs, sm, ids.data() + 500, T - 500, tail, err));
+        CHECK(std::memcmp(lfm3_logits(fs), sp.data() + (size_t) (last - tail) * V, (size_t) tail * V * 4) == 0);
+        std::printf("  sparse mark across LSA block close (500 -> 520 detour -> 500 -> %u): pages 2 -> 1, bit-exact\n",
+                    T);
+        lfm3_seq_destroy(sm);
+      }
+      lfm3_forward_destroy(fs);
     } else {
       if (mf) std::fclose(mf);
       std::printf("  the sparse read skipped: no %s (or not the 2,048-id fixture)\n", maps.c_str());
@@ -360,10 +431,12 @@ int main() {
     if (T == 2048 && load(yarn_path.c_str())) {
       const std::vector<float> yref = A("logits");
       const Lfm3Stage two_stages[] = {{0, 1}, {1024, 2}};  // native, then x2 past 1,024
-      const Lfm3Options oy = {T, 4 * 1024, last, LFM3_HEAD_FILE, nullptr, 1024, two_stages, 2, 0, 0};
+      Lfm3Options oy = {T, 4 * 1024, last, LFM3_HEAD_FILE, nullptr, 1024, two_stages, 2, 0, 0};
+      oy.kv_tokens = 2 * T + 512;
       osmos_clear(err);
       Lfm3Forward* fy = lfm3_forward_create(w, &oy, err);
       CHECK(fy);
+      lfm3_forward_kv_shuffle(fy, 0x7a90220ULL);
       osmos_clear(err);
       Lfm3Seq *one = lfm3_seq_create(fy, err), *two = lfm3_seq_create(fy, err);
       osmos_clear(err);
@@ -382,8 +455,14 @@ int main() {
       const uint32_t a = 1020, b = 8;  // under the base (plain rope), a step across it (the cache turned), the rest
       osmos_clear(err);
       CHECK(lfm3_step(fy, two, ids.data(), a, 1, err) && lfm3_seq_stage(two) == 0);
+      std::vector<uint8_t> pre_turn_mark(lfm3_seq_mark_bytes(two));
+      osmos_clear(err);
+      CHECK(lfm3_seq_mark_save(two, pre_turn_mark.data(), pre_turn_mark.size(), err));
       osmos_clear(err);
       CHECK(lfm3_step(fy, two, ids.data() + a, b, 1, err) && lfm3_seq_stage(two) == 1);
+      // a mark taken before kv_turn refused after crossing into stage 1
+      osmos_clear(err);
+      CHECK(!lfm3_seq_mark_load(two, pre_turn_mark.data(), pre_turn_mark.size(), err));
       // never back to the stage's from or below (0.11.2: the crossing step's own tokens were within reach - 1,020 in
       // stage 1, where a sequence fed the same tokens is stage 0's): its reach to 1,025
       CHECK(lfm3_seq_reach(two) == a + b - 1024 - 1 && !lfm3_seq_rollback(two, a + b - 1024));
@@ -427,10 +506,12 @@ int main() {
       // 0 or past 64 refused
       {
         const Lfm3Stage three[] = {{0, 1}, {1500, 2}, {1900, 4}};
-        const Lfm3Options o3 = {T, T, last, LFM3_HEAD_FILE, nullptr, 1024, three, 3, 0, 0};
+        Lfm3Options o3 = {T, T, last, LFM3_HEAD_FILE, nullptr, 1024, three, 3, 0, 0};
+        o3.kv_tokens = 3 * T;
         osmos_clear(err);
         Lfm3Forward* f3 = lfm3_forward_create(w, &o3, err);
         CHECK(f3);
+        lfm3_forward_kv_shuffle(f3, 0x3330220ULL);
         osmos_clear(err);
         Lfm3Seq *a3 = lfm3_seq_create(f3, err), *b3 = lfm3_seq_create(f3, err);
         osmos_clear(err);

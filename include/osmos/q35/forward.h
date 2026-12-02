@@ -66,9 +66,15 @@ typedef struct Q35Options
   uint32_t max_tokens, max_ctx, logit_rows;
   struct OsmosLedger *ledger; /* every allocation of the forward and its sequences counted in it; borrowed, outlives
                                  the forward; NULL counts nothing */
+  uint32_t kv_tokens;         /* shared attention KV+LSA pool capacity in tokens (0: max_ctx) */
 } Q35Options;
 Q35Forward *q35_forward_create_with(const Q35Weights *w, const Q35Options *o, char err[OSMOS_ERR]);
 void q35_forward_destroy(Q35Forward *f);
+uint64_t q35_forward_kv_bytes(const Q35Forward *f);
+uint32_t q35_forward_kv_pages(const Q35Forward *f);
+uint32_t q35_forward_kv_used(const Q35Forward *f);
+bool q35_forward_kv_full(const Q35Forward *f);
+void q35_forward_kv_shuffle(Q35Forward *f, uint64_t seed);
 /* latent sparse attention (osmos/lsa.h): the maps file (tools/convert/lsa_maps.py's: W_Q and W_K an attention layer),
    before any sequence; from then every attention layer's keys indexed and each closed block bucketed, a decode step's
    (n <= Q35_ATTN_DECODE_MAX) attention its read's alone, a prompt's dense. the rotation YaRN's at yarn x native, the
@@ -78,6 +84,7 @@ Q35Seq *q35_seq_create(Q35Forward *f, char err[OSMOS_ERR]);
 void q35_seq_destroy(Q35Seq *s);
 bool q35_seq_reset(Q35Seq *s, char err[OSMOS_ERR]); /* oseq_reset's contract (osmos/run/engine.h) */
 int32_t q35_seq_position(const Q35Seq *s);
+uint32_t q35_seq_pages(const Q35Seq *s);
 
 /* n tokens (n <= max_tokens) after the sequence's own: its state advanced, the logits of the last `rows` of them on
    the host (q35_logits: rows x n_vocab); a tap, when set, gets every layer's residual after it (n x n_embd, the GPU's) */
