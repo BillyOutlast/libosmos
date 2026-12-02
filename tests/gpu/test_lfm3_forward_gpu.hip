@@ -389,21 +389,31 @@ int main() {
       CHECK(std::memcmp(lfm3_logits(fs), sp.data() + (size_t) (last - tail) * V, (size_t) tail * V * 4) == 0);
       std::printf("  sparse, in read steps of %u, %u and %u: the last %u rows the one step's, bit for bit\n", a, b, c,
                   tail);
-      // mark refused across an LSA block close (0 -> 1 at 512)
+      lfm3_seq_destroy(one), lfm3_seq_destroy(three);
+      // mark across LSA block close (0 -> 1 at 512): joins closer, un-closes block, trims pages (2 -> 1), continuation bit-exact
       {
         osmos_clear(err);
         Lfm3Seq* sm = lfm3_seq_create(fs, err);
-        CHECK(sm && lfm3_step(fs, sm, ids.data(), 500, 1, err));
+        CHECK(sm && lfm3_step(fs, sm, ids.data(), 500, 1, err) && lfm3_seq_pages(sm) == 1);
         std::vector<uint8_t> mk(lfm3_seq_mark_bytes(sm));
         osmos_clear(err);
         CHECK(lfm3_seq_mark_save(sm, mk.data(), mk.size(), err));
         osmos_clear(err);
-        CHECK(lfm3_step(fs, sm, ids.data() + 500, 20, 1, err));
+        // step 20 different tokens across the 512 LSA block boundary so block 0 closes with different keys
+        std::vector<int32_t> detour(20);
+        for (uint32_t i = 0; i < 20; i++) detour[i] = (ids[500 + i] + 17) % (int32_t) w->geo.n_vocab;
+        CHECK(lfm3_step(fs, sm, detour.data(), 20, 1, err) && lfm3_seq_pages(sm) == 2);
         osmos_clear(err);
-        CHECK(!lfm3_seq_mark_load(sm, mk.data(), mk.size(), err));
+        CHECK(lfm3_seq_mark_load(sm, mk.data(), mk.size(), err) && lfm3_seq_position(sm) == 500 &&
+              lfm3_seq_pages(sm) == 1);
+        osmos_clear(err);
+        CHECK(lfm3_step(fs, sm, ids.data() + 500, T - 500, tail, err));
+        CHECK(std::memcmp(lfm3_logits(fs), sp.data() + (size_t) (last - tail) * V, (size_t) tail * V * 4) == 0);
+        std::printf("  sparse mark across LSA block close (500 -> 520 detour -> 500 -> %u): pages 2 -> 1, bit-exact\n",
+                    T);
         lfm3_seq_destroy(sm);
       }
-      lfm3_seq_destroy(one), lfm3_seq_destroy(three), lfm3_forward_destroy(fs);
+      lfm3_forward_destroy(fs);
     } else {
       if (mf) std::fclose(mf);
       std::printf("  the sparse read skipped: no %s (or not the 2,048-id fixture)\n", maps.c_str());

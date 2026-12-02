@@ -303,8 +303,8 @@ bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSM
   const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, lfm3_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
     return osmos_fail(err, "%s", bad);
-  if (h.closed != s->closed)
-    return osmos_fail(err, "a mark below a block LSA has closed since");
+  if (h.closed > s->closed || h.closed > (uint32_t)h.pos / LSA_WINDOW || (!s->f->lsa && h.closed))
+    return osmos_fail(err, "a mark whose closed blocks are past this sequence's");
   if (h.stage != s->stage)
     return osmos_fail(err, "a mark before a YaRN stage crossing (earlier cached keys were turned since)");
   if (s->broken)

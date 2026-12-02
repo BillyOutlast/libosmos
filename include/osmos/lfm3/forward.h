@@ -171,8 +171,9 @@ uint64_t lfm3_seq_state_bytes(const Lfm3Seq *s);
 bool lfm3_seq_save_to(const Lfm3Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 /* a lightweight mark: what later tokens mutate (the convolutions' current states and the sliding layers' rings, not
-   the full layers' paged KV/LSA slabs which only append); load refuses past the position, across an LSA block close,
-   or across a YaRN stage crossing (which turned earlier full-layer keys in place) */
+   the full layers' paged KV/LSA slabs which only append); load joins any pending LSA closer, un-closes blocks past the
+   mark, trims pages past h.pos, and refuses past the position or across a YaRN stage crossing (which turned earlier
+   full-layer keys in place) */
 uint64_t lfm3_seq_mark_bytes(const Lfm3Seq *s);
 bool lfm3_seq_mark_save(const Lfm3Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
