@@ -577,9 +577,14 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
        gpu_stream_wait(d->ev, f->st, true);
   if (!ok)
   {
-    if (hipStreamSynchronize(f->st) == hipSuccess)
-      for (uint32_t k = 0; k < lanes; k++)
+    /* drained: the draft's tail pages back. not: kept (a kernel may yet write them) and the lanes refused like a
+       failed step's, their pages back at the reset or load that takes them up again */
+    const bool drained = hipStreamSynchronize(f->st) == hipSuccess;
+    for (uint32_t k = 0; k < lanes; k++)
+      if (drained)
         kv_pool_trim(f->kv_pool, &s[k]->kv, (uint64_t)s[k]->pos);
+      else
+        s[k]->broken = true;
     return osmos_fail(err, "DFly2: a GPU call failed (a draft)");
   }
   for (uint32_t k = 0; k < lanes; k++)
