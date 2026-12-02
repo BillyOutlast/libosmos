@@ -68,17 +68,35 @@ static bool zero_rows(void *slab, const int32_t *pages, uint64_t row_bytes, uint
   return true;
 }
 
+/* rows [z0, b) of the circular raw-key ring (ring_rows rows of Q4X_IX_DIM floats) zeroed, on the NULL stream */
+static bool zero_ring(float *ring, uint64_t ring_rows, uint64_t z0, uint64_t b)
+{
+  const uint64_t row_b = (uint64_t)Q4X_IX_DIM * F;
+  while (z0 < b)
+  {
+    const uint64_t off = z0 % ring_rows;
+    const uint64_t n = b - z0 < ring_rows - off ? b - z0 : ring_rows - off;
+    if (hipMemsetAsync(ring + off * Q4X_IX_DIM, 0, n * row_b, NULL) != hipSuccess)
+      return false;
+    z0 += n;
+  }
+  return true;
+}
+
 /* the head's rows below a seed's first position no seed of this conversation wrote (serve seeds a long prompt's last
-   window alone) zeroed: its attention reads every position from 0, and a shared page's rows are another lane's */
+   window alone) zeroed: its attention reads every position from 0, and a shared page's rows are another lane's; the
+   unwritten tail of block from / ix_ratio in mixr is zeroed too so ix_pool never blends stale raw keys */
 static bool own_rows(Q4xForward *f, Q4xSeq *s, int32_t from)
 {
   if (from <= s->mtp_own)
     return true;
   const Q4xSeqBytes sb = q4x_seq_bytes(&f->w->geo);
   const uint64_t r = (uint64_t)f->w->geo.ix_ratio, a = (uint64_t)s->mtp_own, b = (uint64_t)from;
+  const uint64_t z0 = a > (b / r) * r ? a : (b / r) * r;
   return zero_rows(f->mkc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
          zero_rows(f->mvc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
-         zero_rows(f->mixk_pool, s->kv.h_pages, sb.ix_block, KV_PAGE_TOKENS / r, a / r, b / r);
+         zero_rows(f->mixk_pool, s->kv.h_pages, sb.ix_block, KV_PAGE_TOKENS / r, a / r, b / r) &&
+         zero_ring(s->mixr, Q4X_IX_RING(r), z0, b);
 }
 
 bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -196,9 +214,12 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   {
     if (!step(f, as, tok, pos, na, id, p))
     {
-      (void)hipDeviceSynchronize();
+      const bool drained = hipDeviceSynchronize() == hipSuccess;
       for (uint32_t i = 0; i < n; i++)
-        kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+        if (drained)
+          kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+        else
+          s[i]->broken = true;
       return osmos_fail(err, "a GPU call failed (an MTP draft)");
     }
     uint32_t kept = 0;
@@ -216,10 +237,12 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     }
     na = kept;
   }
-  if (!ok)
-    (void)hipDeviceSynchronize();
+  const bool drained = ok || hipDeviceSynchronize() == hipSuccess;
   for (uint32_t i = 0; i < n; i++)
-    kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+    if (drained)
+      kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+    else
+      s[i]->broken = true;
   return ok || osmos_fail(err, "a GPU call failed (the MTP head's h)");
 }
 

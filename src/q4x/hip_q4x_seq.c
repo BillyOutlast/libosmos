@@ -102,7 +102,8 @@ bool q4x_seq_reset(Q4xSeq *s)
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
-  bool ok = hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess;
+  bool ok = hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess &&
+            (!s->mixr || hipMemset(s->mixr, 0, sb.ix_ring) == hipSuccess);
   for (int l = 0; ok && l < g->n_layers; l++)
     ok = !g->recurrent[l] ||
          (hipMemset(s->ssm[l], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[l], 0, sb.conv) == hipSuccess);

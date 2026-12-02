@@ -182,6 +182,8 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
       need1 += p1 - cur;
   }
   uint32_t free_p = multi_kv_free(m, NULL);
+  if (free_p < need1)
+    free_p = multi_reclaim_idle(m, need1, -1);
   uint32_t spare = free_p > need1 ? free_p - need1 : 0;
   for (int j = 0; j < n; j++)
   {
