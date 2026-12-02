@@ -37,7 +37,8 @@ struct Seen {
   std::vector<std::vector<float>> layer;  // l_last a layer
 };
 
-static void probe(const char* step, int layer, float* dev, uint64_t n, void* arg) {
+static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
+  float* dev = (float*) raw;
   Seen* s = (Seen*) arg;
   if (std::strcmp(step, "l_last") || layer < 0) return;
   if ((size_t) layer >= s->layer.size()) s->layer.resize(layer + 1);
@@ -49,7 +50,8 @@ struct Forced {
   std::vector<double> rel;
 };
 
-static void force(const char* step, int layer, float* dev, uint64_t n, void* arg) {
+static void force(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
+  float* dev = (float*) raw;
   if (std::strcmp(step, "l_last") || layer < 0) return;
   Forced* fz = (Forced*) arg;
   char name[32];

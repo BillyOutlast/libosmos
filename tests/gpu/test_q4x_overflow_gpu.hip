@@ -109,7 +109,8 @@ static Out run(const Gguf* g, const Gguf* ov, const std::vector<int32_t>& p) {
 
 // a probe that makes the step's residual NaN after its first layer (no norm brings it back): the step then refused
 // for f16 with its work begun - a sequence with steps behind it (one to roll back to)
-static void blow_up(const char* step, int layer, float* dev, uint64_t n, void*) {
+static void blow_up(const char* step, int layer, int, void* raw, uint64_t n, bool, void*) {
+  float* dev = (float*) raw;
   if (std::strcmp(step, "l_last") || layer != 0) return;
   std::vector<float> big(n, NAN);
   CHECK(hipMemcpy(dev, big.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
