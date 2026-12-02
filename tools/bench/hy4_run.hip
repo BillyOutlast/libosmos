@@ -18,6 +18,8 @@
 //   LOGP_OUT=path  with NLL: every scored row's log-probabilities written (F32 [rows][vocab]) - a reference
 //   REF=path       with NLL: each scored row's KL(reference || run) over the whole vocabulary, and the top-1 agreement
 //                  (a math change's distance from a reference run: MoE routing makes the NLL alone too noisy to judge)
+//   DUMP=path      with NLL: a record a scored row (bench_common.h's BenchRec: kl, nll, top, ref_top - kl 0 and ref_top -1
+//                  without REF) - tools/bench/kld_compare.py's; a mask's rows chosen from it afterwards
 #include <algorithm>
 #include <fcntl.h>
 #include <hip/hip_runtime.h>
@@ -33,6 +35,8 @@ extern "C" {
 #include "osmos/hy4/forward.h"
 #include "osmos/model/gguf.h"
 }
+
+#include "bench_common.h"
 
 #define CHECK(x)                                                           \
   do {                                                                     \
@@ -85,6 +89,8 @@ int main(int argc, char** argv) {
   uint64_t scored = 0, agree = 0;
   FILE* lout = getenv("LOGP_OUT") ? std::fopen(getenv("LOGP_OUT"), "wb") : nullptr;
   FILE* lref = getenv("REF") ? std::fopen(getenv("REF"), "rb") : nullptr;
+  FILE* dump = getenv("DUMP") ? std::fopen(getenv("DUMP"), "wb") : nullptr;
+  CHECK((!getenv("REF") || lref) && (!getenv("DUMP") || dump));
   std::vector<float> lp, rp;
   std::vector<double> kls;
   const uint32_t V = (uint32_t) w->geo.n_vocab;
@@ -96,8 +102,10 @@ int main(int argc, char** argv) {
       double m = -INFINITY, z = 0;
       for (uint32_t v = 0; v < V; v++) m = std::fmax(m, x[v]);
       for (uint32_t v = 0; v < V; v++) z += std::exp(x[v] - m);
-      nll -= x[ids[at + r + 1]] - m - std::log(z), scored++;
-      if (lout || lref) {
+      const double row_nll = -(x[ids[at + r + 1]] - m - std::log(z));
+      nll += row_nll, scored++;
+      BenchRec rec = {0.0f, (float) row_nll, 0, -1};
+      if (lout || lref || dump) {
         const double lz = m + std::log(z);
         lp.resize(V);
         for (uint32_t v = 0; v < V; v++) lp[v] = (float) (x[v] - lz);
@@ -113,13 +121,19 @@ int main(int argc, char** argv) {
             ta = rp[v] > rp[ta] ? v : ta, tb = lp[v] > lp[tb] ? v : tb;
           }
           kl += k, kls.push_back(k), agree += ta == tb;
+          rec.kl = (float) std::max(k, 0.0), rec.ref_top = (int32_t) ta;
         }
+        uint32_t top = 0;
+        for (uint32_t v = 1; v < V; v++) top = x[v] > x[top] ? v : top;
+        rec.top = (int32_t) top;
+        if (dump) CHECK(std::fwrite(&rec, sizeof rec, 1, dump) == 1);
       }
     }
   }
   if (nll_mode) std::printf("NLL: %.5f over %llu tokens (%s cache)\n", nll / scored, (unsigned long long) scored,
                             getenv("KV_F32") ? "F32" : "Q8_0");
   if (lout) std::fclose(lout);
+  if (dump) CHECK(std::fclose(dump) == 0);
   if (lref) {
     std::sort(kls.begin(), kls.end());
     double sd = 0;
