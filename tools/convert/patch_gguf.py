@@ -1,12 +1,14 @@
-"""ink2_patch.py - requant_ink2's built tensors as one GGUF of replacements (gguf_assemble.py's input): a pack's
-experts swapped for ours, every other tensor the base's.
+"""patch_gguf.py - built tensors as one GGUF of replacements (gguf_assemble.py's input), any family: a pack's tensors
+swapped for ours (requant_ink2's experts, GPTQ's dense matrices), every other tensor the base's.
 
-    PYTHONPATH=<llama.cpp>/gguf-py python tools/convert/ink2_patch.py <base first shard> <out.gguf> <plan> <dir> [...]
+    PYTHONPATH=<llama.cpp>/gguf-py python tools/convert/patch_gguf.py <base first shard> <out.gguf> [--note text] \
+        <plan> <dir> [<plan> <dir> ...]
 
-each plan's lines a tensor and a type (requant_ink2's plan); its bytes <dir>/<name>.bin, the dims the base's tensor of
-that name (the same model: an expert tensor's experts, rows and cols), the type the plan's. every name must be the
-base's, its bytes the type's size for those dims - refused otherwise, nothing written. pairs of plan and dir, as
-many as there are.
+each plan's lines a tensor and a type; its bytes <dir>/<name>.bin, the dims the base's tensor of that name (read by
+tools/install/gguf_scan.py: any type osmos reads, MXFP8's 43 among them), the type the plan's. every name must be the
+base's, its bytes the type's size for those dims - refused otherwise, nothing written. the patch's architecture the
+base's general.architecture; --note its osmos.patch (what made it). pairs of plan and dir, as many as there are.
+(0.22.2: was ink2_patch.py - Inkling's name and architecture; one writer for every family.)
 """
 import glob
 import os
@@ -14,19 +16,34 @@ import sys
 
 import numpy as np
 
-import gguf
-from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as T
+from gguf import GGUFWriter, GGMLQuantizationType as T
 from gguf.constants import GGML_QUANT_SIZES
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "install"))
 import gguf_assemble as A  # noqa: E402  (clone_or_copy: FICLONERANGE where the filesystem has clones)
+from gguf_scan import scan_header  # noqa: E402  (the installer's stdlib reader: every type osmos reads)
 
 base, out, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+note = "osmos replacements for " + os.path.basename(base)
+if rest[:1] == ["--note"]:
+    note, rest = rest[1], rest[2:]
 assert rest and len(rest) % 2 == 0, __doc__
-dims = {}
+dims, arch = {}, []
+
+
+def on_kv(key, ty, off, buf):
+    if key == "general.architecture" and ty == 8:  # (a string)
+        n = int.from_bytes(buf[off:off + 8], "little")
+        arch.append(buf[off + 8:off + 8 + n].decode())
+
+
 for fn in sorted(glob.glob(base.replace("-00001-of-", "-*-of-"))):
-    for t in GGUFReader(fn).tensors:
-        dims[t.name] = [int(x) for x in t.shape]   # ne, innermost first
+    for name, (ne, _ty, _off) in scan_header(fn, need_tensors=True, on_kv=on_kv if not arch else None)[2].items():
+        dims[name] = [int(x) for x in ne]   # ne, innermost first
+if not arch:
+    sys.exit(f"{base}: no general.architecture")
 want = []
 for plan, d in zip(rest[0::2], rest[1::2]):
     for line in open(plan):
@@ -45,9 +62,9 @@ for plan, d in zip(rest[0::2], rest[1::2]):
         want.append((name, qt, path, dims[name]))
 # every tensor's data at a 4,096-byte boundary (the .bin's own offset 0 mod 4,096): its whole blocks cloned from the
 # .bin (no space where the filesystem has clones), only a last partial block copied
-w = GGUFWriter(out + ".part", "inkling2")
+w = GGUFWriter(out + ".part", arch[0])
 w.add_custom_alignment(A.BLOCK)
-w.add_string("osmos.patch", "requant_ink2's experts (unsloth's imatrix) for " + os.path.basename(base))
+w.add_string("osmos.patch", note)
 for name, qt, path, ne in want:
     # (int8, not uint8: gguf-py reads a uint8 shape as bytes; the shape here is values, ink2_ref_gguf.py's way)
     w.add_tensor_info(name, list(reversed(ne)), np.dtype(np.int8), os.path.getsize(path), raw_dtype=qt)
