@@ -108,7 +108,7 @@ bool q4x_seq_reset(Q4xSeq *s)
          (hipMemset(s->ssm[l], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[l], 0, sb.conv) == hipSuccess);
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
-  s->pend_pos = -1, s->step_n = 0; /* the head: nothing pending, no step to seed from */
+  s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0; /* the head: nothing pending, no step to seed from */
   s->df_lo = s->df_pos = 0;         /* the drafter: no context */
   s->broken = !ok;                  /* a reset that failed leaves it refused */
   return ok;
@@ -173,6 +173,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;
   s->pend_pos = h.pend_pos, s->step_n = 0; /* the head's cache the state's (parts()); its last step's taps not */
+  s->mtp_own = s->f->mtp ? h.pos : 0;
   s->df_lo = s->df_pos = s->pos;           /* the drafter's rings are not the state's: its context starts here */
   memcpy(s->last, h.last, sizeof h.last);
   s->broken = false;
@@ -201,6 +202,8 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
     s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   if (s->pend_pos >= s->pos)
     s->pend_pos = -1;
+  if (s->mtp_own > s->pos)
+    s->mtp_own = s->pos;
   s->cur = (s->cur + Q4X_SLOTS - n) % Q4X_SLOTS;
   return true;
 }
@@ -291,6 +294,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   s->pos = h.pos, s->n_last = h.n_last, s->prompt_end = 0;
   memcpy(s->last, h.last, sizeof h.last);
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */
+  s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos;
   s->df_lo = s->df_pos = s->pos; /* the drafter's context starts here */
   return true;
 }

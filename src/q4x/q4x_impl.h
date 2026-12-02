@@ -198,6 +198,7 @@ struct Q4xSeq
   float *mixr;
   float *pend;
   int32_t pend_pos, step_pos0;
+  int32_t mtp_own; /* the head's cache rows [0, mtp_own) this conversation's: seeded, loaded or zeroed (no other lane's) */
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the

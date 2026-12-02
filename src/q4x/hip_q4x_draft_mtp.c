@@ -50,6 +50,37 @@ static bool first_h(Q4xForward *f, Q4xSeq *s, int32_t p, float *to)
                                                    : hipMemsetAsync(to, 0, hd, NULL) == hipSuccess;
 }
 
+/* rows [a, b) of a paged slab of rows_per_page rows a page zeroed, on the NULL stream */
+static bool zero_rows(void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t rows_per_page, uint64_t a,
+                      uint64_t b)
+{
+  while (a < b)
+  {
+    const uint64_t pg = a / rows_per_page, off = a % rows_per_page;
+    const uint64_t n = b - a < rows_per_page - off ? b - a : rows_per_page - off;
+    if (pages[pg] < 0)
+      return false;
+    uint8_t *at = (uint8_t *)slab + ((uint64_t)pages[pg] * rows_per_page + off) * row_bytes;
+    if (hipMemsetAsync(at, 0, n * row_bytes, NULL) != hipSuccess)
+      return false;
+    a += n;
+  }
+  return true;
+}
+
+/* the head's rows below a seed's first position no seed of this conversation wrote (serve seeds a long prompt's last
+   window alone) zeroed: its attention reads every position from 0, and a shared page's rows are another lane's */
+static bool own_rows(Q4xForward *f, Q4xSeq *s, int32_t from)
+{
+  if (from <= s->mtp_own)
+    return true;
+  const Q4xSeqBytes sb = q4x_seq_bytes(&f->w->geo);
+  const uint64_t r = (uint64_t)f->w->geo.ix_ratio, a = (uint64_t)s->mtp_own, b = (uint64_t)from;
+  return zero_rows(f->mkc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
+         zero_rows(f->mvc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
+         zero_rows(f->mixk_pool, s->kv.h_pages, sb.ix_block, KV_PAGE_TOKENS / r, a / r, b / r);
+}
+
 bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
   if (!f || !s || s->f != f || !f->mtp)
@@ -69,7 +100,7 @@ bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[O
   const uint64_t hd = (uint64_t)g->hc * g->n_embd;
   const float *rows = m->hid + (uint64_t)s->step_row0 * hd; /* the step's h, position step_pos0 first */
   const int32_t at = from - s->step_pos0;
-  bool ok = tokens_in(f, s->step_tok + at, n);
+  bool ok = own_rows(f, s, from) && tokens_in(f, s->step_tok + at, n);
   if (at > 0)
     ok = ok && copy(m->hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
   else
@@ -81,6 +112,7 @@ bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[O
   if (!ok) /* its f16 overflow, if any, the next draft's or step's read finds (the flag accumulates) */
     return osmos_fail(err, "a GPU call failed (the MTP head's seeding)");
   s->pend_pos = to - 1;
+  s->mtp_own = to > s->mtp_own ? to : s->mtp_own;
   return true;
 }
 
