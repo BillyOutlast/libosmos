@@ -146,6 +146,7 @@ struct Osmos
   OsmosLedger *ledger; /* the engine's memory, one count (osmos/mem/ledger.h): its own, every family's build borrowing it */
   uint64_t ram_kept; /* the system's RAM a build leaves free: OsmosOptions' fill, else FIT_RAM_FREE */
   bool apart;        /* reads apart: its family's, or its build's (OsmosFamily's apart) */
+  bool kv_refused;   /* the last step refused for the KV pool's free pages (osmos_kv_full): no earlier failure's */
   bool streams;      /* facts.streams: fallback for osmos_whole when fam->whole is NULL */
   uint32_t round_tokens; /* facts.round_tokens: fallback for osmos_round_tokens when fam->round_tokens is NULL */
 };

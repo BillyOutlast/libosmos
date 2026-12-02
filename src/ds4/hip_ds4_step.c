@@ -234,7 +234,6 @@ static bool place(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
         u++;
         seqs[i]->staged = 0;
       }
-    f->kv_full = false;
     const bool rok = kv_pool_reserve_gpu(f->kv_pool, sp, need, n_uniq, NULL, &f->kv_full, err);
     if (sp != sp_buf)
       free(sp), free(need);
@@ -319,6 +318,7 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
 
 static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t n, bool *placed, char err[OSMOS_ERR])
 {
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   const Geometry *g = f->g;
   if (!n || n > f->max_tokens)
     return osmos_fail(err, "a batch of no tokens, or more than the forward's max_tokens");

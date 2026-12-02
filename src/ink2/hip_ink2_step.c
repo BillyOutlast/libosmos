@@ -400,6 +400,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > INK2_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or a step's runs not 1 .. INK2_MAX_RUNS");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   uint64_t total = 0, kept = 0;
@@ -426,7 +427,6 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   for (uint64_t i = 0; i < total; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
-  f->kv_full = false;
   {
     KvSeqPages *qpages[INK2_MAX_RUNS];
     uint64_t need_tok[INK2_MAX_RUNS];

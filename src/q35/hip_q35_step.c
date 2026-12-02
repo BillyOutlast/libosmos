@@ -238,12 +238,12 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > Q35_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past Q35_MAX_RUNS runs");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   (void)lsa_closer_join(f->closer);
   f->rows = 0; /* no row kept until the step runs: a refused one leaves none, not the step before's through a
                   half-rewritten slot table */
-  f->kv_full = false;
   Run run[Q35_MAX_RUNS];
   uint32_t n = 0, kept = 0;
   for (uint32_t r = 0; r < runs; r++)

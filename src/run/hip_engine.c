@@ -212,7 +212,7 @@ static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!e || !seqs || !tokens || !n)
     return osmos_fail(err, "a batch of no tokens");
-  e->last_n = 0; /* (no row kept until a step holds) */
+  e->last_n = 0, e->kv_refused = false; /* (no row kept until a step holds; no refusal but this step's) */
   for (uint32_t i = 0; i < n; i++)
     if (!seqs[i] || seqs[i]->e != e)
       return osmos_fail(err, "a batch's sequence not this engine's");
@@ -227,7 +227,9 @@ static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
   void *run[OSMOS_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
     run[r] = seqs[first[r]]->impl;
-  if (!engine_named(e->fam, err, e->fam->step(e->impl, run, len, runs, tokens, read && e->apart, err)))
+  const bool ok = e->fam->step(e->impl, run, len, runs, tokens, read && e->apart, err);
+  e->kv_refused = !ok && e->fam->kv_full && e->fam->kv_full(e->impl);
+  if (!engine_named(e->fam, err, ok))
     return false;
   e->last_n = n;
   return true;
@@ -249,7 +251,7 @@ uint32_t osmos_round_tokens(const Osmos *e)
 
 bool osmos_kv_full(const Osmos *e)
 {
-  return e && e->fam->kv_full && e->fam->kv_full(e->impl);
+  return e && e->kv_refused;
 }
 
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])

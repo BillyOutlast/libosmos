@@ -78,6 +78,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
 {
   if (!f || !seqs || !lens || !tokens || !runs || runs > HY4_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past HY4_MAX_RUNS runs");
+  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   f->rows = 0; /* no row kept until the step runs: a refused one leaves none, not the step before's through a
@@ -111,7 +112,6 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
     uint64_t need[HY4_MAX_RUNS];
     for (uint32_t r = 0; r < runs; r++)
       sp[r] = &run[r].s->kv, need[r] = (uint64_t)run[r].s->pos + run[r].len;
-    f->kv_full = false;
     if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
       return false;
   }

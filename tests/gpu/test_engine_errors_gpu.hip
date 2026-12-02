@@ -151,6 +151,20 @@ static bool one(const SmallPack& p) {
     OsmosStats st2 = {};
     osmos_stats(e2, &st2);
     CHECK(st2.kv_pages == 2 && st2.kv_bytes == 2 * one_page);
+    {  // osmos_kv_full is the last step's refusal alone: a later step refused for another cause never reports it
+      OsmosSeq* a = oseq_create(e2, err);
+      OsmosSeq* b = oseq_create(e2, err);
+      CHECK(a && b);
+      std::vector<OsmosSeq*> as(600, a);
+      std::vector<int32_t> t6(600, 100);
+      CHECK(oseq_prompt(a, 600) && osmos_read(e2, as.data(), t6.data(), 600, err) && oseq_pages(a) == 2);
+      err[0] = 0;
+      CHECK(!osmos_read(e2, &b, t6.data(), 1, err) && osmos_kv_full(e2));
+      err[0] = 0;
+      CHECK(!osmos_read(e2, &b, out, 1, err) && !osmos_kv_full(e2));
+      oseq_destroy(b);
+      oseq_destroy(a);
+    }
     osmos_destroy(e2);
     std::printf("    kv_pool: %u pages (%.2f MiB/page), kv_bytes sizing & refusals ok\n", st.kv_pages,
                 one_page / 1048576.0);
