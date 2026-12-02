@@ -1031,6 +1031,46 @@ class KvGb(Served, unittest.TestCase):
         self.assertEqual(args[args.index("--kv-gb") + 1], "4.5")
 
 
+class KvTokensCliAuto(Served, unittest.TestCase):
+    """--kv-tokens auto: the pack's kv_gb dropped, osmos-serve sizes its own pool"""
+    settings = {"kv_gb": 4.5}
+    args = ["--kv-tokens", "auto"]
+
+    def test_0_dropped(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertNotIn("--kv-gb", args)
+        self.assertNotIn("--kv-tokens", args)
+
+
+class KvGbCli(Served, unittest.TestCase):
+    """--kv-gb G: overrides the pack's kv_tokens, forwarded as --kv-gb"""
+    settings = {"kv_tokens": 16384}
+    args = ["--kv-gb", "2.25"]
+
+    def test_0_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertNotIn("--kv-tokens", args)
+        self.assertEqual(args[args.index("--kv-gb") + 1], "2.25")
+
+
+class KvCliRefused(unittest.TestCase):
+    """--kv-tokens / --kv-gb: each form refused that osmos-serve would, and both at once"""
+
+    def test_refused(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "max_context": 4096}, f)
+        for bad in (["--kv-tokens", "511"], ["--kv-tokens", "4096m"], ["--kv-tokens", "x"], ["--kv-gb", "0"],
+                    ["--kv-gb", "-1"], ["--kv-gb", "2g"], ["--kv-tokens", "4096", "--kv-gb", "2"]):
+            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE] + bad,
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
+            self.assertIn("--kv-", r.stderr)
+
+
 
 class Int8(Served, unittest.TestCase):
     """osmos.json's int8: false - osmos-serve's --no-int8 (the routed experts' int8 decode off); a bool alone"""

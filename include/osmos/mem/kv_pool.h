@@ -37,6 +37,10 @@ static inline uint32_t kv_pages_for(uint64_t tokens, uint32_t page_tokens)
   return q > UINT32_MAX ? UINT32_MAX : (uint32_t)q;
 }
 
+/* a pool's size as a person writes it (osmos-serve's and osmos-api's --kv-tokens): "auto" (*out 0) or N, Nk (x 1,024),
+   Nm (x 1,048,576) tokens from one page (KV_PAGE_TOKENS) to UINT32_MAX; false (*out untouched) when it is not one */
+bool kv_tokens_parse(const char *s, uint32_t *out);
+
 /* page_tokens must be a power of two >= 1; total_pages in [1, INT32_MAX] */
 KvPool *kv_pool_create(uint32_t total_pages, uint32_t page_tokens, char err[OSMOS_ERR]);
 void kv_pool_destroy(KvPool *p);

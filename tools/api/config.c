@@ -168,8 +168,8 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return num(v, &c->kv_gb, k, err) && (c->kv_gb <= 1e6 || fail(err, "a positive number of GiB", k));
   if (!strcmp(k, "kv_tokens"))
   {
-    if (v->type != JSON_INT || !num(v, &x, k, err) || x < KV_PAGE_TOKENS || x > 1e8)
-      return fail(err, "an integer >= 512 (one KV page)", k);
+    if (v->type != JSON_INT || !num(v, &x, k, err) || x < KV_PAGE_TOKENS || x > UINT32_MAX)
+      return fail(err, "an integer from 512 (one KV page) to 4294967295", k);
     c->kv_tokens = (unsigned)x;
     return true;
   }

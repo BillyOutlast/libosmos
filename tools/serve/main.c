@@ -117,27 +117,6 @@ static bool fill_of(const char *s, uint64_t *bytes)
   return true;
 }
 
-/* --kv-tokens: "auto" (0) or N, Nk, Nm (at least one KV page: KV_PAGE_TOKENS) */
-static bool kv_tokens_of(const char *s, uint32_t *out)
-{
-  if (!strcmp(s, "auto"))
-    return *out = 0, true;
-  if (*s < '0' || *s > '9')
-    return false;
-  errno = 0;
-  char *end = NULL;
-  const unsigned long long v = strtoull(s, &end, 10);
-  const unsigned long long m = !*end ? 1 : (*end == 'k' || *end == 'K') && !end[1] ? 1024
-                               : (*end == 'm' || *end == 'M') && !end[1] ? 1048576 : 0;
-  if (errno || end == s || !m || v > UINT32_MAX / m)
-    return false;
-  const unsigned long long n = v * m;
-  if (n < KV_PAGE_TOKENS)
-    return false;
-  *out = (uint32_t)n;
-  return true;
-}
-
 static int die(const char *what)
 {
   fprintf(stderr, "osmos-serve: %s\n", what);
@@ -250,8 +229,8 @@ int main(int argc, char **argv)
   const char *kv_tok_arg = opt(argc, argv, "--kv-tokens", NULL);
   const char *kv_gb_arg = opt(argc, argv, "--kv-gb", NULL);
   uint32_t kv_tok = 0;
-  if (kv_tok_arg && !kv_tokens_of(kv_tok_arg, &kv_tok))
-    return die("--kv-tokens takes auto or a token count >= 512 (N, Nk or Nm)");
+  if (kv_tok_arg && !kv_tokens_parse(kv_tok_arg, &kv_tok))
+    return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
   double kv_gb = 0;
   if (kv_gb_arg && (!flag_num(argc, argv, "--kv-gb", 0, 0, 1e6, &kv_gb) || !(kv_gb > 0)))
     return die("--kv-gb takes a positive number of GiB");

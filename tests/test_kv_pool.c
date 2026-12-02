@@ -232,6 +232,23 @@ static void test_random_stress(void)
          STEPS, LANES, ok, full_refusals, trims);
 }
 
+static void test_tokens_parse(void)
+{
+  uint32_t v = 7;
+  assert(kv_tokens_parse("auto", &v) && v == 0);
+  assert(kv_tokens_parse("512", &v) && v == 512);
+  assert(kv_tokens_parse("16k", &v) && v == 16384 && kv_tokens_parse("2M", &v) && v == 2097152);
+  assert(kv_tokens_parse("4095m", &v) && v == 4095u * 1048576u);
+  assert(kv_tokens_parse("4294967295", &v) && v == UINT32_MAX);
+  v = 7; /* each refusal leaves *out as it was */
+  const char *bad[] = {"511", "0", "", "-1", "4096x", "4k1", "k", "1kk", "4096m", "4294967296", "99999999999999999999",
+                       " 512", "AUTO", NULL};
+  for (int i = 0; bad[i]; i++)
+    assert(!kv_tokens_parse(bad[i], &v) && v == 7);
+  assert(!kv_tokens_parse(NULL, &v) && !kv_tokens_parse("512", NULL));
+  printf("  kv_tokens_parse: auto, N/Nk/Nm from one page to UINT32_MAX; the rest refused\n");
+}
+
 int main(void)
 {
   printf("[test_kv_pool] start\n");
@@ -239,6 +256,7 @@ int main(void)
   test_null_err_and_basics();
   test_batch_atomic_and_shuffle();
   test_random_stress();
+  test_tokens_parse();
   printf("[test_kv_pool] ok\n");
   return 0;
 }

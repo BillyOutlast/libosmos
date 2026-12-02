@@ -29,6 +29,7 @@
 #include "api.h"
 #include "config.h"
 #include "dialect.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
 
@@ -220,21 +221,6 @@ static unsigned ctx_of(const char *s)
   return n >= API_CTX_MIN ? (unsigned)n : 0;
 }
 
-static unsigned kv_tok_of(const char *s)
-{
-  if (!s || *s < '0' || *s > '9')
-    return 0;
-  errno = 0;
-  char *end = NULL;
-  const unsigned long long v = strtoull(s, &end, 10);
-  const unsigned long long m = !*end ? 1 : (*end == 'k' || *end == 'K') && !end[1] ? 1024
-                               : (*end == 'm' || *end == 'M') && !end[1] ? 1048576 : 0;
-  if (errno || end == s || !m || v > (64ull * 1048576ull) / m)
-    return 0;
-  const unsigned long long n = v * m;
-  return n >= 512u ? (unsigned)n : 0;
-}
-
 int main(int argc, char **argv)
 {
   if (argc == 2 && !strcmp(argv[1], "--version"))
@@ -245,7 +231,7 @@ int main(int argc, char **argv)
   const char *cfg_path = opt(argc, argv, "--config", NULL);
   if (!cfg_path)
     return die("usage: osmos-api --config <pack>/osmos.json [--port N] [--host A] [--engine <osmos-serve>] "
-               "[--ctx N|Nk|Nm]");
+               "[--ctx N|Nk|Nm] [--kv-tokens N|auto | --kv-gb GiB]");
   char err[OSMOS_ERR], self[PATH_MAX], engine[PATH_MAX];
   const ssize_t sn = readlink("/proc/self/exe", self, sizeof self - 1);
   self[sn > 0 ? sn : 0] = 0;
@@ -265,12 +251,22 @@ int main(int argc, char **argv)
     fprintf(stderr, "osmos-api: context %u (--ctx; the pack's %u)\n", ctx, c.max_context);
     c.max_context = ctx;
   }
-  if (opt(argc, argv, "--kv-tokens", NULL))
+  if (opt(argc, argv, "--kv-tokens", NULL) && opt(argc, argv, "--kv-gb", NULL))
+    return die("--kv-tokens and --kv-gb cannot both be given");
+  if (opt(argc, argv, "--kv-tokens", NULL)) /* the pack's KV pool, overridden (auto: osmos-serve's own size) */
   {
-    const unsigned kv = kv_tok_of(opt(argc, argv, "--kv-tokens", NULL));
-    if (!kv)
-      return die("--kv-tokens takes a token count from 512 to 64m: N, Nk or Nm");
+    uint32_t kv = 0;
+    if (!kv_tokens_parse(opt(argc, argv, "--kv-tokens", NULL), &kv))
+      return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
     c.kv_tokens = kv, c.kv_gb = 0;
+  }
+  if (opt(argc, argv, "--kv-gb", NULL))
+  {
+    char *end = NULL;
+    const double gb = strtod(opt(argc, argv, "--kv-gb", NULL), &end);
+    if (end == opt(argc, argv, "--kv-gb", NULL) || *end || !(gb > 0) || gb > 1e6)
+      return die("--kv-gb takes a positive number of GiB");
+    c.kv_gb = gb, c.kv_tokens = 0;
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */

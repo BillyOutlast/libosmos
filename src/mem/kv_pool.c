@@ -1,4 +1,5 @@
 /* osmos/mem/kv_pool.h: shared physical KV page-ID allocator (pure host C, zero GPU dependency) */
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,25 @@ struct KvPool
   int32_t *free_stack; /* LIFO stack; initialized descending so initial pops yield 0, 1, 2, ... */
   uint8_t *live;       /* 1 if physical page is currently allocated, 0 if free (guards double-free) */
 };
+
+bool kv_tokens_parse(const char *s, uint32_t *out)
+{
+  if (!s || !out)
+    return false;
+  if (!strcmp(s, "auto"))
+    return *out = 0, true;
+  if (*s < '0' || *s > '9')
+    return false;
+  errno = 0;
+  char *end = NULL;
+  const unsigned long long v = strtoull(s, &end, 10);
+  const unsigned long long m = !*end ? 1 : (*end == 'k' || *end == 'K') && !end[1] ? 1024
+                               : (*end == 'm' || *end == 'M') && !end[1] ? 1048576 : 0;
+  if (errno || end == s || !m || v > UINT32_MAX / m || v * m < KV_PAGE_TOKENS)
+    return false;
+  *out = (uint32_t)(v * m);
+  return true;
+}
 
 KvPool *kv_pool_create(uint32_t total_pages, uint32_t page_tokens, char err[OSMOS_ERR])
 {
