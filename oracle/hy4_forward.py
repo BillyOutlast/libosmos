@@ -213,8 +213,15 @@ def build_layer(R, config, g, c, table, tables, L):
 
 def main():
     ap = argparse.ArgumentParser()
-    for k in ("modeling", "config", "tokenizer", "shard", "gguf", "text", "out"):
+    for k in ("modeling", "config", "tokenizer", "shard", "gguf"):
         ap.add_argument("--" + k, required=True)
+    ap.add_argument("--text", help="the wiki text (its ids by longest match): without --ids")
+    ap.add_argument("--out", help="the fixture (ids, kept rows, taps, logits): tests/gpu/test_hy4_forward_gpu's")
+    ap.add_argument("--ids", help="the ids instead, comma separated (osmos's own: a scored text) - the first --tokens")
+    ap.add_argument("--release", help="the release's directory: its BF16 routed experts in place of the GGUF's "
+                                      "(oracle/hy4_release.py) - a reference")
+    ap.add_argument("--logp-out", help="every row's log-probabilities but the last, F32 [T - 1][vocab] in order "
+                                       "(hy4_run's NLL=1 REF=)")
     ap.add_argument("--tokens", type=int, default=TOKENS)
     ap.add_argument("--check-layer", type=int, default=-1, help="the reference's layer L on osmos's streams")
     ap.add_argument("--take", help="another GGUF: the tensors --names matches read from it (a quant's sensitivity)")
@@ -230,7 +237,12 @@ def main():
                                         "dynamic_rope_update": None, "Callable": object,
                                         "ACT2FN": {"silu": nn.SiLU()}, "use_experts_implementation": None})
     c = json.load(open(a.config))["text_config"]
+    assert a.ids or a.text, "--ids or --text"
+    assert a.out or a.logp_out or a.check_layer >= 0, "--out, --logp-out or --check-layer"
     g = Gguf(a.gguf)
+    if a.release:
+        from hy4_release import Release
+        g = Release(g, a.release)
     if a.take:
         g = Mixed(g, Gguf(a.take), a.names)
     config = M.make_config(c)
@@ -250,7 +262,11 @@ def main():
     table = hashes.lookup_table(a.shard, 11).astype(np.int64)
     config.engram_lookup_table_size = len(table)
     vocab = json.load(open(a.tokenizer))["model"]["vocab"]
-    ids = np.array([c["bos_token_id"]] + ids_of(open(a.text).read(), vocab, T - 1), dtype=np.int64)
+    if a.ids:
+        ids = np.array([int(x) for x in open(a.ids).read().split(",")][:T], dtype=np.int64)
+        assert len(ids) == T, (len(ids), T)
+    else:
+        ids = np.array([c["bos_token_id"]] + ids_of(open(a.text).read(), vocab, T - 1), dtype=np.int64)
     D, hc, n_layers = c["hidden_size"], c["hc_mult"], c["num_hidden_layers"]
     engram_layers = [i - 1 for i in c["engram_layer_ids"]]
 
@@ -290,6 +306,17 @@ def main():
     head.hc_scale = param(g.tensor("output_hc_scale.weight"))
     norm = R["HYV4FlashRMSNorm"](D, eps=c["rms_norm_eps"])
     norm.weight = param(g.tensor("output_norm.weight"))
+    if a.logp_out:  # every row but the last, in chunks: [T - 1][vocab] F32 log-probabilities
+        out_w = torch.from_numpy(g.tensor("output.weight"))
+        with open(a.logp_out + ".part", "wb") as f:
+            for r0 in range(0, T - 1, 256):
+                r1 = min(T - 1, r0 + 256)
+                xr = norm(head(h[:, r0:r1])).float()[0]
+                f.write(torch.log_softmax(xr @ out_w.T, dim=-1).numpy().astype(np.float32).tobytes())
+        os.replace(a.logp_out + ".part", a.logp_out)
+        print(f"{a.logp_out}: {T - 1} rows' log-probabilities")
+        if not a.out:
+            return
     x = norm(head(h[:, ROWS])).float()[0]
     logits = (x @ torch.from_numpy(g.tensor("output.weight")).T).numpy()
     nxt = ids[np.minimum(np.array(ROWS) + 1, T - 1)]
