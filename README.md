@@ -110,17 +110,6 @@ Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`,
 
 Previously, running `N` agents at 512K–1M reserved `N × max_context` of GPU KV memory up front — either OOMing completely or starving the GPU expert cache into heavy SSD streaming. Sharing one paged pool (`512`-token pages) keeps huge models resident and unlocks 4–8 concurrent agents at full context:
 
-```mermaid
-xychart-beta
-    title "4 Concurrent Agents at Shipped 512K Context (Drafted Decode tok/s)"
-    x-axis ["Qwen3.8 512K P=4", "Ink2-Small 512K P=4"]
-    y-axis "Aggregate Decode tok/s" 0 --> 100
-    bar [53.4, 10.3]
-    bar [84.1, 27.3]
-```
-
-*First bar = `v0.21.2` static per-lane KV (`4×512K`); second bar = `v0.22.0` unified paged KV pool (`auto`, shared 512K).*
-
 | Pack @ Shipped Full Context | `v0.21.2` (static per-lane KV) | `v0.22.0` (unified paged KV) | Impact |
 | --- | --- | --- | --- |
 | **`qwen38-ud-iq3_xxs`** @ 512K, `P=4` | 30.9 GiB KV (forced SSD stream) · 53.4 tok/s · 33.4 s wall | **7.7 GiB KV (100% resident)** · **84.1 tok/s** · **12.5 s wall** | **+57.5% decode · 2.67× faster agents** |
@@ -130,46 +119,54 @@ xychart-beta
 | **`osmos-evo-inkling`** @ 512K `q8/q8`, `S=8` | ~84 GiB KV (**OOM**) | **10.5 GiB shared pool** · **23.2 plain / 19.9 drafted tok/s** | **Unlocked (`S=4` peaks at 26.9)** |
 | **`osmos1.7b`** @ 256K, `S=8` (`throughput_bench`) | 47.5 s @ 32K (361.3 tok/s) | **45.3 s @ full 256K (363.9 tok/s, 6.6 GiB GPU)** | **8× longer context, faster wall** |
 
-### 2. Real-World Coding Session Speed (Single Stream)
+### 2. Prompt Processing & Decode Speed Across Context Depth (`4K → 1M`)
 
-Replaying a real multi-turn coding session step-by-step through `osmos-api` (`tools/serve/session_bench.py --fast`, shipped defaults, speculative drafting enabled where available — 10/10 replays, 80/80 steps bit-exact, 0 loops):
+Single-stream prompt prefill (`0 → D`) and plain decode throughput across context depths on `v0.22.0` (shipped KV format and auto-sized budgets; sparse/hybrid architectures — LSA, DeltaNet+QSA, sparse MLA — stay nearly flat through 128K–1M):
 
-```mermaid
-xychart-beta
-    title "Single-Stream Coding Session Decode Speed (Median tok/s)"
-    x-axis ["osmos1.7b", "Ink2-Mini", "Qwen3.8", "DeepSeek", "Hy4-flash", "Ink2-Small"]
-    y-axis "Tokens / sec" 0 --> 100
-    bar [92, 81, 67, 43, 35, 33]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/depth_scaling-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/depth_scaling-light.png">
+  <img alt="Context-Depth Scaling: Prompt Processing and Plain Decode Speed from 4K to 1M" src="docs/charts/depth_scaling-light.png">
+</picture>
 
 <details>
-<summary>Detailed single-stream session replay table (prefill, drafted vs plain decode, wall time, GPU memory)</summary>
+<summary>Full context-depth sweep table (4K / 16K / 32K / 64K / 128K + 256K–1M endpoints)</summary>
 
-| Pack | Shipped mode | Median decode (`0.22.0`, drafted / plain) | Wall (`--fast`) | GPU Memory (flat) | Baseline check |
-| --- | --- | ---: | ---: | ---: | --- |
-| `osmos1.7b` | T=0.1, top\_k=50 | **91.9** tok/s (`92.5` greedy) | **10.5 s** | 6.3 GiB | 8/8 exact (`session-180`) |
-| `inkling-2-mini` | T=1.0, kv\_q8 | **81.1** tok/s (`86.7` greedy) | **29.2 s** | 30.8 GiB | 8/8 exact (`session-180`) |
-| `qwen38-ud-iq3_xxs` | greedy, 512K | **66.9** tok/s | **30.2 s** | 53.8 GiB | 8/8 exact (`session-180`) |
-| `osmos-evo-1017` | T=1.0, 1M | **37.0** sampled / **42.8** greedy tok/s | **74.2 / 70.8 s** | 18.1 GiB | 8/8 exact (`session-180`) |
-| `hy4-flash` | greedy, 1M | **35.3** tok/s | **39.8 s** | 27.8 GiB | 8/8 exact (`session-180`) |
-| `osmos-evo-inkling` | T=1.0, 512K kv\_q8 | **33.1** / 17.1 plain (`38.2` 256K greedy) | **94.7 s** (`80.0 s`) | 24.4 GiB | 8/8 `drafted == plain` |
+#### Full-prompt prefill throughput (`0 → D`, tok/s)
+
+| Pack | 4K | 16K | 32K | 64K | 128K | 250K–1M measured endpoint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `osmos1.7b` (256K, LSA) | **6,962** | **4,719** | **4,427** | **4,269** | **4,139** | **3,984** @ 250K (`v0.22.0`) |
+| `inkling-2-mini` (1M, `q8`) | **1,390** | **1,351** | **1,299** | **1,203** | **1,034** | **776** @ 256K · **523** @ 512K |
+| `qwen38-ud-iq3_xxs` (512K) | **939** | **879** | **856** | **830** | **791** | **639** @ 508K |
+| `hy4-flash` (1M, sparse MLA) | 411\* | **518** | **538** | **545** | **538** | **407** @ 1,014K |
+| `osmos-evo-1017` (1M, 768B) | 166\* | **372** | **468** | **536** | **539** | **285** @ 1,013K |
+| `osmos-evo-inkling` (512K, `q8`) | **352** | **353** | **337** | **312** | **288** | **236** @ 256K |
+
+\*Cold-start 4K includes initial SSD Engram/expert warmup; steady-state marginal prefill across 16K–64K runs at **629–634 tok/s** on `osmos-evo-1017` and **552–567 tok/s** on `hy4-flash`.
+
+#### Single-stream plain decode throughput across depth (`v0.22.0`, tok/s)
+
+| Pack | KV / Attention | 4K | 16K | 32K | 64K | 128K | 250K | 4K → 128K |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `osmos1.7b` | Q4\_0 + LSA | **97.9** | **90.5** | **89.9** | **89.0** | **86.0** | **83.1** | −12.1% |
+| `qwen38-ud-iq3_xxs` | DeltaNet + QSA (Q8) | **30.2** | **29.9** | **29.4** | **28.7** | **27.4** | — | **−9.4%** |
+| `inkling-2-mini` | Dense hybrid (Q8) | **28.8** | **27.6** | **26.3** | **23.7** | **19.9** | — | −30.8% |
+| `osmos-evo-inkling` | Dense hybrid (Q8) | **22.6** | **22.1** | **21.2** | **19.7** | **17.2** | — | −23.9% |
+| `osmos-evo-1017` | FP8/FP4 sparse MLA | **20.3** | **20.0** | **19.8** | **19.7** | **19.5** | — | **−3.6%** |
+| `hy4-flash` | Q8 sparse MLA | **17.8** | **17.7** | **17.6** | **17.5** | **17.2** | — | **−3.4%** |
 
 </details>
 
-### 3. Multi-Stream Throughput Scaling (1 vs 8 Concurrent Streams)
+### 3. Multi-Stream Throughput Scaling (`1` vs `4` vs `8` Concurrent Streams)
 
-Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prompt / 128 decode, bit-exact across stream counts & modes). First bar = **1 stream**, second bar = **8 streams** (`4 streams` peak for SSD-streamed `Ink2-Small` @ 512K):
+Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prompt / 128 decode, bit-exact across every stream count and mode):
 
-```mermaid
-xychart-beta
-    title "Frontier Models: 1 Stream vs Multi-Stream Drafted Decode (tok/s)"
-    x-axis ["Qwen3.8", "Ink2-Mini 1M", "DeepSeek 768B", "Hy4-flash 1M", "Ink2-Small 512K"]
-    y-axis "Aggregate Decode tok/s" 0 --> 120
-    bar [40.1, 35.5, 26.5, 18.4, 14.7]
-    bar [109.6, 97.9, 63.5, 52.1, 26.9]
-```
-
-*(Small model **`osmos1.7b`** scales from **101.0 → 544.6 tok/s (5.39×)** across `1 → 8` streams in `decode_bench.py`, and **96.5 → 363.9 tok/s (3.77×)** on full 256K multi-conversation `throughput_bench.py`.)*
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/multi_stream_scaling-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/multi_stream_scaling-light.png">
+  <img alt="Multi-Stream Decode Scaling: 1 vs 4 vs 8 Concurrent Streams" src="docs/charts/multi_stream_scaling-light.png">
+</picture>
 
 <details>
 <summary>Full pure-decode, multi-conversation throughput, and 4×8 concurrent coding agent tables</summary>
@@ -208,18 +205,39 @@ xychart-beta
 
 </details>
 
-### 4. Coding, Math, Tool-Calling & Long-Context Quality
+### 4. Real-World Coding Session Speed (Single Stream)
 
-Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine errors and 0 tool-parse errors across 1,704 items**). First bar = **HumanEval-164 (%)**, second bar = **GSM8K-100 (%)**:
+Replaying a real multi-turn coding session step-by-step through `osmos-api` (`tools/serve/session_bench.py --fast`, shipped defaults, speculative drafting enabled where available — 10/10 replays, 80/80 steps bit-exact, 0 loops):
 
-```mermaid
-xychart-beta
-    title "Coding & Math Quality at Shipped Defaults (HumanEval-164 & GSM8K-100, %)"
-    x-axis ["Ink2-Small", "Hy4-flash", "Ink2-Mini", "DeepSeek", "Qwen3.8", "osmos1.7b"]
-    y-axis "Score (%)" 0 --> 100
-    bar [93.9, 93.3, 92.1, 90.9, 90.2, 67.1]
-    bar [97.0, 98.0, 96.0, 99.0, 97.0, 94.0]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/session_speed-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/session_speed-light.png">
+  <img alt="Single-Stream Coding Session Decode Speed" src="docs/charts/session_speed-light.png">
+</picture>
+
+<details>
+<summary>Detailed single-stream session replay table (prefill, drafted vs plain decode, wall time, GPU memory)</summary>
+
+| Pack | Shipped mode | Median decode (`0.22.0`, drafted / plain) | Wall (`--fast`) | GPU Memory (flat) | Baseline check |
+| --- | --- | ---: | ---: | ---: | --- |
+| `osmos1.7b` | T=0.1, top\_k=50 | **91.9** tok/s (`92.5` greedy) | **10.5 s** | 6.3 GiB | 8/8 exact (`session-180`) |
+| `inkling-2-mini` | T=1.0, kv\_q8 | **81.1** tok/s (`86.7` greedy) | **29.2 s** | 30.8 GiB | 8/8 exact (`session-180`) |
+| `qwen38-ud-iq3_xxs` | greedy, 512K | **66.9** tok/s | **30.2 s** | 53.8 GiB | 8/8 exact (`session-180`) |
+| `osmos-evo-1017` | T=1.0, 1M | **37.0** sampled / **42.8** greedy tok/s | **74.2 / 70.8 s** | 18.1 GiB | 8/8 exact (`session-180`) |
+| `hy4-flash` | greedy, 1M | **35.3** tok/s | **39.8 s** | 27.8 GiB | 8/8 exact (`session-180`) |
+| `osmos-evo-inkling` | T=1.0, 512K kv\_q8 | **33.1** / 17.1 plain (`38.2` 256K greedy) | **94.7 s** (`80.0 s`) | 24.4 GiB | 8/8 `drafted == plain` |
+
+</details>
+
+### 5. Coding, Math, Tool-Calling & Long-Context Quality
+
+Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine errors and 0 tool-parse errors across 1,704 items**):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/quality_eval-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/quality_eval-light.png">
+  <img alt="Coding, Math, and Tool-Calling Quality at Shipped Defaults" src="docs/charts/quality_eval-light.png">
+</picture>
 
 <details>
 <summary>Full task eval (HumanEval / GSM8K / Agent-Tool-20), 256K–1M multi-needle recall, long-context prefill, and XDNA 2 NPU numbers</summary>
@@ -317,7 +335,7 @@ python3 tools/serve/session_bench.py --fixture <fixture.json> --config ~/Models/
   --pack <pack> --plain [--sampled] [--against <baseline.answers.json>]
 ```
 
-Generate token files for any pack with `bin/osmos-api --tokenize --model <first shard> < text`.
+Generate token files for any pack with `bin/osmos-api --tokenize --model <first shard> < text`. Regenerate the README charts into `docs/charts/` with `python3 tools/docs/make_charts.py`.
 
 | Path | Role |
 | --- | --- |
