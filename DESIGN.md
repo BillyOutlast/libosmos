@@ -7960,7 +7960,7 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   provenance: the Q8_0's and Q4_K_M's F32 tensors (norms, router, bias) against the BF16 GGUF's, bit for bit.
 - **references**: transformers' modeling_minicpm5_moe.py (the model: it runs here - 30 GB BF16 on the CPU), vLLM's
   minicpm5_moe (#69127) and qwen3_dspark, SGLang's (#52071), llama.cpp b12847 - read, not run, in
-  ~/bench/minicpm5/ref; they agree on every point below. the oracle: oracle/minicpm5_forward.py, torch F32 on a
+  ~/bench/minicpm5/ref; they agree on every point below. the oracle: oracle/mc5_forward.py, torch F32 on a
   GGUF's dequantized weights (the house's shape, hy4_forward.py's), a whole sequence and each piece on fixed inputs;
   KL / top-1 against the BF16 GGUF's run, and the transformers model on the release's safetensors once, a check of
   the oracle itself.
@@ -7968,8 +7968,9 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   scale_depth or dim_model_base: checked in all four references):
   - attention (every layer the same): rms(h) -> q [32 x 128], gate [4096], k, v [2 x 128]; NeoX rope (rotate-half,
     all 128 dims, base 5e6, no scaling); no q/k norm, no bias, no sink, no window; softmax(q k / sqrt(128)), 16 query
-    heads a KV head; the output [4096] times sigmoid(gate), elementwise, then attn_output. q35's attention exactly,
-    less its q/k norms.
+    heads a KV head; the output [4096] times sigmoid(gate), elementwise, then attn_output. the GGUF's gate its own
+    matrix (attn_gate): q4x_qk's narrow head (128, LFM3's) with the gate apart, the core's value gate (q35's), less
+    the q/k norms.
   - layer 0: SwiGLU 8,192. layers 1-27: the router F32 on the normed input, sigmoid, + exp_probs_b to choose 16 of
     160 (ties the lower expert), the weights the chosen sigmoids normalized (+1e-20) x 3.66; 16 SwiGLU experts of 512
     plus one shared (512, ungated, unscaled), summed. Hy4's MoE less its latent projections.
@@ -7991,7 +7992,7 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   `<|im_start|>assistant\n<think>\n` (thinking off: an empty think block), past turns' thinking kept; tools in the
   system turn as `<tools>` JSON lines; a call `<function name="f"><param name="p">v</param></function>` (a value with
   `<`, `&` or a newline in CDATA; non-strings JSON), several on lines of their own; results as `<tool_response>`
-  blocks in one user turn. new: chat_minicpm5.c / _parse.c, request_minicpm5.c, a kDialects row; the ChatML pieces
+  blocks in one user turn. new: chat_mc5.c / _parse.c, request_mc5.c, a kDialects row; the ChatML pieces
   shared with qwen's where the bytes are the same. efforts: thinking on / off (no levels). from the first run its
   calls go through session bench and agent bench, held to the record OpenBMB's preview set here (0 malformed in 69).
 - **the drafter (DSpark)**: 5 Qwen3 layers (D 2048, 32 / 2 heads of 128, q/k norms, NeoX rope base 5e6, SwiGLU
@@ -7999,7 +8000,8 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   1, 7, 13, 19, 25, concatenated (10,240) -> fc -> rms (hidden_norm) -> each layer's k (normed, roped) and v. a round:
   [anchor, mask (id 5) x 6] at the next positions, not causal, attending the context and the block; output norm;
   the head at all 7 places; a rank-256 markov term chained place to place (base_i + W2 W1[prev_i], prev_0 the anchor,
-  prev_{i+1} the pick); a confidence head sigmoid(proj [h_i ; W1[prev_i]] + b). the shared DFlash core (q4x, ink2,
+  prev_{i+1} the pick) - DFlash2's selector's pairwise term with its hidden projection taken out (its pred[prev] .
+  hp . succ[c], hp 1: W1 the pred rows, W2 the succ); a confidence head sigmoid(proj [h_i ; W1[prev_i]] + b). the shared DFlash core (q4x, ink2,
   lfm3's) carries it, extended, not copied: its dynamic convolutions optional (roles absent), DSpark's markov chain
   and confidence head as the core's second head mode (DeepSeek's cut rule where the maths is the same). two choices
   to measure, not assume: the markov term over the whole vocabulary (W2 read 7 times a round, 67 MB BF16) or the
@@ -8011,8 +8013,9 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   whole set resident: no membrane needed at these sizes, its path kept for small budgets), SwiGLU, argmax / top,
   the DFlash core. extended - q35's q/k pass with no norms (null = none; q35 / lfm3 bit for bit unchanged), the
   DFlash core's heads (above). new - none expected; a kernel turns up only if the A/B says so.
-- **the shape**: src/minicpm5/ and include/osmos/minicpm5/ (geometry, roles, forward), hip_engine_minicpm5.c in the
-  families table; q35's attention and Hy4's MoE called, not branched into; every allocation through the ledger,
+- **the shape**: the family `mc5` (the house's short ids: hy4, ink2, q35, lfm3) - src/mc5/ and include/osmos/mc5/
+  (geometry, roles, forward), hip_engine_mc5.c in the families table, the chat mchat_* (chat_mc5.h); the dialect
+  and the rig rows named minicpm5; q35's attention and Hy4's MoE called, not branched into; every allocation through the ledger,
   options not env knobs, files under ~300 lines (0.16.0's rules).
 - **out of scope for 0.23.0**: BF16 weights (no BF16 expert kernels; the GGUF is the reference only), an evo pack of
   our own (GPTQ / imatrix work on the release: later, as osmos-evo-hy4 was), the SFT / base checkpoints, MiniCPM5-2B
@@ -8022,7 +8025,7 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
   norms against the oracle; attention, MoE, the dense layer, each against the oracle by the piece; the forward
   (KL / top-1 at 2K and 32K against the BF16 run; split steps and rollback bit for bit); the engine (osmos-serve
   --budget auto, the shared engine tests over small_packs.h with Q4_K_M added, test_api's dialect cases); the
-  drafter against its oracle (oracle/minicpm5_dspark.py: drafts and confidences on fixed features), drafted ==
+  drafter against its oracle (oracle/mc5_dspark.py: drafts and confidences on fixed features), drafted ==
   plain bit for bit, sampled too; then the packs (packs.json, gpu_gib, the rig rows), the gate, the numbers.
 - **done when**: both packs install and serve; the forward's KL against BF16 stated (Q8_0 and Q4_K_M, wiki and the
   agent hold-out, the 0.21.2 method) and llama.cpp's on the same GGUF no better; drafted == plain; tool calls
