@@ -5,6 +5,8 @@
 //   REF_OUT=path   the run is the reference: every scored row's log-probabilities written (F32, [rows][vocab])
 //   REF=path       the run is a candidate: each scored row's KL(reference || run) over the vocabulary, the top-1
 //                  agreement (the lowest id among equals)
+//   DUMP=path      a record a row (kld's: kl F32 - 0 without REF, nll F32 the next token's, top I32 the run's argmax,
+//                  ref_top I32 the reference's or -1): tools/bench/kld_compare.py's, a mask applied there
 // prints the mean NLL of each next token (and with REF the KL's mean, its standard error, median and 99th
 // percentile). environment: BUDGET_GIB (a streaming family's expert budget, default 60).
 #include <hip/hip_runtime.h>
@@ -54,6 +56,8 @@ int main(int argc, char** argv) {
   FILE* lref = std::getenv("REF") ? std::fopen(std::getenv("REF"), "rb") : nullptr;
   CHECK(!std::getenv("REF_OUT") || lout);
   CHECK(!std::getenv("REF") || lref);
+  FILE* ldump = std::getenv("DUMP") ? std::fopen(std::getenv("DUMP"), "wb") : nullptr;
+  CHECK(!std::getenv("DUMP") || ldump);
   const uint32_t V = facts.vocab;
   std::vector<float> lp(V), rp(V);
   std::vector<double> kls;
@@ -72,7 +76,12 @@ int main(int argc, char** argv) {
       for (uint32_t v = 0; v < V; v++) z += std::exp((double) x[v] - mx);
       const double lz = mx + std::log(z);
       for (uint32_t v = 0; v < V; v++) lp[v] = (float) ((double) x[v] - lz);
-      nll -= lp[(uint32_t) ids[at + r + 1]], scored++;
+      const double row_nll = -lp[(uint32_t) ids[at + r + 1]];
+      nll += row_nll, scored++;
+      uint32_t top = 0;
+      for (uint32_t v = 0; v < V; v++) top = lp[v] > lp[top] ? v : top;
+      float rec_kl = 0.0f;
+      int32_t rec_ref = -1;
       if (lout) CHECK(std::fwrite(lp.data(), 4, V, lout) == V);
       if (lref) {
         CHECK(std::fread(rp.data(), 4, V, lref) == V);
@@ -83,11 +92,18 @@ int main(int argc, char** argv) {
           ta = rp[v] > rp[ta] ? v : ta, tb = lp[v] > lp[tb] ? v : tb;
         }
         kl += k, kls.push_back(k), agree += ta == tb;
+        rec_kl = (float) k, rec_ref = (int32_t) ta;
+      }
+      if (ldump) {
+        const float rf[2] = {rec_kl, (float) row_nll};
+        const int32_t ri[2] = {(int32_t) top, rec_ref};
+        CHECK(std::fwrite(rf, 4, 2, ldump) == 2 && std::fwrite(ri, 4, 2, ldump) == 2);
       }
     }
   }
   std::printf("NLL: %.5f over %llu tokens\n", nll / scored, (unsigned long long) scored);
   if (lout) std::fclose(lout);
+  if (ldump) std::fclose(ldump);
   if (lref) {
     std::sort(kls.begin(), kls.end());
     const double mean = kl / scored;

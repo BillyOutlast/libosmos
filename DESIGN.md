@@ -8119,3 +8119,47 @@ keys against the cache's ~0.08 (1 GB at 64K, ~5 ms).
   work itself: a 2,048-token chunk at 64K ~6e13 FLOPs over 28 layers, ~1 s at the matrix cores' peak - the kernel at
   ~25% of it. what is left: the kernel nearer its peak (2-3x at most), or a sparse read (LSA: maps the model has none
   of yet) - later work, stated in the README.
+
+### 0.23.0 step 6: the prompt's attention at depth (measured, 2026-12-03, low-power, Q4_K_M)
+
+the operator would not release with the 64K chunk at 15% of the 2K one's rate. measured first, not guessed: the GPU's
+timestamps read 0 here, so a microbenchmark (~/bench/minicpm5/attn_bench.hip: one layer's span path, a 2,048-token
+chunk at a depth, wall time to a sync, the output's FNV) and the ISA's instruction counts; the peaks measured
+(~/bench/minicpm5/wmma_peak.hip, wmma_lds.hip): the WMMA's 48 TFLOPS from registers, 40 with an operand from the LDS.
+the kernel was at 13.5 - a step's 32 keys ~1,470 instructions a wave, 32 of them WMMAs.
+
+what paid (a layer at 64K, the engine's paged cache; each the same bits unless said):
+- the row max and sum by DPP row_xmask (port.h's osmos_row_max / osmos_row_sum: __shfl_xor's ds_bpermute ran through
+  the LDS pipe the WMMAs' operands share; every kernel using them, the same lanes so the same bits): -4%.
+- MiniCPM5's 16-wave instance: native exp2 (log2(e) folded into the scale; KL to the old kernel 1.2e-3 at 32K on real
+  text, the two maths' own spread ~4e-3), spans of 8,192 keys (32 partial rows a token at 64K the merge's 1 GB a layer
+  - the parallelism of 2,048-key spans not needed at a prompt's chunk; 64 tokens at 64K no slower), pieces of 1,024
+  tokens: 160 -> 114 ms.
+- a row a pass leaves gets P 0 and alpha 1 (no O selects: x 1 and + 0 exact): -6%.
+- **transposed** (fa_span_t_kernel): S^T = K Q^T, O^T = V^T P^T - a lane a query row, the row's max and sum its
+  registers' and one permlanex16, P^T the next WMMA's B operand straight from registers (no LDS, no wave barrier),
+  the softmax's state a scalar a lane. 254 -> 209 VGPRs (occupancy 5 -> 7); the outputs 6e-8 relative of the old.
+- O's rescale skipped when no row's max moved (most steps on real text: the sinks): bigger on the model than here.
+- a step every row is past unmasked (a wave-uniform branch); P^T's halves by v_perm with a lane's selector.
+- the page looked up once a step (its 32 keys within one 512-key page: a scalar load), not a lookup a thread a key:
+  the paged cache's cost ~10% -> ~3%.
+
+tried, not kept (each A/B back to back - the GPU drifted ~10% over the afternoon; an A/B against an earlier number
+misleads): Q in LDS (the compiler spends the freed registers; occupancy no higher, slower), 64-key steps (spills),
+double-buffered K/V (registers: occupancy 7 -> 6), four QK chains (no latency to hide), 8-wave blocks (the same),
+packed-f16 dequant (the compiler's own already f16: 25% slower), 64 keys staged a barrier pair (occupancy 6),
+4,096-token steps (the matrices already full at 2,048: within 2%).
+
+where it stands: the kernel 85 ms a layer at 64K (paged), ~25 TFLOPS; the WMMAs alone from the LDS ~54 ms - the rest
+the ALU work beside them (on RDNA the WMMA shares the VALU: nothing overlaps it), and every remaining idea adds state
+past 214 VGPRs (7 waves a SIMD). frozen here. the model, a 2,048-token chunk at a depth (prefill tok/s / decode):
+
+| depth | before (low-power) | now (low-power) | now (performance) |
+| --- | ---: | ---: | ---: |
+| 2K | 2,283 / 68 | 2,407 / 84 | 2,791 / 84 |
+| 8K | 1,506 / 47 | 2,028 / 78 | 2,245 / 79 |
+| 16K | 1,011 / - | 1,472 / 65 | 1,679 / 66 |
+| 32K | 631 / 26 | 1,013 / 49 | 1,160 / 52 |
+| 64K | 354 / 17 | 631 / 31 | 718 / 34 |
+
+flat at depth is LSA's (a trained indexer, MiniCPM5's 16 query heads a key head in the list kernels) - a later release.

@@ -7,11 +7,13 @@ text's first --tokens tokens (the release's tokenizer.json, its BOS first: the t
 pass: each layer's output at the kept rows (the first 16, the last 64), the final norm's, the kept rows' logits. run
 with a venv holding transformers 5.25.1, torch, tokenizers and gguf (~/.venvs/mc5):
 
-  mc5_forward.py --ref DIR --gguf FILE --text FILE --tokens N --out FILE [--kv-q8] [--all-logits FILE]
-                 [--check-layer L --osmos DIR]
+  mc5_forward.py --ref DIR --gguf FILE (--text FILE | --ids FILE) --tokens N --out FILE [--kv-q8] [--all-logits FILE]
+                 [--logp-out FILE] [--check-layer L --osmos DIR]
 
 --ref: the release's config.json and tokenizer.json. --kv-q8: K and V through ggml's Q8_0 before the attention (osmos's
-cache). --all-logits: every row's logits too (F32, T x vocab: the KL runs' reference), raw. --check-layer L: the
+cache). --all-logits: every row's logits too (F32, T x vocab), raw. --ids: the ids given (comma separated: a hold-out's
+rendered trace), not a text's. --logp-out: rows 0 .. T - 2's log-probabilities (F32, (T - 1) x vocab, in double then
+rounded): tools/bench/ekld's REF, the KL runs' reference. --check-layer L: the
 reference's layer L alone on osmos's own input (DIR/h<L-1>.f32: osmos's residual after layer L - 1, T x D; layer 0
 the embedding's), against osmos's layer L (DIR/h<L>.f32): a layer's maths apart from what earlier layers' near-ties
 moved - each row's error, the worst rows named."""
@@ -89,11 +91,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", required=True, help="the release's config.json and tokenizer.json")
     ap.add_argument("--gguf", required=True)
-    ap.add_argument("--text", required=True)
+    ap.add_argument("--text", help="a text (its ids the release's tokenizer's, BOS first)")
+    ap.add_argument("--ids", help="the ids themselves (comma separated, as tools/bench/ekld reads them): not --text")
     ap.add_argument("--tokens", type=int, default=2048)
     ap.add_argument("--out", required=True)
     ap.add_argument("--kv-q8", action="store_true", help="K and V through ggml's Q8_0 (osmos's cache)")
     ap.add_argument("--all-logits", help="every row's logits, raw F32 T x vocab")
+    ap.add_argument("--logp-out", help="rows 0 .. T - 2's log-probabilities, F32 (T - 1) x vocab: tools/bench/ekld's REF")
     ap.add_argument("--check-layer", type=int, default=-1)
     ap.add_argument("--osmos", help="osmos's dumped residuals (DIR/h<L>.f32)")
     a = ap.parse_args()
@@ -102,8 +106,13 @@ def main():
     from transformers import AutoConfig, AutoModelForCausalLM
     from transformers.models.minicpm5_moe import modeling_minicpm5_moe as mod
 
-    text = open(a.text, encoding="utf-8").read()
-    ids = [BOS] + Tokenizer.from_file(os.path.join(a.ref, "tokenizer.json")).encode(text, add_special_tokens=False).ids
+    if not a.text and not a.ids:
+        raise SystemExit("--text or --ids")
+    if a.ids:
+        ids = [int(x) for x in open(a.ids).read().split(",") if x.strip()]
+    else:
+        text = open(a.text, encoding="utf-8").read()
+        ids = [BOS] + Tokenizer.from_file(os.path.join(a.ref, "tokenizer.json")).encode(text, add_special_tokens=False).ids
     ids = ids[: a.tokens]
     T = len(ids)
     config = AutoConfig.from_pretrained(a.ref)
@@ -163,6 +172,11 @@ def main():
         with open(a.all_logits, "wb") as f:
             for i in range(0, T, 256):
                 f.write((hn[i:i + 256] @ head.T).numpy().astype(np.float32).tobytes())
+    if a.logp_out:  # (in double, then F32: ekld's own log-softmax)
+        with open(a.logp_out, "wb") as f:
+            for i in range(0, T - 1, 256):
+                x = (hn[i:min(i + 256, T - 1)] @ head.T).double()
+                f.write(torch.log_softmax(x, -1).numpy().astype(np.float32).tobytes())
     write(a.out, {"ids": np.array(ids, np.float32), "rows": np.array(rows, np.float32), "taps": taps,
                   "final": hn[rows].numpy(), "logits": logits})
     print(f"{a.out}: {T} ids, {len(rows)} rows kept, {L} layers' taps")
