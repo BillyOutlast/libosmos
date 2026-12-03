@@ -61,12 +61,20 @@ __device__ inline osmos_fb osmos_load_b_s(const _Float16* frag, int stride) {
 constexpr int osmos_slots = 8;
 __device__ constexpr int osmos_slot(int j) { return j; }
 __device__ inline int osmos_slot_row(int s) { return 2 * s + threadIdx.x % 32 / 16; }
+// lane ^ o within its row of 16 (o < 16): DPP's row_xmask - a VALU op, not __shfl_xor's ds_bpermute through the LDS
+// (the WMMA operands' pipe); the same lanes, so the same values
+template <int O>
+__device__ inline float osmos_xor16(float v) {
+  static_assert(O > 0 && O < 16, "within a row of 16");
+  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + O, 0xf, 0xf, false));
+}
 __device__ inline float osmos_row_max(float v) {  // over the lanes holding the row's other columns
-  for (int o = 1; o < 16; o <<= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+  v = fmaxf(v, osmos_xor16<1>(v)), v = fmaxf(v, osmos_xor16<2>(v));
+  v = fmaxf(v, osmos_xor16<4>(v)), v = fmaxf(v, osmos_xor16<8>(v));
   return v;
 }
 __device__ inline float osmos_row_sum(float v) {
-  for (int o = 1; o < 16; o <<= 1) v += __shfl_xor(v, o, 32);
+  v += osmos_xor16<1>(v), v += osmos_xor16<2>(v), v += osmos_xor16<4>(v), v += osmos_xor16<8>(v);
   return v;
 }
 
