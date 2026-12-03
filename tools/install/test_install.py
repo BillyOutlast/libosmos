@@ -349,6 +349,16 @@ class Fetch(unittest.TestCase):
             os.remove(os.path.join(os.path.dirname(part), "big.gguf"))
             self.assertEqual(open(self.run_fetch(d, self.Server(self.BODY, honour=False)), "rb").read(), self.BODY)
 
+    def test_under_a_folder(self):
+        """a file past the CLI's size under a folder of its repo (DeepSeek's engram/...gguf_file, 202 GB): the folder
+        made in a fresh cache, the file fetched whole"""
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            e = dict(self.entry(), path="engram/big.gguf_file")
+            p = self.run_fetch(d, self.Server(self.BODY), e)
+            self.assertEqual(p, os.path.join(fetch.cache(d, e), "engram", "big.gguf_file"))
+            self.assertEqual(open(p, "rb").read(), self.BODY)
+
     def test_short_and_wrong_refused(self):
         import fetch
         with tempfile.TemporaryDirectory() as d:
