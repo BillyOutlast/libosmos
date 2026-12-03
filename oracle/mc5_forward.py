@@ -8,9 +8,13 @@ pass: each layer's output at the kept rows (the first 16, the last 64), the fina
 with a venv holding transformers 5.25.1, torch, tokenizers and gguf (~/.venvs/mc5):
 
   mc5_forward.py --ref DIR --gguf FILE --text FILE --tokens N --out FILE [--kv-q8] [--all-logits FILE]
+                 [--check-layer L --osmos DIR]
 
 --ref: the release's config.json and tokenizer.json. --kv-q8: K and V through ggml's Q8_0 before the attention (osmos's
-cache). --all-logits: every row's logits too (F32, T x vocab: the KL runs' reference), raw."""
+cache). --all-logits: every row's logits too (F32, T x vocab: the KL runs' reference), raw. --check-layer L: the
+reference's layer L alone on osmos's own input (DIR/h<L-1>.f32: osmos's residual after layer L - 1, T x D; layer 0
+the embedding's), against osmos's layer L (DIR/h<L>.f32): a layer's maths apart from what earlier layers' near-ties
+moved - each row's error, the worst rows named."""
 import argparse
 import os
 import sys
@@ -90,6 +94,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--kv-q8", action="store_true", help="K and V through ggml's Q8_0 (osmos's cache)")
     ap.add_argument("--all-logits", help="every row's logits, raw F32 T x vocab")
+    ap.add_argument("--check-layer", type=int, default=-1)
+    ap.add_argument("--osmos", help="osmos's dumped residuals (DIR/h<L>.f32)")
     a = ap.parse_args()
     torch.set_grad_enabled(False)
     from tokenizers import Tokenizer
@@ -119,6 +125,20 @@ def main():
     rot = mod.MiniCPM5MoeRotaryEmbedding(config=config)
     cos_sin = rot(h, pos)
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None]
+    if a.check_layer >= 0:
+        l = a.check_layer
+        if l:
+            h = torch.from_numpy(np.fromfile(os.path.join(a.osmos, f"h{l - 1}.f32"), np.float32).reshape(1, T, D))
+        got = np.fromfile(os.path.join(a.osmos, f"h{l}.f32"), np.float32).reshape(T, D)
+        layer = model.model.layers[l].to_empty(device="cpu").float()
+        layer.load_state_dict(layer_state(g, l, config.mlp_layer_types[l] == "dense", H, hd), strict=True)
+        out = layer(h, attention_mask=mask, position_ids=pos, position_embeddings=cos_sin)
+        ref = (out[0] if isinstance(out, tuple) else out)[0].numpy()
+        err = np.abs(ref - got).max(1) / np.abs(ref).max()
+        worst = np.argsort(-err)[:4]
+        print(f"layer {l} on osmos's input: max error {err.max():.3g} of the largest; median row {np.median(err):.3g}; "
+              f"rows past 1e-3: {(err > 1e-3).sum()} of {T}; worst rows {list(worst)} ({', '.join(f'{err[r]:.2g}' for r in worst)})")
+        return
     rows = sorted(set(range(min(KEEP_FIRST, T))) | set(range(max(0, T - KEEP_LAST), T)))
     taps = np.zeros((L, len(rows), D), np.float32)
     for l in range(L):

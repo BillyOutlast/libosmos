@@ -8030,3 +8030,25 @@ OpenBMB's DSpark drafter, in this release. a new family: a minor version.
 - **done when**: both packs install and serve; the forward's KL against BF16 stated (Q8_0 and Q4_K_M, wiki and the
   agent hold-out, the 0.21.2 method) and llama.cpp's on the same GGUF no better; drafted == plain; tool calls
   through session and agent bench with no malformed call; README / CHANGELOG with numbers measured at low-power.
+
+### 0.23.0 step 2: the forward, against transformers' (measured, 2026-12-03, low-power)
+
+src/mc5: the dense tensors uploaded, the routed experts behind the membrane (whole at Q4_K_M: route_tok's tables), one
+attention core for every layer (GQA 32 / 2 over the paged Q8_0 rows, the value gate - one kernel for a prompt and a
+decode: 16 query heads a key head is past the decode-apart kernels' groups), q4x_qk's narrow head with no norms, Hy4's
+MoE dispatch without the latent (the router F32 on the matvec in both maths), ops_add then ops_rms between blocks (no
+post-norm: no fused kernel takes it - a later launch saving). the reference oracle/mc5_forward.py (transformers 5.25.1's
+modeling_minicpm5_moe.py, a layer at a time, F32 on the GGUF's values, K and V through Q8_0):
+
+- **each layer on osmos's own input** (--check-layer, the decode's math on 64 ids, layers 0, 1, 2, 5, 13, 27): within
+  6.6e-4 of the largest, no row past 1e-3 - the attention kernel's f16 products (row 0 attends itself alone: its output
+  V rounded, 4.7e-4). no layer's maths off.
+- **the logits** (the last 64 rows): a read 64 ids KL mean 2.2e-3, max 0.019, top-1 63 / 64; 2,048 ids 4.1e-3, 0.030,
+  62 / 64; a decode's 2.8e-3 / 4.3e-3, max 0.015 / 0.049, 62 / 63. the spread a MoE's: 27 layers of top-16 of 160 flip
+  near-ties, every later row moved (Hy4's the same; its read 0.019 - 0.33). test_mc5_forward_gpu's bounds twice these.
+- **mutations**: the shared expert dropped - KL mean 10.5, top-1 0 / 64; q and its gate swapped - 9.3, 0 / 64. the
+  bounds 1,000x below a wrong term.
+- the bits: three read steps the one step's, two sequences in a step each its own, a rollback, a state saved and
+  loaded, a mark - each bit for bit.
+- later, measured first: a decode attention kernel at 16 a key head (its F32 products: the f16 rounding gone, and its
+  speed), the residual add fused with the next norm.

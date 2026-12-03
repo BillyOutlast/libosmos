@@ -1,0 +1,114 @@
+/* the mc5 forward's and sequence's insides (hip_mc5_make.c: the forward made; hip_mc5_step.c: its step;
+   hip_mc5_layer.c: a layer's blocks; hip_mc5_moe.c: its MoE; hip_mc5_seq.c: a sequence) */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/gpu/attn_core.h"
+#include "osmos/gpu/bufs.h"
+#include "osmos/gpu/overflow.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/mc5/forward.h"
+#include "osmos/mem/experts.h"
+#include "osmos/mem/kv_pool_hip.h"
+#include "osmos/mem/ledger_hip.h"
+#include "osmos/model/moe_route.h"
+
+#define F sizeof(float)
+#define MC5_EXPERT_READERS 12 /* the membrane's readers past the budget (Hy4's, Inkling's) */
+
+struct Mc5Forward
+{
+  OsmosLedger *ledger; /* borrowed (Mc5Options'): every allocation of the forward, its sequences and its drafter */
+  const Mc5Weights *w;
+  uint32_t max_tokens, max_ctx, logit_rows;
+  void **dev;     /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
+  Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
+  void *st;       /* the step's stream */
+  void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
+  AttnCore *attn; /* every layer's: GQA over the paged Q8_0 rows, the value gate */
+  float *attn_scratch;
+  /* the paged KV: every layer's K and V slabs over one pool's pages */
+  KvPool *kv_pool;
+  uint64_t kv_bytes;
+  bool kv_full;
+  void *kc[MC5_MAX_LAYERS], *vc[MC5_MAX_LAYERS];
+  /* the routed experts (experts.h): units [MoE layer][expert]; every one resident (whole): their addresses' device
+     table [MoE layer][gate, up, down][expert] (route_tok's) and its host copy; else the membrane's per step */
+  Experts ex;
+  int *xfds;
+  bool whole, q8;
+  const void **exp_tab, **h_tab;
+  const void *(*h_ex)[POOL_PARTS];
+  uint64_t fixed_bytes, pinned_bytes;
+  /* a read's routing on the host (moe_route) and the MoE tables' staging */
+  uint32_t *h_estart, *h_by, *h_run;
+  int32_t *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
+  uint64_t *rkey;
+  MoeEntry *h_ent;
+  uint8_t *moe_build, *moe_pin, *moe_dev;
+  uint64_t moe_cap;
+  int32_t *pin_idx;
+  float *pin_w;
+  /* the read math's f16 inputs (the widest matrix input, MM_MAX_TOKENS rows), the experts' gathered slots, f16's
+     overflow and the router's fault (one buffer: fault = overflow + 1), read with one copy */
+  void *x16, *xe16;
+  int32_t *overflow, *fault, *pin_flags;
+  OverflowFlag ovf;
+  /* a step's buffers (max_tokens rows) */
+  int32_t *tok, *pin_tok;
+  float *h, *xn, *y, *q, *gate, *k, *v, *qr, *kr, *att;
+  float *ga, *up, *act, *logit_r, *wtok, *xg, *eg_g, *eg_u, *eg_h, *eg_y, *wsel, *rsum, *sh;
+  int8_t *xq, *hq; /* a decode's int8 experts: rows rounded, codes and block scales */
+  float *xqd, *hqd;
+  int32_t *idx, *gidx, *sidx, *cnt, *xrow;
+  void **wptr;
+  float *hk, *xf, *logits, *pin_logits; /* the kept rows' residuals, final norm, logits */
+  int32_t *slot, *ids;
+  void *argmax;
+  uint32_t rows;
+  mc5_tap_fn tap;
+  void *tap_arg;
+  OsmosProbe probe;
+  void *probe_arg;
+  GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made; freed from it */
+};
+
+struct Mc5Seq
+{
+  GpuBufs bufs;
+  Mc5Forward *f;
+  KvSeqPages kv; /* its pages in the forward's pool */
+  int32_t pos;
+  uint32_t back, prompt_end;
+  bool broken;
+};
+
+/* a step's runs: each sequence's tokens at rows off .. off + len - 1 of the step */
+typedef struct Mc5Run
+{
+  Mc5Seq *s;
+  uint32_t off, len;
+} Mc5Run;
+
+bool mc5_alloc(GpuBufs *b, void *p, uint64_t bytes);
+bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes);
+/* y = W x for n tokens: a decode's the matvec, a read's the matrix cores where mm takes the type and shape */
+bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
+             bool read);
+/* a named step to the probe, the stream waited for: true without one */
+bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
+/* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the
+   next layer's attention norm (or none past the last) into xn after */
+bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read);
+/* the MoE layer's router, routed experts and shared expert on xn, their sum into y */
+bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read);
+uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
+uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
+bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
+
+static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
+{
+  return f->dev[t - f->w->model->tensors];
+}
+static inline const float *mc5_fv(const Mc5Forward *f, const GgufTensor *t) { return (const float *)mc5_dev(f, t); }
