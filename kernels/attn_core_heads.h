@@ -622,12 +622,19 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const
   // v_perm's selectors (bytes 0-3 its second operand's, 4-7 its first's): half 0 [own, other], half 1 [other, own]
   const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u, sel1 = hf ? 0x03020706u : 0x07060302u;
   osmos_fa qa[kHead / kTile];  // Q^T's B operands: a lane its row's 16 dims a k-step (A's and B's fragments alike)
-  {
-    const float* qr = q + ((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead;
+  {  // a row's 128 floats in 16-byte loads under one check (not a guarded load a value): the same values
+    const float4* qr = (const float4*) (q + ((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead);
+    float4 v[kHead / 4];
+#pragma unroll
+    for (int i = 0; i < kHead / 4; i++) v[i] = tl < nt ? qr[i] : float4{0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int g = 0; g < kHead / kTile; g++)
 #pragma unroll
-      for (int e = 0; e < kTile; e++) qa[g][e] = (_Float16) (tl < nt ? qr[g * kTile + e] : 0.0f);
+      for (int e = 0; e < kTile / 4; e++) {
+        const float4 x = v[g * kTile / 4 + e];
+        qa[g][4 * e] = (_Float16) x.x, qa[g][4 * e + 1] = (_Float16) x.y;
+        qa[g][4 * e + 2] = (_Float16) x.z, qa[g][4 * e + 3] = (_Float16) x.w;
+      }
   }
   float m = -INFINITY, l = 0.0f;
   SpanRaw<HD, W> raw;
