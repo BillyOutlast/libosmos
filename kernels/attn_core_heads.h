@@ -447,14 +447,7 @@ __device__ inline void span_store(const SpanRaw<HD, W>& w, _Float16* ks, _Float1
 // a row's update by one step's 32 keys (fa_span_kernel's): its scores (s0 the first 16 keys', s1 the next) masked
 // past its position, the running max and sum, O += P V - only the rows upd selects (the rest's m, l, O untouched:
 // the WMMA's other rows' results dropped)
-// E2: the scores in log2 units (scale's log2(e) folded in) and the native exp2 - one instruction, not expf's range
-// reduction; m in log2 units (the kernel's ml written back in e's)
-template <bool E2>
-__device__ inline float span_exp(float x) {
-  if constexpr (E2) return __builtin_amdgcn_exp2f(x);
-  else return expf(x);
-}
-template <int HD, bool E2 = false>
+template <int HD>
 __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32_t G, uint32_t nt, uint32_t first,
                                  const bool* upd, uint32_t kb, float scale, const _Float16* vt, _Float16* pw, float* m,
                                  float* l, f8* o) {
@@ -479,12 +472,12 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
       if (osmos_slot(j) == r) {
         // a row the pass leaves (not upd): P 0 and alpha 1 - its O the same values, no select of its own
         const bool none = !upd[r] || mn == -INFINITY;
-        const float p0 = none ? 0.0f : span_exp<E2>(sv[j] - mn), p1 = none ? 0.0f : span_exp<E2>(sv[8 + j] - mn);
+        const float p0 = none ? 0.0f : expf(sv[j] - mn), p1 = none ? 0.0f : expf(sv[8 + j] - mn);
         sum += p0, sum += p1;
         pw[osmos_acc_row(j) * kSpanKeyLds + osmos_acc_col(j)] = (_Float16) p0;
         pw[osmos_acc_row(j) * kSpanKeyLds + kTile + osmos_acc_col(j)] = (_Float16) p1;
       }
-    alpha[r] = !upd[r] || mn == -INFINITY ? 1.0f : span_exp<E2>(m[r] - mn);
+    alpha[r] = !upd[r] || mn == -INFINITY ? 1.0f : expf(m[r] - mn);
     const float ln = l[r] * alpha[r] + osmos_row_sum(sum);
     if (upd[r]) m[r] = mn, l[r] = ln;
   }
@@ -509,11 +502,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
                                                                    const int32_t* pages, uint32_t page_shift,
                                                                    float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;
-#ifndef SPAN_E2
-#define SPAN_E2 1
-#endif
-  constexpr bool kE2 = SPAN_E2 && W == kSpanWavesWide;
-  if constexpr (kE2) scale *= 1.4426950408889634f;  // log2(e)  // a wave a row tile, all of O's columns
+  // a wave a row tile, all of O's columns
   static_assert(kSpanItems<HD, W> * W * 16 * kLoad == kTile * HD, "a half's values the threads' whole items");
   __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
   __shared__ __attribute__((aligned(32))) _Float16 ps[W][kTile * kSpanKeyLds];
@@ -573,7 +562,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
         upd[r] = pass0 ? at >= (int32_t) last : at == p;
         mine |= upd[r];
       }
-      if (__any(mine)) span_tile<HD, kE2>(s0, s1, rt, G, nt, first, upd, kb, scale, vt, ps[wave], m, l, o);
+      if (__any(mine)) span_tile<HD>(s0, s1, rt, G, nt, first, upd, kb, scale, vt, ps[wave], m, l, o);
       if (!diag) break;
     }
   }
@@ -583,12 +572,145 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
     const uint32_t r = rt * kTile + osmos_acc_row(j), R = t0 * G + r;
     if (r >= nt * G) continue;
     if (osmos_acc_col(j) == 0)
-      ml[(base + R) * 2] = kE2 ? m[osmos_slot(j)] * 0.6931471805599453f : m[osmos_slot(j)],
-      ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
+      ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
 #pragma unroll
     for (int c = 0; c < kCols; c++)
       po[(base + R) * kHead + c * kTile + osmos_acc_col(j)] = o[c][j];
   }
+}
+
+// fa_span_kernel transposed (16 query heads a key head, a wave a token's heads): S^T = K Q^T and O^T = V^T P^T - a
+// lane a query row (lane % 16), its step's 32 keys 8 a tile its own and 8 its other half's (key 2 j + lane / 16). the
+// row's max and sum its registers' and one exchange with its other half (permlanex16), P^T the next WMMA's B operand
+// from registers (no LDS, no wave barrier), the running max, sum and O's rescale a scalar a lane. scores in log2
+// units (exp2; m written back in e's). V's keys past a position zeroed per pass as fa_span_kernel's
+__device__ inline float span_other_half(float v) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u,
+                                                                  0xfedcba98u, false, false));
+}
+__device__ inline uint32_t span_other_half_u(uint32_t v) {
+  return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, false);
+}
+template <int HD, int W>
+__global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                                           uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
+                                                           uint32_t pos0, uint32_t tt, const int32_t* pages,
+                                                           uint32_t page_shift, float scale, float* ml, float* po) {
+  constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;
+  static_assert(kSpanItems<HD, W> * W * 16 * kLoad == kTile * HD, "a half's values the threads' whole items");
+  scale *= 1.4426950408889634f;  // log2(e)
+  __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
+  const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, sp = blockIdx.z;
+  const uint32_t wave = threadIdx.x / 32, rt = wave, lane = threadIdx.x % 32, hf = lane / 16;
+  const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, first = pos0 + t0, top = first + nt - 1;
+  const uint32_t span = span_len(G), k0 = sp * span;
+  if (k0 > top) return;
+  const uint32_t k1 = k0 + span < top + 1 ? k0 + span : top + 1;
+  const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
+  const Keys keys{nullptr, 1, 0, 0, top + 1, 0, 0, pages, page_shift};
+  const uint32_t r = rt * kTile + lane % 16, tl = r / G;  // the lane's query row, its token
+  const int32_t lim = tl < nt ? (int32_t) (first + tl) : -1;
+  osmos_fa qa[kHead / kTile];  // Q^T's B operands: a lane its row's 16 dims a k-step (A's and B's fragments alike)
+  {
+    const float* qr = q + ((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead;
+#pragma unroll
+    for (int g = 0; g < kHead / kTile; g++)
+#pragma unroll
+      for (int e = 0; e < kTile; e++) qa[g][e] = (_Float16) (tl < nt ? qr[g * kTile + e] : 0.0f);
+  }
+  float m = -INFINITY, l = 0.0f;
+  SpanRaw<HD, W> raw;
+  span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, k0, k1);
+  f8 o[kCols] = {};
+  for (uint32_t kb = k0; kb < k1; kb += kSpanKeys) {
+    __syncthreads();
+    span_store<HD, W>(raw, ks, vt);
+    __syncthreads();
+    if (kb + kSpanKeys < k1) span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, kb + kSpanKeys, k1);
+    f8 s0 = {}, s1 = {};
+    for (int g = 0; g < kHead / kTile; g++) {
+      s0 = osmos_mma(osmos_load_a(ks + g * kTile, kRowLds), qa[g], s0);
+      s1 = osmos_mma(osmos_load_a(ks + kTile * kRowLds + g * kTile, kRowLds), qa[g], s1);
+    }
+    float sv[2][8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int32_t key = (int32_t) (kb + 2 * j + hf);
+      sv[0][j] = key <= lim ? s0[j] * scale : -INFINITY;
+      sv[1][j] = key + kTile <= lim ? s1[j] * scale : -INFINITY;
+    }
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; j++) mx = fmaxf(mx, fmaxf(sv[0][j], sv[1][j]));
+    mx = fmaxf(mx, span_other_half(mx));
+    const uint32_t last = kb + kSpanKeys - 1;
+    const bool diag = last > first;
+    int32_t p = (int32_t) (top < last ? top : last - 1) + 1;
+    for (bool pass0 = true;; pass0 = false) {
+      if (!pass0) {
+        if (--p < (int32_t) kb || p < (int32_t) first) break;
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < (uint32_t) kHead * kSpanKeys; i += W * 32) {
+          const uint32_t d = i / kSpanKeys, k = i % kSpanKeys;
+          if (kb + k > (uint32_t) p) vt[d * kSpanKeyLds + k] = (_Float16) 0.0f;
+        }
+        __syncthreads();
+      }
+      const bool upd = pass0 ? lim >= (int32_t) last : lim == p;
+      if (__any(upd)) {
+        const float mn = fmaxf(m, mx);
+        const bool none = !upd || mn == -INFINITY;  // (a row the pass leaves: P 0, alpha 1 - its O the same values)
+        const float alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
+        float sum = 0.0f;
+        osmos_fb pb[2];
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+          uint32_t own[4];
+#pragma unroll
+          for (int j = 0; j < 8; j += 2) {
+            const float a = none ? 0.0f : __builtin_amdgcn_exp2f(sv[t][j] - mn);
+            const float b = none ? 0.0f : __builtin_amdgcn_exp2f(sv[t][j + 1] - mn);
+            sum += a, sum += b;
+            const _Float16 ha = (_Float16) a, hb = (_Float16) b;
+            own[j / 2] = (uint32_t) __builtin_bit_cast(uint16_t, ha) | (uint32_t) __builtin_bit_cast(uint16_t, hb) << 16;
+          }
+#pragma unroll
+          for (int w = 0; w < 4; w++) {
+            const uint32_t oth = span_other_half_u(own[w]);
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+              const _Float16 mine = __builtin_bit_cast(_Float16, (uint16_t) (own[w] >> (16 * e)));
+              const _Float16 them = __builtin_bit_cast(_Float16, (uint16_t) (oth >> (16 * e)));
+              const int j = 2 * w + e;  // keys 2 j (half 0's) and 2 j + 1 (half 1's)
+              pb[t][2 * j] = hf ? them : mine;
+              pb[t][2 * j + 1] = hf ? mine : them;
+            }
+          }
+        }
+        sum += span_other_half(sum);
+        if (upd) l = l * alpha + sum, m = mn;
+        const bool rescale = __any(alpha != 1.0f);  // (no row's max moved: O times 1, the same values - skipped)
+#pragma unroll
+        for (int c = 0; c < kCols; c++) {
+          f8 x = o[c];
+          if (rescale)
+#pragma unroll
+            for (int j = 0; j < 8; j++) x[j] *= alpha;
+          const _Float16* vb = vt + c * kTile * kSpanKeyLds;
+          x = osmos_mma(osmos_load_a(vb, kSpanKeyLds), pb[0], x);
+          o[c] = osmos_mma(osmos_load_a(vb + kTile, kSpanKeyLds), pb[1], x);
+        }
+      }
+      if (!diag) break;
+    }
+  }
+  if (r >= nt * G) return;
+  const uint64_t base = ((uint64_t) sp * kv_heads + kvh) * n_tok * G, R = (uint64_t) t0 * G + r;
+  if (!hf) ml[(base + R) * 2] = m * 0.6931471805599453f, ml[(base + R) * 2 + 1] = l;
+#pragma unroll
+  for (int c = 0; c < kCols; c++)
+#pragma unroll
+    for (int j = 0; j < 8; j++) po[(base + R) * kHead + c * kTile + 2 * j + hf] = o[c][j];
 }
 
 // a (token, head)'s spans merged in order (fa_merge_kernel's, by span)
@@ -781,7 +903,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       float *ml = scratch, *po = scratch + (uint64_t) 2 * ps * kv_heads * n * G;
       const uint64_t at = (uint64_t) t0 * heads * HD;
       if (W == kSpanWavesWide)
-        fa_span_kernel<HD, kSpanWavesWide><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
+        fa_span_t_kernel<HD, kSpanWavesWide><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
             q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
             po);
       else
