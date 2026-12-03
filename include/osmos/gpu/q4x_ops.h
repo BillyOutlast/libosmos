@@ -376,7 +376,8 @@ q4x_rope
 
 q4x_qk
   qfull a token's attn_q: each head's q (dim) then its gate (dim), head after head. q[t][h] = rope(rms_norm(q) q_norm),
-  gate[t][h] its gate; k_out[t][g] = rope(rms_norm(k[t][g]) k_norm) (k_out may be a cache's row pos0). rope: the first
+  gate[t][h] its gate; k_out[t][g] = rope(rms_norm(k[t][g]) k_norm) (k_out may be a cache's row pos0). q_norm and
+  k_norm NULL (both, never one): no norm - q[t][h] = rope(q), k_out = rope(k) (MiniCPM5's); eps then unread. rope: the first
   rope->dim of a head, pairs (i, i + dim / 2), angle (pos0 + t) theta_i, theta_i = theta_scale^i as ggml builds it (a
   running product; YaRN's as q4x_rope says); IMRoPE's sections all the token's position (text) - this rotation. heads 0:
   the keys alone (qfull, q and gate unread: the MTP head's cache seeding). gate NULL: qfull plain q, a head after a head

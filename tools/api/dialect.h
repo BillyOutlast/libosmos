@@ -50,3 +50,4 @@ bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_lfm3(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_hy4(const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_mc5(const Json *body, Request *r, char err[OSMOS_ERR]);
