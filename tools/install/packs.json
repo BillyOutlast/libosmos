@@ -242,7 +242,16 @@
                         "sha256": "afd1cc94b7b5f0be4708ea9fb12f7b555acd60e3d2cd198706b5f740099c2468"},
     "ink2-mini-lib-s": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
                         "path": "inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf", "bytes": 12149669376,
-                        "sha256": "54cf24085630ab356091f381d039f1c2ba1108c534716d12d6bd44b788d4b0ab"}
+                        "sha256": "54cf24085630ab356091f381d039f1c2ba1108c534716d12d6bd44b788d4b0ab"},
+    "minicpm5-q8_0": {"repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "revision": "9f0e57b2c67d789c4d746ea10090653fa37886c9",
+                      "path": "MiniCPM5-15B-A2.5B-Q8_0.gguf", "bytes": 15971711008,
+                      "sha256": "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03"},
+    "minicpm5-q4_k_m": {"repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "revision": "9f0e57b2c67d789c4d746ea10090653fa37886c9",
+                        "path": "MiniCPM5-15B-A2.5B-Q4_K_M.gguf", "bytes": 9115883936,
+                        "sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"},
+    "minicpm5-dspark": {"repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "revision": "fbb7871fae0a29ca526185497e6aafe15e024e99",
+                        "path": "MiniCPM5-15B-A2.5B-DSpark.gguf", "bytes": 862445472,
+                        "sha256": "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e"}
   },
   "aliases": {"osmos-evo": "osmos-evo-1017", "osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b"},
   "packs": {
@@ -352,6 +361,20 @@
       "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
       "rig": {"id": "inkling-2-mini-liberated-s", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini-lib-s"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+    },
+    "minicpm5-q8_0": {
+      "title": "OpenBMB MiniCPM5-15B-A2.5B (OpenBMB's Q8_0) with its DSpark drafter, every expert in memory, 512K context",
+      "shards": ["minicpm5-q8_0"], "gpu_gib": 14,
+      "table": null, "picks": null, "drafter": ["minicpm5-dspark"], "drafter_kind": "dflash", "overlay": null,
+      "rig": {"id": "minicpm5-l", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["minicpm5-q8"]},
+      "settings": {"max_context": 524288, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95}
+    },
+    "minicpm5-q4_k_m": {
+      "title": "OpenBMB MiniCPM5-15B-A2.5B (OpenBMB's Q4_K_M) with its DSpark drafter, every expert in memory, 512K context",
+      "shards": ["minicpm5-q4_k_m"], "gpu_gib": 12,
+      "table": null, "picks": null, "drafter": ["minicpm5-dspark"], "drafter_kind": "dflash", "overlay": null,
+      "rig": {"id": "minicpm5", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["minicpm5-q4"]},
+      "settings": {"max_context": 524288, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95}
     }
   }
 }

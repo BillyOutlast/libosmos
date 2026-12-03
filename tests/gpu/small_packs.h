@@ -19,9 +19,9 @@ static const SmallPack kSmallPacks[] = {
     {"osmos1.7b", "/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf", nullptr},  // 0.17.1: v-r15, Q8_0
     {"inkling-2-mini", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf",
      "/Models/osmos/inkling-2-mini/ink2-mini-mtp-q8.gguf"},
-    // 0.23.0: OpenBMB's Q4_K_M (its downloaded place until the installer's pack row: then the pack's)
-    {"minicpm5", "/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-     "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf"},
+    // 0.23.0: OpenBMB's Q4_K_M with its DSpark (the installer's minicpm5-q4_k_m pack)
+    {"minicpm5", "/Models/osmos/minicpm5-q4_k_m/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+     "/Models/osmos/minicpm5-q4_k_m/MiniCPM5-15B-A2.5B-DSpark.gguf"},
 };
 
 static std::string small_pack_path(const SmallPack& p) {
