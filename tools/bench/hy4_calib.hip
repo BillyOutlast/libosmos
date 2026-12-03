@@ -5,7 +5,8 @@
 //   hy4_calib <GGUF> <ids: int32 file> [S=2048]
 //   HESS=dir        GPTQ's sums: X^T X of each dense matrix's input, float64 [dim][dim], dir/blk.<L>.<step>.f64 (steps:
 //                   attn_x, q_x, attn_out_x, ffn_x, ffn_down_x, routed_up_x, sh_down_x, eg_x - the probe's,
-//                   osmos/hy4/forward.h) and dir/head_x.f64; dir/tokens the rows summed
+//                   osmos/hy4/forward.h) and dir/head_x.f64; dir/tokens.<a>-<b> the rows summed into those layers'
+//                   sums (runs of one range add up; a pass's own file, so passes are not counted twice)
 //   HESS_LAYERS=a-b those layers' sums alone (default every layer: a 64-head layer's attn_out_x is 16384^2 - 2.1 GB on
 //                   the GPU - so a calibration runs its layers in passes); HESS_HEAD=0 not the head's
 //   IMATRIX=path    the routed experts' importance (llama.cpp's imatrix GGUF: <tensor>.in_sum2 F32 [cols][experts],
@@ -283,7 +284,7 @@ int main(int argc, char** argv) {
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   for (const auto& [name, h] : c.hess) flush_hess(hdir, name, h);
   if (hdir) {
-    const std::string path = std::string(hdir) + "/tokens";
+    const std::string path = std::string(hdir) + "/tokens." + std::to_string(lo) + "-" + std::to_string(hi);
     long long had = 0;
     if (FILE* t = std::fopen(path.c_str(), "r")) {
       CHECK(std::fscanf(t, "%lld", &had) == 1);
