@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.22.2]: the installer fetches DeepSeek's Engram table into a fresh cache
+
+A fix release: no engine or protocol change, every ids hash the same.
+
+- **Fixed (severe):** a file past 50 GB under a folder of its repo - DeepSeek's Engram table,
+  `engram/DeepSeek-V4.1-Flash-1017-engram-MXFP8.gguf_file`, 202 GB - failed to download in a fresh cache with "No such
+  file or directory". The installer's HTTPS path for files past the hub CLI's 50 GB (`tools/install/fetch.py`, since
+  0.11.0) made the cache root but not the file's own folder, so a first install of `osmos-evo-1017` (the default) or
+  any `ud-*` pack stopped at the table; machines that already had the table never saw it. The file's folder is now
+  made (and on the release-asset path too); `test_under_a_folder` fails without it.
+- **Credit:** found and fixed by [@aiordanescu](https://github.com/aiordanescu) in their fork
+  ([aiordanescu/libosmos](https://github.com/aiordanescu/libosmos), `fix/engram-dir`) - thank you.
+- **Upgrade:** `git pull` - the installer runs from the checkout, so a fresh install works as soon as you have it; no
+  rebuild needed for this fix.
+
 ## [0.22.1]: `GET /v1/models` reports what a pack serves: quantization, bits a weight, pack, file type, Engram table
 
 `osmos-api`'s `GET /v1/models` now says the served weights' quantization as stored, so a client (a benchmark matrix,
