@@ -1860,6 +1860,77 @@ class Lfm3Preserve(Lfm3Api):
     test_0_high_is_thinking_on = test_1_other_levels_refused = None
 
 
+MC5 = os.environ.get("OSMOS_TEST_MC5") or os.path.expanduser("~/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf")
+
+
+@unittest.skipUnless(os.path.exists(MC5), "no MiniCPM5 Q4_K_M (the tokenizer's)")
+class Minicpm5Api(Served, unittest.TestCase):
+    """0.23.0: MiniCPM5's dialect - its turn's end <|im_end|>; thinking on or off (rig's "high" / "none", any other
+    level refused); its calls <function name=".."><param name="..">..</param></function> after the content, CDATA
+    read verbatim, a value typed by the tool's schema; every turn's reasoning kept in the prompt"""
+    model = MC5
+
+    def test_0_eos_and_thinking(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, MC5))
+        msgs = [{"role": "user", "content": "2+2?"}]
+        self.reply("add\n</think>\n\n4" + IM_END)
+        r = self.post({"messages": msgs})
+        self.assertEqual(r.status, 200)
+        m = json.loads(r.read())["choices"][0]["message"]
+        self.assertEqual((m["reasoning_content"], m["content"]), ("add", "4"))
+        on = self.last_gen()[-1]
+        self.reply("4" + IM_END)
+        r = self.post({"messages": msgs, "reasoning_effort": "none"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "4")
+        self.assertNotEqual(self.last_gen()[-1], on)  # thinking off: the empty think block in the prompt
+
+    def test_1_other_levels_refused(self):
+        self.ready()
+        for level in ("low", "medium", "xhigh", 123, True):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": level})
+            self.assertEqual(r.status, 400, level)
+            self.assertIn("reasoning_effort", r.read().decode())
+
+    def test_2_calls(self):
+        self.ready()
+        self.reply('two\n</think>\n\nChecking.\n<function name="get_weather"><param name="city">'
+                   '<![CDATA[Saint-Denis <FR>\n]]></param><param name="days">3</param></function>\n'
+                   '<function name="get_weather"><param name="city">Paris &amp; co</param></function>' + IM_END)
+        r = self.post({"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS})
+        self.assertEqual(r.status, 200)
+        b = json.loads(r.read())["choices"][0]
+        self.assertEqual(b["finish_reason"], "tool_calls")
+        self.assertEqual(b["message"]["content"], "Checking.")
+        self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in b["message"]["tool_calls"]],
+                         [("get_weather", {"city": "Saint-Denis <FR>\n", "days": 3}),
+                          ("get_weather", {"city": "Paris & co"})])
+
+    def test_3_stream_holds_the_calls(self):
+        self.ready()
+        self.reply('hm\n</think>\n\nok\n<function name="get_weather"><param name="city">Rome</param></function>'
+                   + IM_END)
+        ev = self.stream({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "hm")
+        self.assertEqual("".join(d.get("content", "") or "" for d in deltas), "ok")  # no markup in the content
+        calls = [c for d in deltas for c in d.get("tool_calls", [])]
+        self.assertEqual(json.loads("".join(c["function"].get("arguments", "") for c in calls)), {"city": "Rome"})
+
+    def test_4_earlier_reasoning_kept(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "two and two make four"},
+                {"role": "user", "content": "3+3?"}]
+        self.reply("6" + IM_END)
+        r = self.post({"messages": msgs, "reasoning_effort": "none"})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertIn(ids("two and two make four", MC5), self.last_gen()[-1])  # its template keeps every turn's
+
+
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class Shutdown(Served, unittest.TestCase):
     def test_sigterm_quits_the_engine(self):  # 0.7.1: rig's stop (SIGTERM) left the engine to its PDEATHSIG - killed,

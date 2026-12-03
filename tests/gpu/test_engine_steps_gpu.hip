@@ -16,7 +16,7 @@
     }                                                                            \
   } while (0)
 
-static const SmallPack kPacks[] = {kSmallPacks[0], kSmallPacks[1],
+static const SmallPack kPacks[] = {kSmallPacks[0], kSmallPacks[1], kSmallPacks[2],
                                    {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", nullptr}};
 
 static bool one(const SmallPack& p) {

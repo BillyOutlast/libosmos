@@ -5,8 +5,8 @@
 
 #include "request.h"
 
-#define DIALECT_REFUSED_MAX 16 /* the most refused texts a dialect names (DeepSeek's five, Qwen's three, Inkling's ten,
-                                  Hy4-flash's sixteen) */
+#define DIALECT_REFUSED_MAX 17 /* the most refused texts a dialect names (DeepSeek's five, Qwen's three, Inkling's ten,
+                                  Hy4-flash's sixteen, MiniCPM5's seventeen) */
 
 /* the field a block-shaped dialect's next block streams into (its header hook's) */
 typedef enum DialectField
