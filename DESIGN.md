@@ -8163,3 +8163,27 @@ past 214 VGPRs (7 waves a SIMD). frozen here. the model, a 2,048-token chunk at 
 | 64K | 354 / 17 | 631 / 31 | 718 / 34 |
 
 flat at depth is LSA's (a trained indexer, MiniCPM5's 16 query heads a key head in the list kernels) - a later release.
+
+### 0.23.0 step 7: the packs against the release (measured, 2026-12-03)
+
+the reference: oracle/mc5_forward.py --logp-out on the BF16 GGUF (/media/sirg/Extreme/osmos-archive/minicpm5-bf16: the
+release's values; F32 arithmetic, eager attention and experts, no KV rounding), ~100 s a 4,096-token segment on the CPU.
+the text as Hy4's (0.22.2): wiki10k [0, 4096) and [4096, 8192) in MiniCPM5's ids (BOS 0), and the four hold-out
+sessions (the same as Hy4's, rendered with MiniCPM5's template by ~/bench/minicpm5/eval/rig_holdout_mc5.py, local
+only) - each one's first 8,192 tokens as two segments, a mask 1 for the assistant's (after <|im_start|>assistant,
+through <|im_end|>). the run: tools/bench/ekld (REF, DUMP: the engine's decode math, steps of 512 - a family keeps at
+most a round's 576 rows), the masks applied after (~/bench/minicpm5/eval/kl_summary.py).
+
+| pack | wiki KLD | +- | median | p99 | top-1 | ppl | hold-out KLD | +- | top-1 | ppl |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 0.0047 | 0.0001 | 0.0024 | 0.036 | 96.89% | 9.258 | 0.0063 | 0.0001 | 96.66% | 4.683 |
+| Q4_K_M | 0.0400 | 0.0009 | 0.0239 | 0.281 | 90.70% | 9.455 | 0.0458 | 0.0008 | 90.69% | 4.813 |
+
+(8,190 wiki rows, 11,138 assistant rows.) Q8_0's includes osmos's own arithmetic (f16 activations into the matrices, the
+Q8_0 cache): the weights' share smaller still.
+
+**a hold-out's other rows** (the user's and the tools' text, not scored): Q8_0 there 0.03-0.77 a segment, p99 to 11
+nats - rows inside tool output where both models price the true token at ~12 nats and both guess <think>. the control:
+the reference itself with K and V through Q8_0 (--kv-q8) sits 0.55 from the plain one on hold1_0 (546 rows past a nat;
+osmos's 0.77, 703), the two per row correlated 0.56 - the Q8_0 cache's rounding moving a confused row's mass, every
+pack's cache, not this forward. the assistant's rows do not see it (0.0063).
