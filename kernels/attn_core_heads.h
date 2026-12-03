@@ -424,10 +424,19 @@ __device__ inline void span_fetch(SpanRaw<HD, W>& w, const uint8_t* kc, const ui
                                   const Keys& keys, uint32_t kb, uint32_t k1) {
   constexpr uint32_t kSpanFetch = W * 16;
   const uint32_t tid = threadIdx.x % kSpanFetch, base = kb + threadIdx.x / kSpanFetch * kTile;
+  // a step's 32 keys within one page (kb a multiple of 32, a page at least 32): its row looked up once, the block's
+  // (a scalar load, not a lookup a thread a key) - the same rows
+  Keys ks = keys;
+  if (keys.pages && keys.page_shift >= 5) {
+    const uint32_t mask = (1u << keys.page_shift) - 1u;
+    const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> keys.page_shift));
+    const uint32_t phys = (uint32_t) __builtin_amdgcn_readfirstlane(keys.pages[pg]);
+    ks.pages = nullptr, ks.lo = (phys << keys.page_shift) + (kb & mask) - kb;  // row_of(e) = lo + e
+  }
   for (int it = 0; it < kSpanItems<HD, W>; it++) {
     const uint32_t i = tid + it * kSpanFetch;
-    raw_one<HD>(kc, row, kvh, keys, base + i / (HD / kLoad), k1, i % (HD / kLoad) * kLoad, &w.kq[it], &w.ksc[it]);
-    raw_one<HD>(vc, row, kvh, keys, base + i % kTile, k1, i / kTile * kLoad, &w.vq[it], &w.vsc[it]);
+    raw_one<HD>(kc, row, kvh, ks, base + i / (HD / kLoad), k1, i % (HD / kLoad) * kLoad, &w.kq[it], &w.ksc[it]);
+    raw_one<HD>(vc, row, kvh, ks, base + i % kTile, k1, i / kTile * kLoad, &w.vq[it], &w.vsc[it]);
   }
 }
 
