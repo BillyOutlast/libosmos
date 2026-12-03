@@ -388,7 +388,10 @@ constexpr uint32_t kSpanChunks = 16, kSpan = kSpanChunks * kChunk;
 #endif
 constexpr uint32_t kSpanWide = SPAN_WIDE_CHUNKS * kChunk;
 __host__ __device__ constexpr uint32_t span_len(uint32_t G) { return G >= 16 ? kSpanWide : kSpan; }
-constexpr uint32_t kSpanStepTokens = 256;  // a piece's most tokens
+#ifndef SPAN_STEP_TOKENS
+#define SPAN_STEP_TOKENS 1024
+#endif
+constexpr uint32_t kSpanStepTokens = SPAN_STEP_TOKENS;  // a piece's most tokens
 constexpr int kSpanWaves = SPAN_WAVES, kSpanRows = kSpanWaves * kTile;  // a wave a row tile, all of O's columns
 // a block's waves by the group: 16 at 16 query heads a key head (MiniCPM5's: a wave a token, 16 tokens sharing a step's
 // keys - at 8, 8 tokens re-read the span's keys and values each), else kSpanWaves (LFM3's 4: 32 tokens). 32 waves
@@ -474,12 +477,14 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
 #pragma unroll
     for (int j = 0; j < 8; j++)
       if (osmos_slot(j) == r) {
-        const float p0 = mn == -INFINITY ? 0.0f : span_exp<E2>(sv[j] - mn), p1 = mn == -INFINITY ? 0.0f : span_exp<E2>(sv[8 + j] - mn);
+        // a row the pass leaves (not upd): P 0 and alpha 1 - its O the same values, no select of its own
+        const bool none = !upd[r] || mn == -INFINITY;
+        const float p0 = none ? 0.0f : span_exp<E2>(sv[j] - mn), p1 = none ? 0.0f : span_exp<E2>(sv[8 + j] - mn);
         sum += p0, sum += p1;
         pw[osmos_acc_row(j) * kSpanKeyLds + osmos_acc_col(j)] = (_Float16) p0;
         pw[osmos_acc_row(j) * kSpanKeyLds + kTile + osmos_acc_col(j)] = (_Float16) p1;
       }
-    alpha[r] = mn == -INFINITY ? 1.0f : span_exp<E2>(m[r] - mn);
+    alpha[r] = !upd[r] || mn == -INFINITY ? 1.0f : span_exp<E2>(m[r] - mn);
     const float ln = l[r] * alpha[r] + osmos_row_sum(sum);
     if (upd[r]) m[r] = mn, l[r] = ln;
   }
@@ -487,15 +492,12 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
   const osmos_fa pa0 = osmos_load_a(pw, kSpanKeyLds), pa1 = osmos_load_a(pw + kTile, kSpanKeyLds);
 #pragma unroll
   for (int c = 0; c < kCols; c++) {
-    const f8 prev = o[c];
-    f8 x = prev;
+    f8 x = o[c];
 #pragma unroll
     for (int j = 0; j < 8; j++) x[j] *= alpha[osmos_slot(j)];
     const _Float16* vb = vt + c * kTile * kSpanKeyLds;
     x = osmos_mma(pa0, osmos_load_b_s(vb, kSpanKeyLds), x);
-    x = osmos_mma(pa1, osmos_load_b_s(vb + kTile, kSpanKeyLds), x);
-#pragma unroll
-    for (int j = 0; j < 8; j++) o[c][j] = upd[osmos_slot(j)] ? x[j] : prev[j];
+    o[c] = osmos_mma(pa1, osmos_load_b_s(vb + kTile, kSpanKeyLds), x);
   }
   osmos_wave_barrier();
 }
