@@ -610,6 +610,8 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const
   const Keys keys{nullptr, 1, 0, 0, top + 1, 0, 0, pages, page_shift};
   const uint32_t r = rt * kTile + lane % 16, tl = r / G;  // the lane's query row, its token
   const int32_t lim = tl < nt ? (int32_t) (first + tl) : -1;
+  // v_perm's selectors (bytes 0-3 its second operand's, 4-7 its first's): half 0 [own, other], half 1 [other, own]
+  const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u, sel1 = hf ? 0x03020706u : 0x07060302u;
   osmos_fa qa[kHead / kTile];  // Q^T's B operands: a lane its row's 16 dims a k-step (A's and B's fragments alike)
   {
     const float* qr = q + ((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead;
@@ -632,18 +634,23 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const
       s0 = osmos_mma(osmos_load_a(ks + g * kTile, kRowLds), qa[g], s0);
       s1 = osmos_mma(osmos_load_a(ks + kTile * kRowLds + g * kTile, kRowLds), qa[g], s1);
     }
+    const uint32_t last = kb + kSpanKeys - 1;
     float sv[2][8];
+    if (__all(lim >= (int32_t) last)) {  // every row past the step (the common one): no key masked
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const int32_t key = (int32_t) (kb + 2 * j + hf);
-      sv[0][j] = key <= lim ? s0[j] * scale : -INFINITY;
-      sv[1][j] = key + kTile <= lim ? s1[j] * scale : -INFINITY;
+      for (int j = 0; j < 8; j++) sv[0][j] = s0[j] * scale, sv[1][j] = s1[j] * scale;
+    } else {
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int32_t key = (int32_t) (kb + 2 * j + hf);
+        sv[0][j] = key <= lim ? s0[j] * scale : -INFINITY;
+        sv[1][j] = key + kTile <= lim ? s1[j] * scale : -INFINITY;
+      }
     }
     float mx = -INFINITY;
 #pragma unroll
     for (int j = 0; j < 8; j++) mx = fmaxf(mx, fmaxf(sv[0][j], sv[1][j]));
     mx = fmaxf(mx, span_other_half(mx));
-    const uint32_t last = kb + kSpanKeys - 1;
     const bool diag = last > first;
     int32_t p = (int32_t) (top < last ? top : last - 1) + 1;
     for (bool pass0 = true;; pass0 = false) {
@@ -663,8 +670,10 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const
         const float alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
         float sum = 0.0f;
         osmos_fb pb[2];
+        typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 #pragma unroll
         for (int t = 0; t < 2; t++) {
+          u32x8 pw;
           uint32_t own[4];
 #pragma unroll
           for (int j = 0; j < 8; j += 2) {
@@ -674,18 +683,15 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(const float* q, const
             const _Float16 ha = (_Float16) a, hb = (_Float16) b;
             own[j / 2] = (uint32_t) __builtin_bit_cast(uint16_t, ha) | (uint32_t) __builtin_bit_cast(uint16_t, hb) << 16;
           }
+          // B's dword j keys 2 j (half 0's) and 2 j + 1 (half 1's): a byte permute of own's and the other half's, the
+          // lane's selector its half's
 #pragma unroll
           for (int w = 0; w < 4; w++) {
             const uint32_t oth = span_other_half_u(own[w]);
-#pragma unroll
-            for (int e = 0; e < 2; e++) {
-              const _Float16 mine = __builtin_bit_cast(_Float16, (uint16_t) (own[w] >> (16 * e)));
-              const _Float16 them = __builtin_bit_cast(_Float16, (uint16_t) (oth >> (16 * e)));
-              const int j = 2 * w + e;  // keys 2 j (half 0's) and 2 j + 1 (half 1's)
-              pb[t][2 * j] = hf ? them : mine;
-              pb[t][2 * j + 1] = hf ? mine : them;
-            }
+            pw[2 * w] = __builtin_amdgcn_perm(oth, own[w], sel0);
+            pw[2 * w + 1] = __builtin_amdgcn_perm(oth, own[w], sel1);
           }
+          pb[t] = __builtin_bit_cast(osmos_fb, pw);
         }
         sum += span_other_half(sum);
         if (upd) l = l * alpha + sum, m = mn;
