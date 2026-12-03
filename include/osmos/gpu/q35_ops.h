@@ -16,7 +16,7 @@ extern "C" {
    gate's span and a window the shape's (attn_shape.h: NULL Qwen's) */
 #define Q35_ATTN_DECODE_MAX 4
 #define Q35_ATTN_PARTS 512
-#define Q35_ATTN_GQA_MAX 16 /* (16: the narrow head's alone - MiniCPM5's 32 / 2) */
+#define Q35_ATTN_GQA_MAX 8
 
 #ifdef __cplusplus
 }

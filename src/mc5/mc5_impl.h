@@ -49,7 +49,8 @@ struct Mc5Forward
   Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
   void *st;       /* the step's stream */
   void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
-  AttnCore *attn; /* every layer's: GQA over the paged Q8_0 rows, the value gate */
+  AttnCore *attn;   /* a prompt's (a read's): GQA over the paged Q8_0 rows, the value gate - the spans */
+  AttnCore *decode; /* a decode's: the same on the matrix cores' chunks (a window the whole context: none excluded) */
   float *attn_scratch;
   /* the paged KV: every layer's K and V slabs over one pool's pages */
   KvPool *kv_pool;

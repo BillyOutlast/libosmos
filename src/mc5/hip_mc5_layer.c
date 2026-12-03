@@ -146,7 +146,8 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
                        .gate = f->gate + o * q, .out = f->att + o * q, .read = read};
   }
   return ok && q4x_qk_runs(qr, runs, H, KV, hd, &f->rope, NULL, NULL, 0.0f, f->st) &&
-         q4x_kv_put_runs(pr, runs, kv, f->st) && mc5_part(f, 1, &t) && attn_core_run_many(f->attn, st, runs, f->st) &&
+         q4x_kv_put_runs(pr, runs, kv, f->st) && mc5_part(f, 1, &t) &&
+         attn_core_run_many(read ? f->attn : f->decode, st, runs, f->st) && /* (a step's maths: its core) */
          mc5_part(f, 2, &t) && mc5_seen(f, "attn_out_x", l, f->att, (uint64_t)n * q, false) &&
          mc5_mat(f, L->out, D, q, f->att, n, f->y, read) && mc5_part(f, 3, &t);
 }

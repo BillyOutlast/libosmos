@@ -297,12 +297,11 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 // a heads block's desc (Qwen's; osmos1.7b's and q35's, apart): its refusal, or nullptr
 const char* heads_bad(const AttnCoreDesc& d) {
   const uint32_t G = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0;
-  const bool decode_g = G == 1 || G == 2 || G == 4 || G == 6 || G == 8 ||
-                        (G == 16 && d.dk == Q4X_QK_HEAD_NARROW);  // (attn_q35's instances: 16 the narrow head's)
+  const bool decode_g = G == 1 || G == 2 || G == 4 || G == 6 || G == 8;  // (attn_q35's instances)
   return d.dk != d.dv || (d.dk != Q4X_HEAD_DIM && d.dk != Q4X_QK_HEAD_NARROW) ? "dk / dv: a heads block's head 256 or 128"
          : !G ? "kv_heads: not a group of heads"
          : G > (uint32_t) attn_q4x::kTile ? "group: a heads block's query heads a KV head 16 at most (a tile's rows)"
-         : d.apart && !decode_g ? "group: an apart family's decode's 1, 2, 4, 6 or 8 a KV head (16 at head 128)"
+         : d.apart && !decode_g ? "group: an apart family's decode's 1, 2, 4, 6 or 8 a KV head"
          : d.k_rows != ATTN_ROWS_Q8_0 || d.v_rows != ATTN_ROWS_Q8_0 ? "k_rows / v_rows: a heads block's Q8_0"
          : d.term != ATTN_TERM_NONE ? "term: a heads block's none"
          : d.sink != ATTN_SINK_NONE ? "sink: a heads block's none"

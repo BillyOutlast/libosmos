@@ -197,12 +197,6 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
     case 4: Q35_DECODE(4); break;
     case 6: Q35_DECODE(6); break;
     case 8: Q35_DECODE(8); break;
-    case 16:  // (MiniCPM5's: the narrow head alone - 16 x 4 values a lane; the wide head's 16 x 8 would spill)
-      if constexpr (HD == kHeadNarrow) {
-        Q35_DECODE(16);
-        break;
-      }
-      return false;
     default: return false;
   }
 #undef Q35_DECODE
@@ -293,12 +287,6 @@ inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, 
     case 4: Q35_DECODE_MANY(4); break;
     case 6: Q35_DECODE_MANY(6); break;
     case 8: Q35_DECODE_MANY(8); break;
-    case 16:
-      if constexpr (HD == kHeadNarrow) {
-        Q35_DECODE_MANY(16);
-        break;
-      }
-      return false;
     default: return false;
   }
 #undef Q35_DECODE_MANY

@@ -101,6 +101,7 @@ void mc5_forward_destroy(Mc5Forward *f)
   }
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn);
+  attn_core_destroy(f->decode);
   df_buffers_free(&f->d);
   if (f->df)
     gpu_free_table(f->ledger, f->df->model, f->df_dev, NULL);
@@ -119,8 +120,8 @@ void mc5_forward_destroy(Mc5Forward *f)
   free(f);
 }
 
-/* every layer's: GQA over the paged Q8_0 rows, sigmoid(gate) a value - apart: a prompt's the matrix cores' kernel, a
-   decode's attn_q35's (its F32 products, its keys split over warps; 16 query heads a key head at head 128) */
+/* every layer's: GQA over the paged Q8_0 rows, sigmoid(gate) a value, on the matrix cores - a prompt's by spans (its
+   tokens sharing a span's keys); a decode's core the same desc with a window the whole context (attn_desc's users) */
 static AttnCoreDesc attn_desc(const Mc5Forward *f)
 {
   const Mc5Geometry *g = &f->w->geo;
@@ -128,7 +129,7 @@ static AttnCoreDesc attn_desc(const Mc5Forward *f)
                         .dk = (uint32_t)g->head_dim, .dv = (uint32_t)g->head_dim, .k_rows = ATTN_ROWS_Q8_0,
                         .v_rows = ATTN_ROWS_Q8_0, .scaling = 1.0f / sqrtf((float)g->head_dim),
                         .term = ATTN_TERM_NONE, .gate = ATTN_GATE_VALUE, .block = ATTN_BLOCK_HEADS, .unit = 128,
-                        .apart = true, .max_tokens = f->max_tokens, .max_keys = f->max_ctx,
+                        .apart = false, .max_tokens = f->max_tokens, .max_keys = f->max_ctx,
                         .page_size = KV_PAGE_TOKENS};
 }
 
@@ -205,6 +206,12 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
        (f->h_estart = malloc((E + 1) * 4)) && (f->h_run = malloc(E * 16)) &&
        (f->h_ent = malloc(ecap * sizeof *f->h_ent)) && hipDeviceSynchronize() == hipSuccess;
   ok = ok && (f->attn = attn_core_create(&ad, f->attn_scratch, scratch, err)) != NULL;
+  {
+    AttnCoreDesc dd = ad; /* (a window the whole context: the chunk path's fa_kernel, a block a 128-key chunk) */
+    dd.window = o->max_ctx;
+    ok = ok && (attn_core_scratch(&dd) <= scratch || osmos_fail(err, "the decode core's scratch past the core's")) &&
+         (f->decode = attn_core_create(&dd, f->attn_scratch, scratch, err)) != NULL;
+  }
   ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, o->dspark_q8, err); /* (before the experts: its bytes the fixed part's) */
   if (ok)
     f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes +

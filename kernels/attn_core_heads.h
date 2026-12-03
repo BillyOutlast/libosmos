@@ -383,6 +383,11 @@ __global__ __launch_bounds__(HD) void fa_merge_kernel(const float* ml, const flo
 constexpr uint32_t kSpanChunks = 16, kSpan = kSpanChunks * kChunk;
 constexpr uint32_t kSpanStepTokens = 256;  // a piece's most tokens
 constexpr int kSpanWaves = SPAN_WAVES, kSpanRows = kSpanWaves * kTile;  // a wave a row tile, all of O's columns
+// a block's waves by the group: 16 at 16 query heads a key head (MiniCPM5's: a wave a token, 16 tokens sharing a step's
+// keys - at 8, 8 tokens re-read the span's keys and values each), else kSpanWaves (LFM3's 4: 32 tokens). 32 waves
+// would leave a wave under its Q and O tiles' registers (1,024 threads a CU)
+constexpr int kSpanWavesWide = 16;
+__host__ __device__ constexpr uint32_t span_waves(uint32_t G) { return G >= 16 ? kSpanWavesWide : kSpanWaves; }
 
 // a row's update by one tile (fa_span_kernel's): its scores masked past lim, the running max and sum, O += P V -
 // only the rows upd selects (the rest's m, l, O untouched: the WMMA's other rows' results dropped)
@@ -393,25 +398,34 @@ __device__ inline int32_t span_lim(int r, uint32_t rt, uint32_t G, uint32_t nt, 
 
 constexpr int kSpanKeys = 2 * kTile;          // a step of the span's: 32 keys (two WMMA tiles)
 constexpr int kSpanKeyLds = kSpanKeys + 8;    // V^T's row (a dim's keys) in LDS, past it a pad
-constexpr int kSpanFetch = kWaves * 32;       // a half's fetchers (raw's items: 16 keys a kWaves-wave half)
 
-// a thread's half of a step's 32 keys (threads 0 .. 127 the first 16, the rest the next): raw's items (Raw<HD>'s
-// layout, its thread index within the half)
-template <int HD>
-__device__ inline void span_fetch(Raw<HD>& w, const uint8_t* kc, const uint8_t* vc, uint64_t row, uint32_t kvh,
+// a W-wave block's fetch: a half (16 keys) its W * 16 threads', an item kLoad values - kSpanItems a thread
+template <int HD, int W> constexpr int kSpanItems = kTile * HD / kLoad / (W * 16);
+template <int HD, int W>
+struct SpanRaw {
+  uint64_t kq[kSpanItems<HD, W>], vq[kSpanItems<HD, W>];
+  _Float16 ksc[kSpanItems<HD, W>], vsc[kSpanItems<HD, W>];
+};
+
+// a thread's half of a step's 32 keys (the block's first W * 16 threads the first 16, the rest the next): its items
+// (Raw<HD>'s layout, its thread index within the half)
+template <int HD, int W>
+__device__ inline void span_fetch(SpanRaw<HD, W>& w, const uint8_t* kc, const uint8_t* vc, uint64_t row, uint32_t kvh,
                                   const Keys& keys, uint32_t kb, uint32_t k1) {
+  constexpr uint32_t kSpanFetch = W * 16;
   const uint32_t tid = threadIdx.x % kSpanFetch, base = kb + threadIdx.x / kSpanFetch * kTile;
-  for (int it = 0; it < kItems<HD>; it++) {
+  for (int it = 0; it < kSpanItems<HD, W>; it++) {
     const uint32_t i = tid + it * kSpanFetch;
     raw_one<HD>(kc, row, kvh, keys, base + i / (HD / kLoad), k1, i % (HD / kLoad) * kLoad, &w.kq[it], &w.ksc[it]);
     raw_one<HD>(vc, row, kvh, keys, base + i % kTile, k1, i / kTile * kLoad, &w.vq[it], &w.vsc[it]);
   }
 }
 
-template <int HD>
-__device__ inline void span_store(const Raw<HD>& w, _Float16* ks, _Float16* vt) {
+template <int HD, int W>
+__device__ inline void span_store(const SpanRaw<HD, W>& w, _Float16* ks, _Float16* vt) {
+  constexpr uint32_t kSpanFetch = W * 16;
   const uint32_t tid = threadIdx.x % kSpanFetch, h = threadIdx.x / kSpanFetch * kTile;
-  for (int it = 0; it < kItems<HD>; it++) {
+  for (int it = 0; it < kSpanItems<HD, W>; it++) {
     const uint32_t i = tid + it * kSpanFetch;
     const uint32_t kr = h + i / (HD / kLoad), kd = i % (HD / kLoad) * kLoad, vr = h + i % kTile, vd = i / kTile * kLoad;
     const float sk = (float) w.ksc[it], sv = (float) w.vsc[it];
@@ -472,16 +486,16 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
   osmos_wave_barrier();
 }
 
-template <int HD>
-__global__ __launch_bounds__(kSpanWaves * 32) void fa_span_kernel(const float* q, const uint8_t* kc,
+template <int HD, int W>
+__global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const uint8_t* kc,
                                                                    const uint8_t* vc, uint32_t n_tok, uint32_t heads,
                                                                    uint32_t kv_heads, uint32_t pos0, uint32_t tt,
                                                                    const int32_t* pages, uint32_t page_shift,
                                                                    float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;  // a wave a row tile, all of O's columns
-  static_assert(kSpanWaves * 32 == 2 * kSpanFetch, "a step's two halves the block's threads");
+  static_assert(kSpanItems<HD, W> * W * 16 * kLoad == kTile * HD, "a half's values the threads' whole items");
   __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[kSpanWaves][kTile * kSpanKeyLds];
+  __shared__ __attribute__((aligned(32))) _Float16 ps[W][kTile * kSpanKeyLds];
   const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, sp = blockIdx.z;
   const uint32_t wave = threadIdx.x / 32, rt = wave;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, first = pos0 + t0, top = first + nt - 1;
@@ -503,14 +517,14 @@ __global__ __launch_bounds__(kSpanWaves * 32) void fa_span_kernel(const float* q
   float m[osmos_slots], l[osmos_slots];
 #pragma unroll
   for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
-  Raw<HD> raw;
-  span_fetch<HD>(raw, kc, vc, row, kvh, keys, k0, k1);
+  SpanRaw<HD, W> raw;
+  span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, k0, k1);
   f8 o[kCols] = {};
   for (uint32_t kb = k0; kb < k1; kb += kSpanKeys) {
     __syncthreads();
-    span_store<HD>(raw, ks, vt);
+    span_store<HD, W>(raw, ks, vt);
     __syncthreads();
-    if (kb + kSpanKeys < k1) span_fetch<HD>(raw, kc, vc, row, kvh, keys, kb + kSpanKeys, k1);
+    if (kb + kSpanKeys < k1) span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, kb + kSpanKeys, k1);
     f8 s0 = {}, s1 = {};
     for (int g = 0; g < kHead / kTile; g++) {
       s0 = osmos_mma(qa[g], osmos_load_b_s(ks + g * kTile, kRowLds), s0);
@@ -526,7 +540,7 @@ __global__ __launch_bounds__(kSpanWaves * 32) void fa_span_kernel(const float* q
       if (!pass0) {
         if (--p < (int32_t) kb || p < (int32_t) first) break;
         __syncthreads();  // the last pass's reads of vt
-        for (uint32_t i = threadIdx.x; i < (uint32_t) kHead * kSpanKeys; i += kSpanWaves * 32) {
+        for (uint32_t i = threadIdx.x; i < (uint32_t) kHead * kSpanKeys; i += W * 32) {
           const uint32_t d = i / kSpanKeys, k = i % kSpanKeys;
           if (kb + k > (uint32_t) p) vt[d * kSpanKeyLds + k] = (_Float16) 0.0f;
         }
@@ -715,7 +729,7 @@ inline uint64_t chunk_floats(uint32_t heads, uint32_t max_ctx) {
 // the span path's pairs: a piece of a group's tokens (its least) at the context's end, or the chunk path's
 inline uint64_t span_pairs(uint32_t heads, uint32_t kv_heads, uint64_t end) {
   const uint64_t chunks = (end + kChunk - 1) / kChunk, spans = (end + kSpan - 1) / kSpan;
-  const uint64_t tt = (uint64_t) kSpanRows / (heads / kv_heads), least = tt * spans;
+  const uint64_t tt = (uint64_t) span_waves(heads / kv_heads) * kTile / (heads / kv_heads), least = tt * spans;
   const uint64_t pairs = chunks < kPieceChunks ? kPieceChunks : chunks;
   return pairs > least ? pairs : least;
 }
@@ -734,7 +748,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
   if constexpr (HD == Q4X_QK_HEAD_NARROW)
   if (!pick && !sh.window && !sh.slots) {  // LFM3's dense prompt: by spans
     const float scale = 1.0f / sqrtf((float) HD);
-    const uint32_t G = heads / kv_heads, tt = kSpanRows / G;
+    const uint32_t G = heads / kv_heads, W = span_waves(G), tt = W * kTile / G;
     // the scratch's pairs (chunk_floats' for a context at least this step's end): a piece's tokens x its spans
     // (scratch_floats': a piece of at least a group at the step's end)
     const uint64_t end = (uint64_t) pos0 + n_tok, pairs = span_pairs(heads, kv_heads, end), spans = (end - 1) / kSpan + 1;
@@ -744,9 +758,14 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       const uint32_t n = n_tok - t0 < piece ? n_tok - t0 : piece, p0 = pos0 + t0, ps = (p0 + n - 1) / kSpan + 1;
       float *ml = scratch, *po = scratch + (uint64_t) 2 * ps * kv_heads * n * G;
       const uint64_t at = (uint64_t) t0 * heads * HD;
-      fa_span_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ps), kSpanWaves * 32, 0, st(stream)>>>(
-          q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
-          po);
+      if (W == kSpanWavesWide)
+        fa_span_kernel<HD, kSpanWavesWide><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
+            q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
+            po);
+      else
+        fa_span_kernel<HD, kSpanWaves><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
+            q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
+            po);
       if (!ok()) return false;
       span_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + at / sh.gate_span, n, heads, kv_heads,
                                                               p0, t0, sh.gate_span, out + at, side_of(side));

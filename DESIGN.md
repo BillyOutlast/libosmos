@@ -8100,3 +8100,22 @@ types: ~1.4 ms of attention projections, 0.66 the output, 4.2 the routed experts
   76.8 tok/s (was 67.6), DSpark 117.4 / 114.6 (was 97.3 / 94.1).
 - left, measured first: the verify (8 rows' experts: 2.4x a plain token's time), the experts' kernel at 16 picks of
   512-wide experts (~76% of their bytes' time), the drafter's draft_all in one pass for several lanes.
+
+### 0.23.0 step 5: long horizons - decode at depth on the matrix cores (measured, 2026-12-03, low-power, Q4_K_M)
+
+the operator saw a 32K prefill at half the short one's rate. measured by depth (a 2,048-token prompt chunk before it,
+a decode token there): 2K 886 ms / 14.7 ms, 8K 1,358 / 21.3, 32K 3,513 / 38.2, 64K 6,236 / 59.1 - decode +0.7 ms a 1K
+keys against the cache's ~0.08 (1 GB at 64K, ~5 ms).
+
+- **decode**: attn_q35's decode at 16 query heads a key head is instruction-bound (a lane 4 of a key's 128 dims: every
+  (head, key) its 5 shuffles and its exps) - its 16 heads split over 4 blocks of 4 (the same bits) bought 65.5 -> 52.6
+  ms at 64K, not enough. the matrix cores' chunk path (fa_kernel: a block one token's 16 heads - a WMMA's 16 rows -
+  over a 128-key chunk, ~1,000 blocks at 64K) wins at every depth: MiniCPM5's decode core is the prompt core's desc
+  with a window the whole context (no key excluded: the dense maths; the chunk path, not the spans) - 2K 11.9 ms, 8K
+  12.8, 32K 20.6, 64K 32.1 (was 14.7 / 21.3 / 38.2 / 59.1). the decode's KL against the reference 3.8e-3 (its f16
+  products; the bound 0.01); drafted == plain, 5.0 tokens a round. attn_q35's 16 instance not kept (no user).
+- **prefill at depth**: the spans' kernel at 16 waves when 16 query heads a key head (16 tokens a step's keys, not 8;
+  LFM3's 8 unchanged): 64K's chunk 6,236 -> 5,793 ms - the keys' re-reads were not the cost. dense attention is the
+  work itself: a 2,048-token chunk at 64K ~6e13 FLOPs over 28 layers, ~1 s at the matrix cores' peak - the kernel at
+  ~25% of it. what is left: the kernel nearer its peak (2-3x at most), or a sparse read (LSA: maps the model has none
+  of yet) - later work, stated in the README.

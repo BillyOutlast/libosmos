@@ -16,8 +16,7 @@ struct Shape {
   uint32_t H, KV, D;
   bool head_gate;
 };
-static const Shape kLfm3 = {"osmos1.7b", 16, 4, 128, true}, kQ35 = {"q35", 16, 4, 256, false},
-                   kMc5 = {"minicpm5", 32, 2, 128, false}; /* (16 query heads a key head: the narrow head's alone) */
+static const Shape kLfm3 = {"osmos1.7b", 16, 4, 128, true}, kQ35 = {"q35", 16, 4, 256, false};
 
 struct Cache {
   uint32_t K;
@@ -223,7 +222,7 @@ static void refusals() {
 // paged LFM3 & Q35: dense prompt (fa_span_kernel / fa_whole_kernel), decode/verify (attn_q35::decode_kernel),
 // LSA prompt lists (fa_list_kernel), LSA decode read, and multi-seq attn_core_run_many (decode_many_kernel)
 static void paged() {
-  for (const Shape* sh : {&kLfm3, &kQ35, &kMc5}) {
+  for (const Shape* sh : {&kLfm3, &kQ35}) {
     const uint64_t row = q4x_kv_row_bytes(sh->KV * sh->D);
     // 1. dense prompt (read=true) + decode/verify (read=false)
     {
@@ -250,9 +249,8 @@ static void paged() {
       free_paged(pk), free_paged(pv), free_step(sp), free_step(sd);
       (void) hipFree(c.kc), (void) hipFree(c.vc);
     }
-    // 2. LSA lists (prompt list for 128 + decode read + run_many mixed dense & LSA list) - a shape the lists take
-    //    (4 query heads a key head at most: MiniCPM5's 16 reads no lists)
-    if (sh->H / sh->KV <= 4) {
+    // 2. LSA lists (prompt list for 128 + decode read + run_many mixed dense & LSA list)
+    {
       const uint32_t K = 2200, n = 24, stride = 600;
       Cache c = cache(*sh, K);
       PagedCopy pk = make_paged(c.kc, 0, K, row, 512, 83 + sh->D);
@@ -317,7 +315,7 @@ static void paged() {
 }
 
 int main() {
-  for (const Shape* sh : {&kLfm3, &kQ35}) {  // (the recorded hashes' shapes: MiniCPM5's decode its forward test's)
+  for (const Shape* sh : {&kLfm3, &kQ35}) {
     dense_prompt(*sh);
     sliding(*sh);
     decodes(*sh);
