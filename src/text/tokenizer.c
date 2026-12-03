@@ -56,11 +56,14 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   /* inkling (unsloth's Inkling-2-Small), inkling2 (upstream's, unsloth's Mini): one tokenizer.json, one split */
   const bool o200k = pre && pre->type == GGUF_STRING && (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2"));
   const bool llama3 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "lfm2"); /* llama.cpp's LLAMA3 split */
+  /* minicpm5 (MiniCPM5's tokenizer.json): digits split 1-3, then the cl100k expression over each piece apart */
+  const bool minicpm5 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "minicpm5");
   /* hy_v4 (Hy4-flash's tokenizer.json): DeepSeek-V3's three expressions, the same in turn - its own vocabulary */
   if (!pre || pre->type != GGUF_STRING ||
       (strcmp(pre->v.s, "deepseek-v3") && strcmp(pre->v.s, "joyai-llm") && strcmp(pre->v.s, "hy_v4") && !qwen &&
-       !o200k && !llama3))
-    return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, inkling, inkling2, lfm2)"),
+       !o200k && !llama3 && !minicpm5))
+    return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, inkling, inkling2, lfm2, "
+                     "minicpm5)"),
            NULL;
   if (!tok || !mer || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX)
     return fail(err, "no tokens, token types or merges, or of unequal lengths"), NULL;
@@ -68,7 +71,7 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   bool ok = t != NULL;
   if (ok)
   {
-    t->split = qwen ? pretok_split_qwen35 : o200k ? pretok_split_o200k : llama3 ? pretok_split_llama3 : pretok_split;
+    t->split = qwen ? pretok_split_qwen35 : o200k ? pretok_split_o200k : llama3 ? pretok_split_llama3 : minicpm5 ? pretok_split_minicpm5 : pretok_split;
     t->ignore_merges = llama3; /* lfm2's: a pre-token the vocabulary holds whole taken so (its tokenizer.json) */
     t->n = (int32_t)tok->n;
     ok = (t->type = calloc(tok->n, 1)) && (t->text = calloc(tok->n, sizeof *t->text)) &&

@@ -8,7 +8,7 @@
 
 #include "osmos/model/gguf.h"
 
-#define TOKENIZER_PIECE_MAX 512 /* the most bytes a token's piece takes (DeepSeek's longest token text: 256) */
+#define TOKENIZER_PIECE_MAX 1025 /* the most bytes a token's piece takes, its NUL counted (MiniCPM5's longest token text: 1,024 bytes - 512 spaces) */
 
 typedef struct Tokenizer Tokenizer;
 

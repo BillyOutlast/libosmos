@@ -21,6 +21,10 @@ size_t pretok_split_qwen35(const uint32_t *cp, size_t n, size_t *cuts);
    outside the letter runs (Qwen's takes it in), a code point none of them takes a piece of its own */
 size_t pretok_split_llama3(const uint32_t *cp, size_t n, size_t *cuts);
 
+/* the same, by MiniCPM5's two (its tokenizer.json, pre minicpm5): \p{N}{1,3} isolated, then Llama-3's expression
+   over each piece apart - the spaces before a number one piece, not cut by \s+(?!\S) */
+size_t pretok_split_minicpm5(const uint32_t *cp, size_t n, size_t *cuts);
+
 /* the same, by o200k's expression (Inkling-2's tokenizer.json: GPT-4o's) - pretok_o200k.c names its branches */
 size_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts);
 
