@@ -8,7 +8,7 @@ each plan's lines a tensor and a type; its bytes <dir>/<name>.bin, the dims the 
 tools/install/gguf_scan.py: any type osmos reads, MXFP8's 43 among them), the type the plan's. every name must be the
 base's, its bytes the type's size for those dims - refused otherwise, nothing written. the patch's architecture the
 base's general.architecture; --note its osmos.patch (what made it). pairs of plan and dir, as many as there are.
-(0.22.2: was ink2_patch.py - Inkling's name and architecture; one writer for every family.)
+(0.22.3: was ink2_patch.py - Inkling's name and architecture; one writer for every family.)
 """
 import glob
 import os

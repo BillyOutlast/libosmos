@@ -70,7 +70,7 @@ class Manifest(unittest.TestCase):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
-                                           "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "hy4-flash",
+                                           "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
@@ -103,7 +103,8 @@ class Manifest(unittest.TestCase):
         release = {"osmos-evo-1017": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
-                   "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "inkling-2-mini": (1.0, None, None),
+                   "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
+                   "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None)}
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
@@ -116,6 +117,15 @@ class Manifest(unittest.TestCase):
                          ("tencent/Hy4-flash", "model-00148-of-00148.safetensors"))
         self.assertEqual(h["rig"]["efforts"], ["none", "low", "high", "max"])  # its template's levels
         self.assertTrue(all(m["files"][f]["bytes"] > 50 * 10 ** 9 for f in h["shards"]))  # (fetch.py's direct path)
+        eh = m["packs"]["osmos-evo-hy4"]  # 0.22.3: AngelSlim's Q3_K with osmos's delta in (Q6_K dense, IQ4_XS experts)
+        self.assertEqual((eh["drafter"], eh["drafter_kind"], eh["table"], eh["rig"]["efforts"]),
+                         (h["drafter"], "dfly", None, h["rig"]["efforts"]))
+        self.assertEqual({(m["files"][f]["derive"]["with"], tuple(m["files"][f]["derive"]["base"])) for f in eh["shards"]},
+                         {("gguf_assemble", tuple(h["shards"]))})
+        parts = manifest.deltas(m["files"][eh["shards"][0]]["derive"])
+        self.assertEqual({m["files"][p]["repo"] for p in parts}, {"mrsirg97-rgb/osmos-evo-hy4"})
+        self.assertTrue(all(m["files"][p]["bytes"] < 50 * 10 ** 9 for p in parts))  # (the hub's 50 GB a file)
+        self.assertEqual(m["files"][eh["shards"][1]]["sha256"], m["files"][h["shards"][1]]["sha256"])  # (shard 2: the base's)
         self.assertEqual(manifest.pack_id(m, "osmos-evo-a"), "osmos-evo-1017")  # 0.7.6's old name, and 0.7.6's own
         self.assertEqual(manifest.pack_id(m, "osmos-evo"), "osmos-evo-1017")    # (0.8.0: osmos-evo-<model>)
         evo = m["packs"]["osmos-evo-1017"]  # osmos's own: evo-A's shards with evo-A2's patch in, evo-A UD-IQ1_M's + its delta
@@ -1356,7 +1366,7 @@ class Rig(unittest.TestCase):
                                "ud-iq2_xxs": "deepseek-1017-ud-l", "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
                                "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",
                            "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b": "osmos1.7b",
-                       "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
+                       "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]

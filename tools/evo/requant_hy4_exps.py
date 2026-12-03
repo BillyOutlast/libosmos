@@ -5,8 +5,8 @@ rows, up the next; experts.down_proj) with ggml's quantizers (llama.cpp's libggm
 imatrix column (tools/bench/hy4_calib IMATRIX=: in_sum2 / counts; an expert never picked: none). writes
 out/<type>/<name>.bin (its experts in order), out/plan_<type>.txt (tools/convert/patch_gguf.py's plan) and out/err.tsv:
 a tensor's imatrix-weighted relative error against BF16 over every expert, and on every 16th expert ours beside the
-pack's own (the stock GGUF's, decoded by oracle/hy4_gguf.py). a tensor done is skipped on a re-run. 0.22.2's
-osmos-evo-hy4: IQ4_XS, every layer (DESIGN.md "0.22.2").
+pack's own (the stock GGUF's, decoded by oracle/hy4_gguf.py). a tensor done is skipped on a re-run. 0.22.3's
+osmos-evo-hy4: IQ4_XS, every layer (DESIGN.md "0.22.3").
 env GGML_LIB: libggml-base.so (default ~/Projects/llama.cpp/build-hip/bin/libggml-base.so)"""
 import ctypes, json, os, struct, sys, time
 from concurrent.futures import ThreadPoolExecutor
