@@ -105,7 +105,7 @@ struct Q4xForward
   uint64_t kv_bytes; /* total bytes of physical KV pool slabs (counted in fixed_bytes / bufs) */
   bool kv_full; /* true when last step or load was refused due to KV pool exhaustion */
   Q4xMtpBuf m;
-  q4x_probe_fn probe;
+  OsmosProbe probe;
   void *probe_arg;
   /* a small step's second stream (q4x_moe_shared: the shared expert beside the routed ones): the stream the matmuls
      launch on now (NULL, or s2), s2 itself (non-blocking: the null stream waits on none of it), its events - in, the

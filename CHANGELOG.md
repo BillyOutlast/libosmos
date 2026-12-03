@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.22.3]: `osmos-evo-hy4` - Hy4-flash closer to its release and faster plain, on AngelSlim's Q3_K
+
+A new pack, `osmos-evo-hy4`: AngelSlim's Q3_K of Tencent's Hy4-flash with osmos's delta in - the 0.7.6 / 0.8.0
+evo method (DeepSeek's osmos-evo, Inkling-2-Small's osmos-evo-inkling) on Hy4. `hy4-flash` stays as it was.
+
+- **What changed in the weights:** every dense matrix (attention, shared and dense FFNs, Engram projections) and the
+  output head Q6_K by GPTQ from the pack's own values (Q8_0 / BF16), calibrated on private agentic sessions; every
+  routed expert IQ4_XS, requantized from the release's BF16 with each expert's own importance-matrix column (the
+  stock pack's Q3_K gate/up carried 3.7x the error of IQ4_XS). The Engram table, embeddings and norms are AngelSlim's.
+- **Against the release** (its BF16 experts; teacher-forced, every row's KL over the vocabulary): Wikipedia KL
+  0.332 -> **0.254** (-23.5%), top-1 82.2% -> **84.2%**; held-out agentic sessions' assistant rows 0.073 -> **0.056**
+  (-24%), 92.2% -> **93.4%**.
+- **Speed (low-power, osmos 0.22.3):** plain decode 58.0 -> **51.3 ms** a token (+13%; 1.81 GB a token less of dense
+  and head). Drafted, a DFly2 round costs the same (the IQ4_XS experts' int8 verify path spends the dense savings), so
+  drafted speed follows acceptance on the text: session bench `--fast` 31.2 drafted / 19.2 plain tok/s against
+  `hy4-flash`'s 34.0 / 17.7 in the same run (the two write different answers); agent bench 12/12. Every weight
+  resident: ~85 GB, as `hy4-flash`'s 84.5.
+- **Measured, not shipped:** Q5_K dense (slower than Q6_K on osmos's matvec - 57.2 vs 51.4 ms - and wiki KL +22%);
+  IQ4_XS only in the stock Q3_K slots (ties on KL and speed, 3 GB more). DESIGN.md "0.22.3" has every number.
+- **Install:** `python3 tools/install/osmos_install.py osmos-evo-hy4 --serve` fetches AngelSlim's Q3_K (pinned) and
+  the 83.9 GB delta (`mrsirg97-rgb/osmos-evo-hy4`, two parts) and assembles the pack (btrfs / XFS: cloned, no copy).
+  The delta carries the Tencent Hy License 1.0, the base model's.
+- **Tooling:** `OsmosProbe` (`include/osmos/run/probe.h`) - one calibration probe shape for DeepSeek, Qwen and Hy4;
+  `hy4_forward_probe` (mutation-checked in `test_hy4_probe_gpu`); `tools/bench/hy4_calib` (GPTQ sums, the experts'
+  imatrix) and `hy4_run DUMP=`; the oracle's `hy4_forward --release / --ids / --logp-out`; `tools/convert/patch_gguf.py`
+  (one replacements writer for every family, was `ink2_patch.py`); `tools/evo/requant_hy4_exps.py`. No serving-path
+  change: every existing pack's ids hashes the same.
 ## [0.22.2]: the installer fetches DeepSeek's Engram table into a fresh cache
 
 A fix release: no engine or protocol change, every ids hash the same.

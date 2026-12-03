@@ -7869,3 +7869,76 @@ osmos row fell in a "?" quant line: llama.cpp (`/props` file_type), Ollama (`qua
   itself. Refusing at startup was the first cut: CI fetches each model's first shard only (the tokenizer's), so every
   api test would have failed there. The engine sending the report over the protocol was the other option (one source,
   no second header read) - a protocol line, the fake engine scripting it, for no fewer failure modes.
+
+### 0.22.3: osmos-evo-hy4 - Hy4-flash's evo pack on AngelSlim's Q3_K (design, 2026-12-02)
+
+The operator's ask: Hy4-flash decodes slower than DeepSeek's evo on every single-stream bench (plain 17.8 vs 20.3,
+session greedy 35.3 vs 42.8) though it is fully resident. Measured from the headers: Hy4 reads 10.46 GB a decode token
+(dense 7.10, of it Q8_0 6.57; routed experts 2.62 - 16 of 512, Q4_K / Q3_K; head 0.74 - BF16: the engine never sets Hy4Options'
+head_q8, only hy4_run's HEAD_Q8 does) against evo's 8.32 (dense 5.67, Q5_K by GPTQ; experts 2.19; head 0.46) - and already pulls more bandwidth (~186
+vs ~169 GB/s). Bytes, not residency. So an evo pack, the 0.7.6 / 0.8.0 method on Hy4.
+
+- **The bar (the operator):** KLD and top-1 against the BF16 release within noise of the stock Q3_K pack - not a
+  trade. Scope: the dense matrices, the head and the routed experts.
+- **The reference:** the release's own routed experts. ~/bench/hy4/bf16_2600.bin was not that (the reference's math
+  run in BF16 on the GGUF's weights), and a Q8_0 reference GGUF (~156 GB of experts) does not fit beside the sums on
+  either disk. So oracle/hy4_forward.py --release reads the release's BF16 experts in place off the archive drive
+  (oracle/hy4_release.py: gate and up the first and second halves of experts.gate_up_proj - correlation 0.997 against
+  AngelSlim's, interleaved ~0; down as stored); its dense weights AngelSlim's Q8_0 of the release, its head the
+  release's BF16. --ids takes osmos's own ids (wiki10k in Hy4's ids, made by osmos's tokenizer: HF's ids on all
+  47,078 tokens; the rig hold-out's first 8,192 tokens, its assistant rows by mask), --logp-out every row's
+  log-probabilities for hy4_run NLL=1 REF= DUMP=.
+- **The floor (phase 1, 64 ids):** osmos against the reference's math on the same GGUF weights - KL 0.102 with the
+  served Q8_0 cache, **0.038 with an F32 cache** (top-1 87% / 95%); the stock pack against the release 0.193 either
+  way (top-1 ~80%). candidates are scored with KV_F32=1: the cache is the same in every candidate, and the floor is
+  then a fifth of the signal, not half.
+- **What the sums need, one probe:** GPTQ wants each dense matrix's input's X^T X; an expert's requant its imatrix
+  (each column's mean x^2 over the tokens routed to it) - for gate/up the routed latent (`rin`, every token, the
+  route's picks), for down the swiglu rows (`eg_h`, an entry a token and expert). Hy4 has no probe; DeepSeek
+  (forward_probe: step, layer, index, void *, n, ints) and Qwen (q4x_forward_probe: step, layer, float *, n) each have
+  their own. A third shape is how duplication grows: one `OsmosProbe` (osmos/run/probe.h, DeepSeek's signature - the
+  general one) for all three, Hy4's names its steps (`attn_x`, `attn_out_x`, `ffn_x`, `rin`, `route_idx`, `exp_h` with
+  its entries' experts, `sh_x`, `head_x`). hy4_run's HESS= and IMATRIX= sum them (float64, runs add up), as ink2_run.
+- **Dense:** GPTQ (gptq_cli, damp 0.01) of the attention's matrices, the shared expert, the dense FFN layers and the
+  head (its 0.74 GB a token BF16 today; 11-19's load-time Q8_0 copy: 61.4 -> 58.8 ms a token) down to Q6_K and to Q5_K - from both sources, scored apart: the BF16 release, and the pack's own Q8_0 values
+  (DeepSeek's lesson: the dense tuned to the quantized experts beat FP8's; on Hy4 Q8_0 is near-lossless, so it may
+  not hold). Calibration: 32K tokens of the private rig set re-rendered with Hy4's template (as calib_rig_ink2.py).
+- **Experts:** first price it - Q3_K and Q4_K decode cost the same per value (122.9 vs 128.6 us a 16-expert call,
+  11-25), so fewer expert bytes may buy no time (evo-inkling-s: -20 GB, +11%). Measure ms a token by type at Hy4's
+  shapes, then a sensitivity sweep by overlay (layer groups, kinds) from the BF16 release with our imatrix, as
+  requant_ink2 - demote where it is free and pays, promote where a layer costs KL.
+- **Price and ship:** KL / top-1 (wiki10k working rows, dev rows once, hold-out), the 1M needles, DFly2's acceptance,
+  plain and drafted decode low-power A/B, session and agent benches; bake (gguf_assemble), delta (the patch), HF
+  osmos-evo-hy4, an installer pack, the README's rows by one method.
+
+#### 0.22.3: what was measured, what shipped (2026-12-02)
+
+- **The reference and the score:** ten 4,096-token segments through the oracle --release (wiki10k's first 8,192
+  tokens; four rig hold-out traces' first 8,192 each, scored on their assistant rows by mask), every candidate through
+  hy4_run NLL=1 REF= DUMP= KV_F32=1, pooled wiki / hold-out, the paired difference a row against a base with a 64-row
+  block bootstrap's SE. Stock against the release: wiki KL 0.3321 (top-1 82.2%), hold-out 0.0728 (92.2%) - at 4K the
+  experts' error compounds: phase 1's 64 ids read 0.193.
+- **The sums:** imatrix on 4 x 2,048 rig tokens (524,288 picks a layer; at most 3 experts of 512 never picked), the
+  HESS sums in 11 layer passes (76 GB float64); GPTQ (damp 0.01) of the 447 dense matrices and the head from the pack's
+  own values, ~40 min a type on the CPU beside the oracle.
+- **Dense:** Q6_K (dense and head) - wiki +0.014 +- 0.010 (+4%), hold-out +0.001 +- 0.002: within noise of stock,
+  1.81 GB a token less, plain decode 58.0 -> 50.5 ms. The head at Q6_K costs nothing over BF16 (the same pooled KL;
+  its rows differ). **Q5_K dense is slower, not faster:** 57.2 ms against Q6_K's 51.4 with IQ4_XS experts (osmos's
+  Q5_K matvec costs more a value than Q6_K's; the 0.7 GB fewer do not pay it back), and wiki KL +22% against Q6_K's.
+  Not shipped.
+- **Experts:** expert_bench (16 experts of 1536 x 1536, cold, F32 x): Q3_K 121-129 us, Q4_K 124-129, IQ4_XS 106-108 -
+  but the engine's decode reads them through q8::gate_up_kernel / group_tok_kernel (int8 x), where Q3_K is 81 us,
+  IQ4_XS 94, Q4_K 99. requant_exps (each expert from the release's BF16 with its own imatrix column, ggml's quantizer,
+  ~3 s a tensor): the stock Q3_K gate/up's weighted error 0.021 -> IQ4_XS 0.0056 (3.7x less); on stock Q4_K slots
+  IQ4_XS is 13-20% worse, our Q4_K ~ stock's. Scored: **A** (every expert IQ4_XS) wiki 0.2541 (-23.5%, top-1 +2.0 pp),
+  hold-out 0.0556 (-24%, +1.2 pp); **B** (IQ4_XS only in the Q3_K slots) ties A (wiki -0.013 +- 0.009) at the same
+  decode (51.3 ms both) and 3 GB more. **A shipped**: 85 GB resident (stock 84.5).
+- **Drafted, priced:** HY4_PROFILE=2 on a drafted decode - a verify step (~12 tokens) 134.8 -> 133.2 ms: attention
+  -3.2 (Q6_K dense), head -1.6, experts +1.9 (IQ4_XS on the int8 path, where the Q3_K it replaces was faster); the
+  drafter's head + picks +1.9 ms a round (Q6_K's single-token head pass). A round costs the same; drafted speed
+  follows acceptance, which follows the text: DFly2 pooled 36% vs stock 35% on three hy4_run prompts; session bench
+  --fast drafted median 31.2 vs 34.0 tok/s (A answers step 2 otherwise), plain 19.2 vs 17.7; agent bench 12/12.
+  The drafted gain left on the table is the int8 kernel's IQ4_XS cost - engine work, not a pack's.
+- **Shipped as** a delta on AngelSlim's Q3_K in two parts (43.4 + 40.4 GB: the hub's 50 GB a file), gguf_assemble
+  rebuilding A tensor for tensor (the same 128-token ids hash, 03909a00293b9341); mrsirg97-rgb/osmos-evo-hy4 with the
+  Tencent Hy License. The 1M needles were not run for this pack.

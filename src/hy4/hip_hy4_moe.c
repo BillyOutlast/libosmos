@@ -182,6 +182,18 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, Hy4D
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
 }
 
+/* under a probe, a read's experts seen: its picks, each pick's row, and the down's input by row in F32 (the read writes
+   it f16 by slot) - the weighted SwiGLU of the gate and up rows, made apart into eg_h */
+static bool seen_experts(Hy4Forward *f, int l, uint32_t nk, const float *wsel, const int32_t *rows)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  const uint32_t ffe = (uint32_t)g->ff_exp;
+  return !f->probe || (ops_swiglu(f->eg_g, f->eg_u, ffe, g->clamp[l], wsel, nk, f->eg_h, f->st) &&
+                       hy4_seen(f, "route_idx", l, f->idx, nk, true) &&
+                       hy4_seen(f, "route_rows", l, (void *)rows, nk, true) &&
+                       hy4_seen(f, "exp_h", l, f->eg_h, (uint64_t)nk * ffe, false));
+}
+
 static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin, const int32_t **sidx_out)
 {
   const Hy4Geometry *g = &f->w->geo;
@@ -245,7 +257,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
            mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_g, et.yg, f->st) &&
            hy4_part_done(f, 18, &t) &&
            mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_u, et.yg, f->st) &&
-           hy4_part_done(f, 19, &t) &&
+           hy4_part_done(f, 19, &t) && seen_experts(f, l, nk, f->wsel, f->sidx) &&
            ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], f->wsel, et.hidx, bd.slots, f->xe16, f->overflow, f->st) &&
            mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st) &&
            hy4_part_done(f, 20, &t);
@@ -259,7 +271,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
          mm_group_runs(L->exp_gate->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_g, rt.ry, ffe, f->st) &&
          hy4_part_done(f, 18, &t) &&
          mm_group_runs(L->exp_up->type, rt.wu, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u, rt.ry,
-                       ffe, f->st) && hy4_part_done(f, 19, &t) &&
+                       ffe, f->st) && hy4_part_done(f, 19, &t) && seen_experts(f, l, nk, rt.wsel, rt.sidx) &&
          ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], rt.wsel, rt.rhidx, slots, f->xe16, f->overflow, f->st) &&
          mm_group_runs(L->exp_down->type, rt.wd, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
                        rt.ryd, lat, f->st) && hy4_part_done(f, 20, &t);
@@ -285,13 +297,16 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read)
                                     hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
                                     hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
   const int32_t *sidx = f->sidx;
-  return on_x && hy4_part_done(f, 15, &t) &&
+  return on_x && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
+         hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
          ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
                            f->wtok, f->st) && hy4_part_done(f, 16, &t) &&
          routed(f, l, n, read, rin, &sidx) && (t = f->pf.on > 1 ? hy4_now() : 0, true) &&
          ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st) && hy4_part_done(f, 23, &t) &&
+         hy4_seen(f, "routed_up_x", l, f->rsum, (uint64_t)n * lat, false) &&
          hy4_mat(f, L->routed_up, D, lat, f->rsum, n, f->out, read) && hy4_part_done(f, 21, &t) &&
          ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->act, f->st) &&
+         hy4_seen(f, "sh_down_x", l, f->act, (uint64_t)n * sh, false) &&
          hy4_mat(f, L->sh_down, D, sh, f->act, n, f->sh, read) &&
          hy4_rms_hc_post(f->h, f->out, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D, n,
                          f->st) && /* the routed and shared sum, its post norm, into the streams */

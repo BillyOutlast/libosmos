@@ -51,7 +51,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | **Ultra-fast tiny helper** | `osmos1.7b` (LFM3-1.7B) | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
-<summary>All 12 packs, overlays, and installer flags</summary>
+<summary>All 13 packs, overlays, and installer flags</summary>
 
 | Pack | Files | Context | Pick it for |
 | --- | --- | --- | --- |
@@ -60,6 +60,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen3.8, 100% resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
 | `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 512K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head, Q8 KV) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
+| `osmos-evo-hy4` | 156 GB (AngelSlim Q3_K + 83.9 GB delta) + 1.7 GB DFly2 | 1M | Hy4-flash closer to its release (KL -24%) and faster plain: Q6_K dense/head, IQ4_XS experts |
 | `inkling-2-mini` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | Inkling-2-Mini as released: fast prompts, 1M context, huge headroom |
 | `inkling-2-mini-liberated` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`), native NVFP4 / MXFP8 weights, 1M context |
 | `inkling-2-mini-liberated-s` | 12.15 GB (14.1 GiB resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`) `Q2_0-hybrid`: faster & leaner |
@@ -226,6 +227,7 @@ Replaying a real multi-turn coding session step-by-step through `osmos-api` (`to
 | `qwen38-ud-iq3_xxs` | greedy, 512K | **66.9** tok/s | **30.2 s** | 53.8 GiB | 8/8 exact (`session-180`) |
 | `osmos-evo-1017` | T=1.0, 1M | **37.0** sampled / **42.8** greedy tok/s | **74.2 / 70.8 s** | 18.1 GiB | 8/8 exact (`session-180`) |
 | `hy4-flash` | greedy, 1M | **35.3** tok/s | **39.8 s** | 27.8 GiB | 8/8 exact (`session-180`) |
+| `osmos-evo-hy4` (`0.22.3`, low-power) | greedy, 1M | **31.2** / 19.2 plain tok/s (`hy4-flash` same run: 34.0 / 17.7) | **47.8 s** | 26.0 GiB | 8/8 `drafted == plain` |
 | `osmos-evo-inkling` | T=1.0, 512K kv\_q8 | **33.1** / 17.1 plain (`38.2` 256K greedy) | **94.7 s** (`80.0 s`) | 24.4 GiB | 8/8 `drafted == plain` |
 
 </details>

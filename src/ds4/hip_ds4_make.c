@@ -375,7 +375,7 @@ void forward_destroy(Forward *f)
   free(f);
 }
 
-void forward_probe(Forward *f, forward_probe_fn fn, void *arg)
+void forward_probe(Forward *f, OsmosProbe fn, void *arg)
 {
   f->probe = fn;
   f->probe_arg = arg;

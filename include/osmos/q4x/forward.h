@@ -8,6 +8,7 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/probe.h"
 #include "osmos/q4x/weights.h"
 
 /* a sequence's states kept behind its latest: a rollback's reach - a drafter's most drafts a round (OSMOS_MAX_BLOCK,
@@ -24,7 +25,6 @@ typedef struct Q4xForward Q4xForward;
 typedef struct Q4xSeq Q4xSeq;
 typedef struct Q4xDflash Q4xDflash; /* osmos/q4x/dflash.h */
 
-typedef void (*q4x_probe_fn)(const char *step, int layer, float *dev, uint64_t n, void *arg);
 
 typedef struct Q4xOptions
 {
@@ -52,7 +52,7 @@ Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t 
                                char err[OSMOS_ERR]);
 Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, const Q4xOptions *o, char err[OSMOS_ERR]);
 void q4x_forward_destroy(Q4xForward *f);
-void q4x_forward_probe(Q4xForward *f, q4x_probe_fn fn, void *arg);
+void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
 uint64_t q4x_forward_bytes(const Q4xForward *f);
 uint64_t q4x_forward_kv_bytes(const Q4xForward *f);

@@ -14,6 +14,7 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/probe.h"
 
 #define HY4_MAX_BACK 8                 /* the tokens a sequence can drop (a drafted round's) */
 #define HY4_IX_SPREAD "the indexer's spread scratch" /* its allocation's name (osmos_hip: the fault seam's too) */
@@ -90,6 +91,15 @@ bool hy4_greedy(Hy4Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char 
 /* a tap, when set: every layer's streams after it (n x hc x n_embd, the GPU's) - the checks against the reference */
 typedef void (*hy4_tap_fn)(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t hc, uint32_t dim);
 void hy4_forward_tap(Hy4Forward *f, hy4_tap_fn fn, void *arg);
+/* the forward's named steps (OsmosProbe, osmos/run/probe.h), a calibration's sums - each dense matrix's input, n rows:
+   "eg_x" (the Engram's kv), "attn_x" (q_a, kv_a, gate, the indexer's k and weights), "q_x" (q_b, the indexer's q),
+   "attn_out_x" (the output), "ffn_x" (a dense layer's gate and up; a MoE layer's router, routed_down, shared gate and
+   up), "ffn_down_x" (a dense layer's down), "rin" (the routed experts' gate and up, a token's row), "routed_up_x",
+   "sh_down_x"; a prompt's (a read) MoE layer also "route_idx" (n x K picks, ints), "route_rows" (each pick's row,
+   ints) and "exp_h" (the experts' down input by row, F32: the weighted SwiGLU, made apart under a probe - the read
+   writes it f16 by slot); "head_x" (layer -1: the kept rows' head input). the absorptions (k_b, v_b) not seen.
+   NULL stops it */
+void hy4_forward_probe(Hy4Forward *f, OsmosProbe fn, void *arg);
 
 /* the prompt ends at end (its last token end - 1): rows before it not kept (the head not run for them) */
 bool hy4_seq_prompt(Hy4Seq *s, uint32_t end);

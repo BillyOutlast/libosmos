@@ -33,6 +33,17 @@ bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
 void hy4_forward_tap(Hy4Forward *f, hy4_tap_fn fn, void *arg) { f->tap = fn, f->tap_arg = arg; }
+void hy4_forward_probe(Hy4Forward *f, OsmosProbe fn, void *arg) { f->probe = fn, f->probe_arg = arg; }
+
+bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints)
+{
+  if (!f->probe)
+    return true;
+  if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+    return false;
+  f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
+  return true;
+}
 static bool resident(const Hy4Weights *w, const GgufTensor *t)
 {
   if (t == w->engram_table)

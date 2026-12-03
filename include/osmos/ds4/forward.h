@@ -11,6 +11,7 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
 #include "osmos/model/weights.h"
+#include "osmos/run/probe.h"
 
 /* a batch's sub-batches of MM_MAX_TOKENS: each layer runs them all before the next, so the experts it streams are
    read once for all of them (DESIGN.md, "the memory, revised") */
@@ -21,8 +22,6 @@
 typedef struct Forward Forward;
 typedef struct Seq Seq;
 
-typedef void (*forward_probe_fn)(const char *step, int layer, int index, void *dev, uint64_t n, bool ints,
-                                 void *arg);
 
 typedef struct ForwardOptions
 {
@@ -57,7 +56,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR]);
 Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err[OSMOS_ERR]);
 void forward_destroy(Forward *f);
-void forward_probe(Forward *f, forward_probe_fn fn, void *arg);
+void forward_probe(Forward *f, OsmosProbe fn, void *arg);
 uint64_t forward_kv_bytes(const Forward *f);
 uint32_t forward_kv_pages(const Forward *f);
 uint32_t forward_kv_used(const Forward *f);

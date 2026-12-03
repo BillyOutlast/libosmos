@@ -19,7 +19,8 @@ struct Probe {  // the probe's l_last at the tapped layers, averaged as q4x_tap 
   std::vector<float> want;  // [token][5][D] of the step
 };
 
-static void probe(const char* step, int layer, float* dev, uint64_t n, void* arg) {
+static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
+  float* dev = (float*) raw;
   Probe* p = (Probe*) arg;
   int k = -1;
   for (int i = 0; i < 5; i++) k = kLayers[i] == layer ? i : k;

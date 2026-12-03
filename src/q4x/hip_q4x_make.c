@@ -190,7 +190,7 @@ void q4x_forward_side_spin(Q4xForward *f, uint32_t us)
     f->side_spin = us;
 }
 
-void q4x_forward_probe(Q4xForward *f, q4x_probe_fn fn, void *arg)
+void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg)
 {
   if (f)
     f->probe = fn, f->probe_arg = arg;

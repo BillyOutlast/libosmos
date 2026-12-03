@@ -148,6 +148,8 @@ struct Hy4Forward
   uint32_t rows;
   hy4_tap_fn tap;
   void *tap_arg;
+  OsmosProbe probe; /* hy4_forward_probe's (NULL: none) */
+  void *probe_arg;
   struct Hy4Dfly *dfly;                /* DFly2, when loaded (hip_hy4_draft.c) */
   int dfly_slot[HY4_MAX_LAYERS];       /* a target layer's draft layer reading it, -1 none */
   KvPool *kv_pool;                     /* shared physical page pool for sparse layers' MLA cache & indexer groups */
@@ -248,6 +250,8 @@ static inline double hy4_now(void)
 }
 
 /* HY4_PROFILE=2: the part just queued, to a sync, into its sum */
+/* a named step to the probe, the stream waited for: true without one; false when the wait fails */
+bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 static inline bool hy4_part_done(Hy4Forward *f, int k, double *t)
 {
   if (f->pf.on < 2)

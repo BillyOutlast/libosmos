@@ -73,7 +73,8 @@ static Dump map_dump(const std::string& path) {
   return d;
 }
 
-static void probe(const char* step, int layer, float* dev, uint64_t n, void* arg) {
+static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
+  float* dev = (float*) raw;
   Cmp* c = (Cmp*) arg;
   if (std::strcmp(step, "l_last") || layer < 0) return;
   if ((size_t) layer >= c->ref.size()) c->ref.resize(layer + 1);

@@ -64,6 +64,7 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
                             hipMemcpyDeviceToDevice, f->st) == hipSuccess;
     }
   }
+  ok = ok && (!kept || hy4_seen(f, "head_x", -1, f->xn, (uint64_t)kept * D, false));
   t0 = f->pf.on > 1 ? hy4_now() : 0;
   ok = ok && (!kept || (f->head8 ? hy4_mat_raw(f, QTYPE_Q8_0, f->head8, V, D, f->xn, kept, f->logits, read)
                                  : hy4_mat(f, f->w->output, V, D, f->xn, kept, f->logits, read)));

@@ -283,7 +283,7 @@ struct Forward
   /* host, [max_tokens]: a batch row's slot in b.vocab, or -1 - the rows its head computed, not a step's last
      vocab_rows (osmos/gpu/kept.h) */
   int32_t *slot;
-  forward_probe_fn probe;
+  OsmosProbe probe;
   void *probe_arg;
 };
 

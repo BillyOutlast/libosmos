@@ -40,7 +40,7 @@ const void *q4x_dev(const Q4xForward *f, const GgufTensor *t)
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n)
 {
   if (f->probe && hipDeviceSynchronize() == hipSuccess)
-    f->probe(step, layer, dev, n, f->probe_arg);
+    f->probe(step, layer, -1, dev, n, false, f->probe_arg);
 }
 
 /* a GPU buffer of the forward's (its ledger's, recorded: freed at its destroy), and a pinned host one alike */

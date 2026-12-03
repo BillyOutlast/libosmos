@@ -46,7 +46,8 @@ static std::map<int, std::vector<float>> g_hid;  // a pass's df_out by round
 static uint64_t g_floored, g_drafts;            // the drafts the engine's floors keep, of all
 static double g_conf_err;                        // the confidences' greatest distance from the reference's
 static int g_round = -1;
-static void probe(const char* step, int, float* dev, uint64_t n, void*) {
+static void probe(const char* step, int, int, void* raw, uint64_t n, bool, void*) {
+  float* dev = (float*) raw;
   if (std::strcmp(step, "df_out") || g_round < 0) return;
   std::vector<float> h(n);
   CHECK(hipMemcpy(h.data(), dev, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
