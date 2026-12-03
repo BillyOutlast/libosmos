@@ -8076,3 +8076,27 @@ dspark_window), the reference's whole context: measured below on contexts under 
 - **end to end** (osmos-api, Q4_K_M at 512K, the same 900-token greedy answer, its text the same): plain 67.6 / 68.2
   tok/s, DSpark 97.3 / 94.1 - 1.4x. drafting pays at 4.5 tokens a round: the design's estimate (a round ~4x a plain
   token's reads) held - the verify's 8 rows share more experts than independent picks would.
+
+### 0.23.0 step 4: speed, first pass (measured, 2026-12-03, low-power, Q4_K_M unless named)
+
+the GPU's own times read 0 on this box (rocprofv3's durations, hipEventElapsedTime alike), so MC5_PROFILE=2 times each
+part to a stream sync (Hy4's way: each part's sync in it) and the A/Bs are wall times. a decode token's bytes, from the
+types: ~1.4 ms of attention projections, 0.66 the output, 4.2 the routed experts (Q4_K_M's Q6_K downs), 0.25 shared,
+0.18 the router, 1.1 the head - ~7.8 ms at 200 GB/s; ~754 launches a token.
+
+- **decode attention apart**: attn_q35's decode kernel instanced at 16 query heads a key head (the narrow head alone:
+  the wide head's 16 x 8 values a lane would spill) - its F32 products, its keys over warps; the prompt keeps the matrix
+  cores'. plain 13.43 -> 13.30 ms (a short context: attention small); the decode's KL against the reference 4.3e-3 ->
+  3.0e-3 (the f16 products gone). test_attn_core_apart_gpu takes the shape (paged == contiguous).
+- **launches**: q, gate, k, v one joint a type (mv_joint: Q4_K_M's v Q6_K in 14 layers its own run), the shared expert's
+  (and the dense layer's) gate and up one; the residual's add and the next norm one launch (ops_rms_add_rms with no
+  post-norm: w_post NULL, y as it is - the other families' bits unchanged); the routed sum straight into y. 13.30 ->
+  12.85 ms (77.8 tok/s; Q8_0 16.41, 60.9).
+- **the drafter's Q8_0 copy** (Mc5Options' dspark_q8, the engine's default): its matrices and markov rows rounded at
+  load (q4x_kv_put's quantize_row_q8_0 on the GPU, the BF16 freed; the confidence head kept BF16) - a draft 11.05 ->
+  7.04 ms; against the reference the picks 0.950 (BF16's 0.942), 3.96 a round (3.94): no loss.
+- **a round**: a draft 7.0 ms, a verify of 8 tokens 30.8 (a plain token 12.7) - 37.9 ms for ~4.5 tokens.
+- **end to end** (osmos-api at 512K, the same 900-token greedy answer, plain's and DSpark's the same text): plain 76.9 /
+  76.8 tok/s (was 67.6), DSpark 117.4 / 114.6 (was 97.3 / 94.1).
+- left, measured first: the verify (8 rows' experts: 2.4x a plain token's time), the experts' kernel at 16 picks of
+  512-wide experts (~76% of their bytes' time), the drafter's draft_all in one pass for several lanes.

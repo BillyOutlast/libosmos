@@ -1,6 +1,7 @@
 /* the mc5 forward's and sequence's insides (hip_mc5_make.c: the forward made; hip_mc5_step.c: its step;
    hip_mc5_layer.c: a layer's blocks; hip_mc5_moe.c: its MoE; hip_mc5_seq.c: a sequence) */
 #pragma once
+#include <hip/hip_runtime_api.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -17,7 +18,23 @@
 #include "osmos/model/moe_route.h"
 
 #define F sizeof(float)
-#define MC5_EXPERT_READERS 12 /* the membrane's readers past the budget (Hy4's, Inkling's) */
+#define MC5_EXPERT_READERS 12
+#define MC5_PARTS 12 /* MC5_PROFILE's parts (hip_mc5_make.c names them) */
+#define MC5_JOINT_MAX 4 /* a joint's members at most (q, gate, k, v) */
+
+/* matrices on one input, for a decode: each type's members one matrix (their rows concatenated at load: a row's sums
+   its own, the same bits) and one launch (mv_joint), each member's output its own buffer */
+typedef struct Mc5Joint
+{
+  uint32_t n_runs;
+  struct
+  {
+    uint32_t type, n_mem;
+    const void *w;
+    uint8_t mem[MC5_JOINT_MAX];
+    uint32_t rows[MC5_JOINT_MAX];
+  } run[MC5_JOINT_MAX];
+} Mc5Joint; /* the membrane's readers past the budget (Hy4's, Inkling's) */
 
 struct Mc5Forward
 {
@@ -25,6 +42,10 @@ struct Mc5Forward
   const Mc5Weights *w;
   uint32_t max_tokens, max_ctx, logit_rows;
   void **dev;     /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
+  Mc5Joint j_attn[MC5_MAX_LAYERS], j_ffn[MC5_MAX_LAYERS]; /* q, gate, k, v; the shared (or dense) gate and up */
+  void **joints;  /* their concatenated buffers (the record's), n_joints of them */
+  uint32_t n_joints;
+  bool *in_joint; /* a tensor's device bytes inside a joint (not freed alone) */
   Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
   void *st;       /* the step's stream */
   void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
@@ -75,6 +96,7 @@ struct Mc5Forward
      ([token][n_taps][n_embd]), a layer's place among them (-1 none), the core's buffers, a sequence's ring rows */
   const Q4xDflash *df;
   void **df_dev;
+  uint32_t *df_type; /* each drafter tensor's type as held (Mc5Options' dspark_q8: its matrices' Q8_0) */
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
   uint32_t df_ring;
@@ -82,6 +104,15 @@ struct Mc5Forward
   DfBuf d;
   OsmosProbe probe;
   void *probe_arg;
+  /* MC5_PROFILE=2 (Hy4's HY4_PROFILE's way): a decode step's parts, each timed to a stream sync (the syncs' own cost
+     in them), summed - printed at destroy */
+  struct
+  {
+    int on;
+    bool read;
+    uint64_t steps;
+    double part_s[MC5_PARTS];
+  } pf;
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made; freed from it */
 };
 
@@ -124,11 +155,33 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read);
 uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
 uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
 bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
+/* every layer's joints made (hip_mc5_layer.c); a joint's launches over n tokens of x, member m's output into dsts[m] */
+bool mc5_joints_make(Mc5Forward *f);
+bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
 /* the drafter made (hip_mc5_draft.c): its taps checked against these layers, its file uploaded, its buffers */
-bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, char *err);
+bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err);
 
 static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
 {
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *mc5_fv(const Mc5Forward *f, const GgufTensor *t) { return (const float *)mc5_dev(f, t); }
+
+#include <time.h>
+static inline double mc5_now(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+/* MC5_PROFILE=2, a decode's step: the part just queued, to a sync, into its sum (the GPU's event times read 0 on this
+   box: its timestamps unread, rocprofv3's too) */
+static inline bool mc5_part(Mc5Forward *f, int k, double *t)
+{
+  if (f->pf.on < 2 || f->pf.read)
+    return true;
+  const bool ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+  const double now = mc5_now();
+  f->pf.part_s[k] += now - *t, *t = now;
+  return ok;
+}

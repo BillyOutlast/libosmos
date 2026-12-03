@@ -54,6 +54,8 @@ typedef struct DfHost
   void (*seen)(void *ctx, const float *hn, uint64_t n);   /* the block's normed output (a probe), or NULL */
   bool (*before_sync)(void *ctx);                         /* queued before the draft's sync, or NULL */
   bool (*after_sync)(void *ctx, char *err);               /* checked after it (an overflow's), or NULL */
+  uint32_t (*type)(void *ctx, const GgufTensor *t);       /* a drafter tensor's type as held (a copy's: MiniCPM5's
+                                                             Q8_0), or NULL: the file's */
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */

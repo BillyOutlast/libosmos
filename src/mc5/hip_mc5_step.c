@@ -20,8 +20,10 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
 {
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
+  double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
-            ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st);
+            ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st) &&
+            mc5_part(f, 11, &t);
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
   {
@@ -38,9 +40,10 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
       if (f->slot[row] >= 0)
         ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D, (uint64_t)D * F,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
+  t = f->pf.on > 1 ? mc5_now() : 0;
   return ok && (!kept || (ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st) &&
                           mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false) &&
-                          mc5_mat(f, f->w->output, V, D, f->xf, kept, f->logits, read)));
+                          mc5_mat(f, f->w->output, V, D, f->xf, kept, f->logits, read))) && mc5_part(f, 11, &t);
 }
 
 /* the step (mc5_step_runs); keep_from: rows below it not kept whatever the prompts say (mc5_step's: its last rows) */
@@ -90,6 +93,7 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
       return false;
   }
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
+  f->pf.read = read, f->pf.steps += f->pf.on > 1 && !read;
   bool ok = hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
             launches(f, run, runs, n, kept, read) && overflow_read(&f->ovf, f->st);
   const bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
@@ -169,3 +173,4 @@ bool mc5_greedy(Mc5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char 
   const char *why = kept_greedy(&k, row0, rows, ids);
   return !why || osmos_fail(err, "%s", why);
 }
+

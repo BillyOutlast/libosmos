@@ -15,8 +15,8 @@ extern "C" {
 
 #include "oracle_fixture.h"
 
-// the bounds, measured (2026-12-03, Q4_K_M, the drafter's own BF16, 114 rounds of the model's own answer): the picks
-// the reference's 752 of 798 (0.942) - the target's taps osmos's (its KL 4e-3 against the reference's) and a near-tie
+// the bounds, measured (2026-12-03, Q4_K_M, 114 rounds of the model's own answer; the drafter's own BF16, then its
+// Q8_0 copy - the engine's: 758 of 798, 3.96 a round, 0.042): the picks the reference's 752 of 798 (0.942) - the target's taps osmos's (its KL 4e-3 against the reference's) and a near-tie
 // moving a chain from there; accepted a round 3.94 against the reference's 3.85; the confidences within 0.040 where
 // the chains agree. the bounds with room; a wrong term far past them (DESIGN.md "0.23.0 step 3": the markov term
 // dropped, the taps a layer off)
@@ -56,15 +56,16 @@ int main() {
   const uint32_t T = (uint32_t) fid.size(), R = (uint32_t) anchors.size();
   std::vector<int32_t> ids(T);
   for (uint32_t t = 0; t < T; t++) ids[t] = (int32_t) fid[t];
-  Mc5Options o = {};
-  o.max_tokens = T, o.max_ctx = T + 64, o.logit_rows = 8, o.budget = FIT_BUDGET_NOW, o.dspark = df;
+  for (int q8 = 0; q8 < 2; q8++) {
+    Mc5Options o = {};
+  o.max_tokens = T, o.max_ctx = T + 64, o.logit_rows = 8, o.budget = FIT_BUDGET_NOW, o.dspark = df, o.dspark_q8 = q8;
   o.kv_tokens = 2 * (T + 64 + KV_PAGE_TOKENS);
   Mc5Forward* f = mc5_forward_create(w, &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f);
   Mc5Seq* s = mc5_seq_create(f, err);
   CHECK(s);
-  std::printf("[test_mc5_dspark_gpu] %u ids, %u rounds of %u\n", T, R, kBlock);
+  std::printf("[test_mc5_dspark_gpu] %u ids, %u rounds of %u, the drafter %s\n", T, R, kBlock, q8 ? "Q8_0" : "BF16");
 
   uint32_t at = 0, agree = 0, places = 0, conf_n = 0;
   double acc_sum = 0, ref_acc_sum = 0, conf_worst = 0;
@@ -116,6 +117,7 @@ int main() {
 
   mc5_seq_destroy(s);
   mc5_forward_destroy(f);
+  }
   q4x_dflash_destroy(df);
   mc5_weights_destroy(w);
   gguf_destroy(dg);

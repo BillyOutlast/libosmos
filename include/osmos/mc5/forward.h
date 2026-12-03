@@ -37,6 +37,9 @@ typedef struct Mc5Options
   const struct Q4xDflash *dspark;  /* the drafter (q4x_dflash_create_for against these weights), or NULL: its taps
                                       kept by every step, its rings a sequence's; borrowed, outlives the forward */
   uint32_t dspark_window;          /* the drafter's context ring, positions back (0: Q4X_DFLASH_WINDOW_MAX) */
+  bool dspark_q8;                  /* its matrices and markov rows held Q8_0 (ggml's rounding of the file's BF16, made
+                                      at load): half their reads; a draft's precision moves its acceptance, never the
+                                      tokens */
 } Mc5Options;
 
 /* the weights to the GPU, a step's buffers; NULL and err for a model refused, memory the GPU refuses */

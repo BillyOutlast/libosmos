@@ -3,6 +3,7 @@
    a step's buffers - destroyed in reverse */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,6 +87,18 @@ void mc5_forward_destroy(Mc5Forward *f)
     return;
   if (f->st)
     hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
+  if (f->pf.on > 1 && f->pf.steps)
+  {
+    static const char *const part[MC5_PARTS] = {"attn q, gate, k, v", "qk rope, kv put", "attention", "attn out",
+                                                "residual + norm", "router", "routed experts", "gather sum",
+                                                "shared expert", "combine", "dense ffn", "embed, head"};
+    double sum = 0;
+    for (int k = 0; k < MC5_PARTS; k++)
+      sum += f->pf.part_s[k];
+    for (int k = 0; k < MC5_PARTS; k++)
+      fprintf(stderr, "  %-20s %7.3f ms a decode step (%4.1f%%)\n", part[k], 1e3 * f->pf.part_s[k] / (double)f->pf.steps,
+              100 * f->pf.part_s[k] / sum);
+  }
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn);
   df_buffers_free(&f->d);
@@ -97,16 +110,17 @@ void mc5_forward_destroy(Mc5Forward *f)
       close(f->xfds[i]);
   free(f->xfds);
   free((void *)f->h_tab), free(f->h_ex);
-  gpu_free_table(f->ledger, f->w->model, f->dev, NULL);
+  gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
+  free(f->joints), free(f->in_joint), free(f->df_type);
   free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->rkey), free(f->h_rgidx), free(f->h_rhidx);
   free(f->moe_build), free(f->h_estart), free(f->h_run), free(f->h_ent);
   free(f);
 }
 
-/* every layer's: GQA over the paged Q8_0 rows, sigmoid(gate) a value - one kernel for a prompt and a decode (16
-   query heads a key head: past the decode-apart kernels' groups) */
+/* every layer's: GQA over the paged Q8_0 rows, sigmoid(gate) a value - apart: a prompt's the matrix cores' kernel, a
+   decode's attn_q35's (its F32 products, its keys split over warps; 16 query heads a key head at head 128) */
 static AttnCoreDesc attn_desc(const Mc5Forward *f)
 {
   const Mc5Geometry *g = &f->w->geo;
@@ -114,7 +128,7 @@ static AttnCoreDesc attn_desc(const Mc5Forward *f)
                         .dk = (uint32_t)g->head_dim, .dv = (uint32_t)g->head_dim, .k_rows = ATTN_ROWS_Q8_0,
                         .v_rows = ATTN_ROWS_Q8_0, .scaling = 1.0f / sqrtf((float)g->head_dim),
                         .term = ATTN_TERM_NONE, .gate = ATTN_GATE_VALUE, .block = ATTN_BLOCK_HEADS, .unit = 128,
-                        .apart = false, .max_tokens = f->max_tokens, .max_keys = f->max_ctx,
+                        .apart = true, .max_tokens = f->max_tokens, .max_keys = f->max_ctx,
                         .page_size = KV_PAGE_TOKENS};
 }
 
@@ -142,6 +156,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
     return osmos_fail(err, "out of memory"), NULL;
   const Mc5Geometry *g = &w->geo;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8;
+  f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0; /* (Hy4's HY4_PROFILE's: a measurement's) */
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   const uint64_t n = o->max_tokens, lr = f->logit_rows, D = (uint64_t)g->n_embd, V = (uint64_t)g->n_vocab;
@@ -176,6 +191,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
   ok = ok && gpu_upload_table(f->ledger, w->model, READ_PIECE, not_resident, f, &f->dev, err);
+  ok = ok && (mc5_joints_make(f) || osmos_fail(err, "the joint matrices not made (GPU memory)"));
   ok = ok && kv_make(f, o->kv_tokens, err);
   ok = ok && (gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
               osmos_fail(err, "GPU memory refused (a step's buffers)"));
@@ -189,9 +205,9 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
        (f->h_estart = malloc((E + 1) * 4)) && (f->h_run = malloc(E * 16)) &&
        (f->h_ent = malloc(ecap * sizeof *f->h_ent)) && hipDeviceSynchronize() == hipSuccess;
   ok = ok && (f->attn = attn_core_create(&ad, f->attn_scratch, scratch, err)) != NULL;
-  ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, err); /* (before the experts: its bytes the fixed part's) */
+  ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, o->dspark_q8, err); /* (before the experts: its bytes the fixed part's) */
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) + f->bufs.bytes + f->d.bufs.bytes +
+    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes +
                      (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) : 0);
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   if (!ok)

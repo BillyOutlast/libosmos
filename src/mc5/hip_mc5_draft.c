@@ -3,13 +3,16 @@
    head) through MiniCPM5's calls - its taps, its embedding and head, every matrix the matvec's on the drafter's own
    BF16 (the reference's values), the step's stream. a round's drafts capped where its verify would leave the
    sequence's reach */
+#include <stdlib.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/model/qtype.h"
 #include "mc5_impl.h"
 #include "osmos/err.h"
 
@@ -19,11 +22,17 @@ static const void *ddev(const Mc5Forward *f, const GgufTensor *t) { return f->df
 
 static const void *h_dev(void *c, const GgufTensor *t) { return ddev((const Mc5Forward *)c, t); }
 
+static uint32_t h_type(void *c, const GgufTensor *t)
+{
+  const Mc5Forward *f = c;
+  return f->df_type[t - f->df->model->tensors];
+}
+
 static bool h_mat(void *c, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
                   float *y, uint32_t ys)
 {
   const Mc5Forward *f = c;
-  return mv_strided(t->type, ddev(f, t), rows, cols, x, xs, n, y, ys, f->st);
+  return mv_strided(h_type(c, t), ddev(f, t), rows, cols, x, xs, n, y, ys, f->st);
 }
 
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
@@ -40,11 +49,43 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
                     f->st);
 }
 
-static DfHost host(Mc5Forward *f) { return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL}; }
+static DfHost host(Mc5Forward *f)
+{
+  return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL, h_type};
+}
+
+/* the drafter's BF16 matrices and markov rows as Q8_0 (ggml's quantize_row_q8_0, q4x_kv_put's): each decoded to F32
+   on the GPU, rounded into its Q8_0 rows, the BF16 freed - the confidence head kept (read at a value's offset) */
+static bool to_q8(Mc5Forward *f, const Q4xDflash *df)
+{
+  const Gguf *g = df->model;
+  bool ok = true;
+  for (size_t i = 0; ok && i < g->n_tensors; i++)
+  {
+    const GgufTensor *t = &g->tensors[i];
+    if (t->type != QTYPE_BF16 || t->n_dims != 2 || t == df->conf_proj || t->dims[0] % Q4X_KV_BLOCK)
+      continue;
+    const uint64_t rows = t->dims[1], cols = t->dims[0];
+    float *x = NULL;
+    void *q = NULL;
+    ok = ledger_malloc(f->ledger, (void **)&x, rows * cols * F) == hipSuccess &&
+         ledger_malloc(f->ledger, &q, rows * q4x_kv_row_bytes((uint32_t)cols)) == hipSuccess &&
+         quant_dequant(QTYPE_BF16, f->df_dev[i], rows * cols, x, f->st) &&
+         q4x_kv_put(x, NULL, (uint32_t)rows, (uint32_t)cols, q, NULL, f->st) &&
+         hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+    if (x)
+      ledger_free(f->ledger, x);
+    if (ok)
+      ledger_free(f->ledger, f->df_dev[i]), f->df_dev[i] = q, f->df_type[i] = QTYPE_Q8_0;
+    else if (q)
+      ledger_free(f->ledger, q);
+  }
+  return ok;
+}
 
 static DfRings rings(const Mc5Forward *f, Mc5Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }
 
-bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, char *err)
+bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err)
 {
   const Mc5Geometry *g = &f->w->geo;
   for (int l = 0; l < MC5_MAX_LAYERS; l++)
@@ -67,7 +108,12 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, char *err)
   f->df = df;
   f->df_ring = (uint32_t)gw.window + MC5_MAX_BACK + 1 < f->max_ctx ? (uint32_t)gw.window + MC5_MAX_BACK + 1 : f->max_ctx;
   const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
+  if (!(f->df_type = malloc((size_t)df->model->n_tensors * sizeof *f->df_type)))
+    return osmos_fail(err, "out of memory");
+  for (size_t i = 0; i < df->model->n_tensors; i++)
+    f->df_type[i] = df->model->tensors[i].type;
   return (gpu_upload_table(f->ledger, df->model, READ_PIECE, NULL, NULL, &f->df_dev, err) &&
+          (!q8 || to_q8(f, df) || osmos_fail(err, "the drafter's Q8_0 copy not made (GPU memory)")) &&
           mc5_alloc(&f->bufs, &f->taps, (uint64_t)f->max_tokens * T * F) &&
           df_buffers(&f->d, f->ledger, &gw, f->max_tokens, f->max_ctx, f->df_ring)) ||
          osmos_fail(err, "%s", err && err[0] ? err : "GPU memory refused (the drafter's buffers)");

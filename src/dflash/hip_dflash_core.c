@@ -22,6 +22,8 @@
 
 static const float *f32(const DfHost *h, const GgufTensor *t) { return (const float *)h->dev(h->ctx, t); }
 
+static uint32_t ty(const DfHost *h, const GgufTensor *t) { return h->type ? h->type(h->ctx, t) : t->type; }
+
 static uint32_t kv_of(const Q4xDflashGeometry *g) { return (uint32_t)(g->n_kv_heads * g->head_dim); }
 
 static bool mat2(const DfHost *h, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
@@ -192,8 +194,8 @@ static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t 
   {
     float *row = d->logits + (uint64_t)i * V;
     const int32_t *prev = i ? d->path + i - 1 : d->tok; /* the anchor, then the pick before */
-    ok = ops_embed(w1->type, h->dev(h->ctx, w1), R, prev, 1, 1, d->mrow + (uint64_t)i * R, s) &&
-         mv_strided(w2->type, h->dev(h->ctx, w2), V, R, d->mrow + (uint64_t)i * R, R, 1, d->mlog, V, s) &&
+    ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, 1, 1, d->mrow + (uint64_t)i * R, s) &&
+         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, d->mrow + (uint64_t)i * R, R, 1, d->mlog, V, s) &&
          ops_add(row, d->mlog, V, s) && ops_argmax(row, V, 1, V, d->path + i, d->amax, s);
   }
   const uint8_t *cpw = h->dev(h->ctx, cp);

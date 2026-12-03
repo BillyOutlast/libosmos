@@ -95,7 +95,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   /* the experts sized to the budget (budget auto's builds: the first the smallest) */
   const Mc5Options mo = {.max_tokens = osmos_step_tokens(o, MC5_STEP_TOKENS), .max_ctx = o->max_ctx,
                          .logit_rows = MC5_LOGIT_ROWS, .budget = o->budget, .ledger = ledger, .no_int8 = o->no_int8,
-                         .kv_tokens = kv_tokens, .dspark = e->df};
+                         .kv_tokens = kv_tokens, .dspark = e->df,
+                         .dspark_q8 = true}; /* (its Q8_0 copy: 7.0 ms a draft against BF16's 11.1, acceptance the same:
+                                                test_mc5_dspark_gpu) */
   if (!(e->f = mc5_forward_create(m->w, &mo, err)))
     return e_destroy(e), NULL;
   return e;

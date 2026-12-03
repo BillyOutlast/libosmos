@@ -238,17 +238,18 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read)
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t sh = (uint32_t)(g->ff_exp * g->n_shexp);
   const int32_t *sidx = f->sidx;
+  double t = f->pf.on > 1 ? mc5_now() : 0;
   /* the router F32 on the matvec in both maths (its sigmoid's picks: f16's rounding would move near-ties) */
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mc5_mat(f, L->router, E, D, f->xn, n, f->logit_r, false) &&
          ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
-                           f->wtok, f->st) &&
-         (read ? read_experts(f, l, n, &sidx) : decode_experts(f, l, n, &sidx)) &&
-         ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, D, f->st) &&
-         mc5_mat(f, L->sh_gate, sh, D, f->xn, n, f->ga, read) && mc5_mat(f, L->sh_up, sh, D, f->xn, n, f->up, read) &&
+                           f->wtok, f->st) && mc5_part(f, 5, &t) &&
+         (read ? read_experts(f, l, n, &sidx) : decode_experts(f, l, n, &sidx)) && mc5_part(f, 6, &t) &&
+         ops_gather_sum(f->y, f->eg_y, sidx, K, n, D, f->st) && mc5_part(f, 7, &t) &&
+         (read ? mc5_mat(f, L->sh_gate, sh, D, f->xn, n, f->ga, read) && mc5_mat(f, L->sh_up, sh, D, f->xn, n, f->up, read)
+               : mc5_joint(f, &f->j_ffn[l], D, f->xn, n, (float *const[]){f->ga, f->up})) &&
          ops_swiglu(f->ga, f->up, sh, INFINITY, NULL, n, f->act, f->st) &&
          mc5_seen(f, "sh_down_x", l, f->act, (uint64_t)n * sh, false) &&
-         mc5_mat(f, L->sh_down, D, sh, f->act, n, f->sh, read) &&
-         hipMemcpyAsync(f->y, f->rsum, (uint64_t)n * D * F, hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess &&
-         ops_add(f->y, f->sh, (uint64_t)n * D, f->st);
+         mc5_mat(f, L->sh_down, D, sh, f->act, n, f->sh, read) && mc5_part(f, 8, &t) &&
+         ops_add(f->y, f->sh, (uint64_t)n * D, f->st) && mc5_part(f, 9, &t); /* (the routed sum, then the shared) */
 }
