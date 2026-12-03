@@ -12,6 +12,7 @@
 
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/err.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/run/draft.h"
@@ -36,7 +37,8 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
   const uint64_t n = max_tokens, B = (uint64_t)g->block, D = (uint64_t)g->n_embd,
                  V = (uint64_t)(g->valid_vocab ? g->valid_vocab : g->n_vocab);
   const uint64_t kv = (uint64_t)g->n_kv_heads * g->head_dim, q = (uint64_t)g->n_heads * g->head_dim;
-  const uint64_t rows = n > B ? n : B, dyn = 2ull * Q4X_DFLASH_CONV * (D / (uint64_t)g->conv_group);
+  const uint64_t rows = n > B ? n : B, dyn = g->conv_group ? 2ull * Q4X_DFLASH_CONV * (D / (uint64_t)g->conv_group) : 1;
+  const uint64_t R = (uint64_t)g->sel_rank;
   const uint64_t ff = (uint64_t)g->ff, k = (uint64_t)g->sel_top_k, iota = (uint64_t)max_ctx + B;
   const GpuWant want[] = {
       {&d->th, n * D * F},     {&d->k, rows * kv * F},  {&d->v, rows * kv * F},    {&d->h, B * D * F},
@@ -45,10 +47,14 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
       {&d->hn, B * D * F},     {&d->logits, B * V * F}, {&d->hp, B * (uint64_t)g->sel_rank * F},
       {&d->val, B * k * F},    {&d->idx, B * k * 4},    {&d->top_p, B * F},        {&d->top_part, q4x_top_scratch((uint32_t)B)},
       {&d->path, B * 4},       {&d->top_id, B * 4},     {&d->tok, B * 4},          {&d->iota, iota * 4},
+      {&d->mrow, B * R * F},   {&d->mlog, V * F},       {&d->c1, B * F},           {&d->c2, B * F},
+      {&d->amax, ops_argmax_scratch(1)},
   };
   bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) && gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * F) && gpu_bufs_host(&d->bufs, l, &d->pin_p, B * F);
+            gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * F) && gpu_bufs_host(&d->bufs, l, &d->pin_p, B * F) &&
+            gpu_bufs_host(&d->bufs, l, &d->pin_c1, B * F) && gpu_bufs_host(&d->bufs, l, &d->pin_c2, B * F) &&
+            gpu_bufs_host(&d->bufs, l, &d->pin_bias, F);
   int32_t *h = ok ? malloc(iota * 4) : NULL;
   for (uint64_t i = 0; h && i < iota; i++)
     h[i] = (int32_t)i;
@@ -111,6 +117,32 @@ static bool conv(const DfHost *h, const Q4xDflash *df, DfBuf *d, const GgufTenso
                      d->dyn + (uint64_t)which * half, 2 * half, y, h->stream);
 }
 
+/* DSpark's layer (no convolutions): Qwen3's pre-norm block on the block's B tokens, the context's keys from ctx_from */
+static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int l, uint32_t B,
+                        int32_t pos0, int32_t ctx_from)
+{
+  const Q4xDflashGeometry *g = &df->geo;
+  const Q4xDflashLayer *L = &df->layer[l];
+  const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
+  const uint32_t H = (uint32_t)g->n_heads;
+  const int32_t *pos = d->iota + pos0;
+  void *s = h->stream;
+  return ops_rms(d->h, D, D, f32(h, L->attn_norm), g->eps, B, d->x, D, s) &&
+         h->mat(h->ctx, L->q, q, D, d->x, D, B, d->q, q) &&
+         ops_rms(d->q, Q4X_DF_HEAD, Q4X_DF_HEAD, f32(h, L->q_norm), g->eps, B * H, d->q, Q4X_DF_HEAD, s) &&
+         q4x_df_rope(d->q, B, H, q, pos, g->rope_base, s) && keys(h, df, L, d, d->x, B, pos) &&
+         attn_core_run(d->attn,
+                       &(AttnStep){.q = d->q, .n_tok = B, .pos0 = (uint32_t)pos0, .out = d->att,
+                                   .keys = {.k = r->k[l], .v = r->v[l], .key0 = (uint32_t)ctx_from, .own_k = d->k,
+                                            .own_v = d->v}},
+                       s) &&
+         h->mat(h->ctx, L->out, D, q, d->att, q, B, d->a, D) && ops_add(d->h, d->a, (uint64_t)B * D, s) &&
+         ops_rms(d->h, D, D, f32(h, L->ffn_norm), g->eps, B, d->x, D, s) &&
+         mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, B) &&
+         q4x_swiglu(d->gate, d->up, (uint64_t)B * ff, d->gate, NULL, s) &&
+         h->mat(h->ctx, L->down, D, ff, d->gate, ff, B, d->a, D) && ops_add(d->h, d->a, (uint64_t)B * D, s);
+}
+
 /* a layer on the block's B tokens of d.h at positions pos0 .., the context's keys from ctx_from */
 static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int l, uint32_t B,
                         int32_t pos0, int32_t ctx_from)
@@ -141,6 +173,53 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          ops_add(d->h, d->x, (uint64_t)B * D, s);
 }
 
+/* DSpark's heads on the block's output (d.h): its norm, the target's head at every place from the anchor's, the
+   markov chain on the GPU (each pick the next place's prev, never the host's), the confidence head's two dots - then
+   one wait, the picks and confidences read, cut by the floors */
+static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t n, float conf_min, float cum_min,
+                       int32_t *drafts, float *conf, char *err)
+{
+  const Q4xDflashGeometry *g = &df->geo;
+  const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab, R = (uint32_t)g->sel_rank;
+  const GgufTensor *w1 = df->sel_pred, *w2 = df->sel_succ, *cp = df->conf_proj;
+  const uint64_t cp_value = cp->bytes / (uint64_t)(D + R); /* (a type of one value a block: the loader's check) */
+  hipStream_t s = (hipStream_t)h->stream;
+  bool ok = ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, n, d->hn, D, s);
+  if (ok && h->seen)
+    h->seen(h->ctx, d->hn, (uint64_t)n * D);
+  ok = ok && h->head(h->ctx, d->hn, D, n, d->logits);
+  for (uint32_t i = 0; ok && i < n; i++)
+  {
+    float *row = d->logits + (uint64_t)i * V;
+    const int32_t *prev = i ? d->path + i - 1 : d->tok; /* the anchor, then the pick before */
+    ok = ops_embed(w1->type, h->dev(h->ctx, w1), R, prev, 1, 1, d->mrow + (uint64_t)i * R, s) &&
+         mv_strided(w2->type, h->dev(h->ctx, w2), V, R, d->mrow + (uint64_t)i * R, R, 1, d->mlog, V, s) &&
+         ops_add(row, d->mlog, V, s) && ops_argmax(row, V, 1, V, d->path + i, d->amax, s);
+  }
+  const uint8_t *cpw = h->dev(h->ctx, cp);
+  ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, n, d->c1, 1, s) &&
+       mv_strided(cp->type, cpw + cp_value * D, 1, R, d->mrow, R, n, d->c2, 1, s) &&
+       hipMemcpyAsync(d->pin_path, d->path, n * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_c1, d->c1, n * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_c2, d->c2, n * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_bias, f32(h, df->conf_bias), F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
+  if (!ok)
+    return osmos_fail(err, "a GPU call failed (a draft)"), -1;
+  if (h->after_sync && !h->after_sync(h->ctx, err))
+    return -1;
+  float cum = 1;
+  uint32_t kept = 0;
+  for (; kept < n && d->pin_path[kept] >= 0; kept++) /* (a NaN row's pick -1: the drafts end there) */
+  {
+    const float p = 1.0f / (1.0f + expf(-(d->pin_c1[kept] + d->pin_c2[kept] + *d->pin_bias)));
+    if (!draft_accept(p, conf_min, cum_min, &cum))
+      break;
+    drafts[kept] = d->pin_path[kept], conf[kept] = p;
+  }
+  return (int)kept;
+}
+
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err)
 {
@@ -153,9 +232,12 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
   bool ok = hipMemcpyAsync(d->tok, d->pin_tok, 4, hipMemcpyHostToDevice, s) == hipSuccess &&
             h->embed(h->ctx, d->tok, B, d->h);
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = block_layer(h, df, d, r, l, B, pos0, ctx_from);
+    ok = g->conv_group ? block_layer(h, df, d, r, l, B, pos0, ctx_from) : plain_layer(h, df, d, r, l, B, pos0, ctx_from);
   if (!n)
     return 0;
+  if (g->confidence)
+    return ok ? spark_heads(h, df, d, n, conf_min, cum_min, drafts, conf, err)
+              : (osmos_fail(err, "a GPU call failed (a draft)"), -1);
   /* the block's places after the anchor: the norm, the head, the selector (only the n requested rows) */
   ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, B, d->hn, D, s);
   if (ok && h->seen)

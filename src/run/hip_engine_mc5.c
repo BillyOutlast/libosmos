@@ -4,14 +4,17 @@
 #include "engine_impl.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/mc5/forward.h"
+#include "osmos/q4x/dflash.h"
 #include "osmos/model/gguf.h"
 #include "osmos/run/fit.h"
 
 /* OpenBMB's MiniCPM5 (minicpm5_moe) behind the engine: the dense weights resident, the routed experts through the
    membrane (every one resident at the packs' sizes), mc5's sequence - its pages its whole state. a batch is a
    decode's math, a prompt's read the matrix cores' (two maths), each a token's bits however its step is split or
-   shared; the logits of the kept rows alone. no drafter yet (DSpark: 0.23.0's later step) */
+   shared; the logits of the kept rows alone. its drafter o->drafter's GGUF - OpenBMB's DSpark (mc5_dspark_*: the
+   DFlash core's DSpark mode on MiniCPM5's taps) - or none: block 0 */
 _Static_assert(MC5_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(Q4X_DFLASH_BLOCK_MAX <= OSMOS_MAX_BLOCK, "a DSpark block's drafts (its every place) within the engine's");
 
 /* a step's most tokens when the server names none (a prompt's chunk: MM_MAX_TOKENS, the matrix cores' launch), and a
    round's most kept rows */
@@ -46,34 +49,66 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   if (!(m->g = gguf_create(files->model, err)) || !(m->w = mc5_weights_create(m->g, err)))
     return m_close(m), NULL;
   const Mc5Geometry *geo = &m->w->geo;
-  *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS, 0, true};
+  /* seed_window: the drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its window at most) */
+  *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS,
+                        Q4X_DFLASH_WINDOW_MAX, true};
   return m;
 }
 
-static void e_destroy(void *p) { mc5_forward_destroy(p); }
+typedef struct Eng
+{
+  Mc5Forward *f;
+  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
+  Gguf *dg;              /* the drafter's file, or NULL */
+  Q4xDflash *df;         /* its DSpark, or NULL */
+} Eng;
+
+static void e_destroy(void *p)
+{
+  Eng *e = p;
+  if (!e)
+    return;
+  mc5_forward_destroy(e->f);
+  q4x_dflash_destroy(e->df);
+  gguf_destroy(e->dg);
+  free(e);
+}
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
 {
   const Model *m = pm;
   const Mc5Geometry *g = &m->w->geo;
+  Eng *e = calloc(1, sizeof *e);
+  if (!e)
+    return osmos_fail(err, "out of memory"), NULL;
   uint32_t kv_tokens = o->kv_tokens;
   const uint64_t page_b =
       2ull * (uint64_t)g->n_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
   if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
-    return NULL;
+    return e_destroy(e), NULL;
+  if (o->drafter)
+  {
+    const Q4xDflashTarget t = {g->n_embd, g->n_vocab, g->n_layers, 0, false};
+    if (!(e->dg = gguf_create(o->drafter, err)) || !(e->df = q4x_dflash_create_for(e->dg, &t, err)))
+      return e_destroy(e), NULL;
+  }
   /* the experts sized to the budget (budget auto's builds: the first the smallest) */
   const Mc5Options mo = {.max_tokens = osmos_step_tokens(o, MC5_STEP_TOKENS), .max_ctx = o->max_ctx,
                          .logit_rows = MC5_LOGIT_ROWS, .budget = o->budget, .ledger = ledger, .no_int8 = o->no_int8,
-                         .kv_tokens = kv_tokens};
-  return mc5_forward_create(m->w, &mo, err);
+                         .kv_tokens = kv_tokens, .dspark = e->df};
+  if (!(e->f = mc5_forward_create(m->w, &mo, err)))
+    return e_destroy(e), NULL;
+  return e;
 }
 
-static uint64_t e_identity(const void *p) { return mc5_identity(p); }
+static Mc5Forward *fwd(const void *p) { return ((const Eng *)p)->f; }
+
+static uint64_t e_identity(const void *p) { return mc5_identity(fwd(p)); }
 
 static void e_stats(const void *p, OsmosStats *s)
 {
-  const Mc5Forward *f = p;
-  s->budget = mc5_forward_bytes(f), s->draft_passes = 0;
+  const Mc5Forward *f = fwd(p);
+  s->budget = mc5_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = mc5_forward_kv_bytes(f), s->kv_pages = mc5_forward_kv_pages(f);
   s->kv_used = mc5_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
@@ -82,15 +117,20 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
                    char err[OSMOS_ERR])
 {
   _Static_assert(MC5_MAX_RUNS == OSMOS_FAMILY_RUNS, "a step's runs the engine's");
-  return (read ? mc5_step_read : mc5_step_runs)(p, (Mc5Seq *const *)run, len, runs, tokens, err);
+  return (read ? mc5_step_read : mc5_step_runs)(fwd(p), (Mc5Seq *const *)run, len, runs, tokens, err);
 }
 
-static void e_kept(const void *p, KeptView *k) { mc5_kept(p, k); }
-static uint32_t e_block(const void *p) { return (void)p, 0; }
-static bool e_whole(const void *p) { return mc5_forward_whole(p); }
-static bool e_kv_full(const void *p) { return mc5_forward_kv_full(p); }
+static void e_kept(const void *p, KeptView *k) { mc5_kept(fwd(p), k); }
+/* a round's drafts: DSpark's every block place (from the anchor's), within a rollback's reach */
+static uint32_t e_block(const void *p)
+{
+  const Eng *e = p;
+  return e->df ? ((uint32_t)e->df->geo.block < MC5_MAX_BACK ? (uint32_t)e->df->geo.block : MC5_MAX_BACK - 1) : 0;
+}
+static bool e_whole(const void *p) { return mc5_forward_whole(fwd(p)); }
+static bool e_kv_full(const void *p) { return mc5_forward_kv_full(fwd(p)); }
 
-static void *s_create(void *p, char err[OSMOS_ERR]) { return mc5_seq_create(p, err); }
+static void *s_create(void *p, char err[OSMOS_ERR]) { return mc5_seq_create(fwd(p), err); }
 static void s_destroy(void *s) { mc5_seq_destroy(s); }
 static bool s_reset(void *s, char err[OSMOS_ERR]) { return mc5_seq_reset(s, err); }
 static bool s_prompt(void *s, uint32_t end) { return mc5_seq_prompt(s, end); }
@@ -120,13 +160,33 @@ static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_
   return mc5_seq_mark_load(s, in, bytes, err);
 }
 
+static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+{
+  return !((const Eng *)p)->df || mc5_dspark_seed(fwd(p), s, from, to, err); /* no drafter: nothing to seed */
+}
+
+static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
+                   char err[OSMOS_ERR])
+{
+  return ((const Eng *)p)->df ? mc5_dspark_draft(fwd(p), s, y, e_block(p), conf_min, cum_min, drafts, conf, err) : 0;
+}
+
+/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
+                        int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
+                        char err[OSMOS_ERR])
+{
+  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
+                           &((Eng *)p)->draft_passes, err);
+}
+
 const OsmosFamily osmos_mc5 = {
     "minicpm5_moe",
-    OSMOS_TAKES_BUDGET, /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER, /* its options (engine_impl.h) */
     m_open,       m_close,     e_create,    e_destroy, e_identity, e_stats,
     e_step,       e_kept,      e_block,     s_create,  s_destroy,  s_reset, s_prompt, s_rollback,
     s_reach,      s_position,  s_state_bytes, s_save_to, s_load_from,
-    NULL,         NULL,        /* no drafter yet: no seed, no drafts */
+    s_seed,       s_draft_all,
     true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,

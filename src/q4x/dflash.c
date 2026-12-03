@@ -278,6 +278,8 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
       snprintf(name, sizeof name, "blk.%d.%s", l, lay[i].name);
       ok = (*(const GgufTensor **)((char *)&d->layer[l] + lay[i].field) = claim(g, taken, &d->geo, &lay[i], name, err));
     }
+  if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
+    ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
   for (size_t i = 0; ok && i < g->n_tensors; i++)
     if (!taken[i])
       ok = osmos_fail(err, "%s: %s", g->tensors[i].name, "a tensor no role of the drafter takes");

@@ -8052,3 +8052,27 @@ modeling_minicpm5_moe.py, a layer at a time, F32 on the GGUF's values, K and V t
   loaded, a mark - each bit for bit.
 - later, measured first: a decode attention kernel at 16 a key head (its F32 products: the f16 rounding gone, and its
   speed), the residual add fused with the next norm.
+
+### 0.23.0 step 3: DSpark on the DFlash core (measured, 2026-12-03, low-power)
+
+the shared core (src/dflash/hip_dflash_core.c) takes DSpark beside DFlash2: no convolutions (a Qwen3 block: plain_layer),
+the head at every block place from the anchor's, the markov chain over the whole vocabulary on the GPU - place i's
+logits plus W2 W1[prev] (prev the anchor, then the pick before: the gathered row the next place's input, no host
+round trip), its argmax the pick - and the confidence head as two F32 dots (h_i, the markov row) plus the bias, its
+sigmoid on the host over the block's 7. the drafter's own BF16 values (the matvec and the row gather read BF16: no
+conversion; its Q8_0 copy a later A/B, half its reads). its window 8,192 (Q4X_DFLASH_WINDOW_MAX; Mc5Options'
+dspark_window), the reference's whole context: measured below on contexts under it.
+
+- **the reference** (oracle/mc5_dspark.py: vLLM's / llama.cpp's math in F32 on the drafter's values, fed transformers'
+  target hidden states): on wiki text 0.60 drafts accepted a round (its spacing not the drafter's data); on the model's
+  own greedy answer (a hash-map explanation and code, 948 ids, 114 rounds) 3.85 a round over the whole vocabulary,
+  3.61 over the head's top 16 rescored (q4x_df_select's way) - the whole vocabulary taken: the reference's chain, +0.24
+  a round for ~250 MB of W2 reads a round against a verify's ~5-8 GB.
+- **osmos against it** (test_mc5_dspark_gpu): the picks the reference's 752 of 798 (0.942), accepted 3.94 a round (the
+  reference's 3.85), confidences within 0.040 where the chains agree; a round after a seed rolled back the same bits.
+  mutations: the markov term dropped - 0.467, 1.89 a round; the taps a layer late - 0.617, 3.03.
+- **through the engine** (test_mc5_draft_gpu): 96 tokens drafted the bits of plain greedy, 4.52 tokens a round, at the
+  engine's floors and at none.
+- **end to end** (osmos-api, Q4_K_M at 512K, the same 900-token greedy answer, its text the same): plain 67.6 / 68.2
+  tok/s, DSpark 97.3 / 94.1 - 1.4x. drafting pays at 4.5 tokens a round: the design's estimate (a round ~4x a plain
+  token's reads) held - the verify's 8 rows share more experts than independent picks would.

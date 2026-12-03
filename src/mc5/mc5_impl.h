@@ -8,6 +8,8 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/dflash/dflash_core.h"
+#include "osmos/q4x/dflash.h"
 #include "osmos/mc5/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -69,6 +71,15 @@ struct Mc5Forward
   uint32_t rows;
   mc5_tap_fn tap;
   void *tap_arg;
+  /* DSpark (Mc5Options' dspark), or none: its tensors on the device (its file's table), its taps' rows of every step
+     ([token][n_taps][n_embd]), a layer's place among them (-1 none), the core's buffers, a sequence's ring rows */
+  const Q4xDflash *df;
+  void **df_dev;
+  float *taps;
+  int tap_of[MC5_MAX_LAYERS];
+  uint32_t df_ring;
+  uint64_t steps; /* the steps run: a sequence's taps its last step's (Mc5Seq.step_id) */
+  DfBuf d;
   OsmosProbe probe;
   void *probe_arg;
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made; freed from it */
@@ -82,6 +93,13 @@ struct Mc5Seq
   int32_t pos;
   uint32_t back, prompt_end;
   bool broken;
+  /* the last step's rows (its taps': positions step_pos0 .., rows step_t0 .. of step step_id), and with a drafter
+     each of its layers' key and value rings (df_ring rows, position p at p % df_ring) holding df_lo .. df_pos - 1 */
+  int32_t step_pos0;
+  uint32_t step_n, step_t0;
+  uint64_t step_id;
+  float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
+  int32_t df_lo, df_pos;
 };
 
 /* a step's runs: each sequence's tokens at rows off .. off + len - 1 of the step */
@@ -106,6 +124,8 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read);
 uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
 uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
 bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
+/* the drafter made (hip_mc5_draft.c): its taps checked against these layers, its file uploaded, its buffers */
+bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, char *err);
 
 static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
 {

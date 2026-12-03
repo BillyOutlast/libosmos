@@ -88,6 +88,9 @@ void mc5_forward_destroy(Mc5Forward *f)
     hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn);
+  df_buffers_free(&f->d);
+  if (f->df)
+    gpu_free_table(f->ledger, f->df->model, f->df_dev, NULL);
   experts_destroy(&f->ex); /* its readers stopped, then its memory */
   for (int i = 0; f->xfds && i < f->w->model->n_files; i++)
     if (f->xfds[i] >= 0)
@@ -134,8 +137,6 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
 {
   if (!w || !o || !o->max_tokens || o->max_tokens > o->max_ctx)
     return osmos_fail(err, "no weights or options, or a step past the context"), NULL;
-  if (o->dspark)
-    return osmos_fail(err, "mc5: no drafter in this build yet"), NULL;
   Mc5Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
@@ -188,8 +189,10 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
        (f->h_estart = malloc((E + 1) * 4)) && (f->h_run = malloc(E * 16)) &&
        (f->h_ent = malloc(ecap * sizeof *f->h_ent)) && hipDeviceSynchronize() == hipSuccess;
   ok = ok && (f->attn = attn_core_create(&ad, f->attn_scratch, scratch, err)) != NULL;
+  ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, err); /* (before the experts: its bytes the fixed part's) */
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) + f->bufs.bytes;
+    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) + f->bufs.bytes + f->d.bufs.bytes +
+                     (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) : 0);
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   if (!ok)
     return mc5_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;

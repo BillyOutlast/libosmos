@@ -25,8 +25,12 @@ Mc5Seq *mc5_seq_create(Mc5Forward *f, char err[OSMOS_ERR])
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f, s->bufs.ledger = f->ledger;
   const uint32_t pages = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS);
-  if (!kv_seq_pages_alloc(&s->kv, f->ledger, pages ? pages : 1u))
-    return mc5_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's page table)"), NULL;
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, pages ? pages : 1u);
+  const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
+  for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings (its context's keys, values) */
+    ok = mc5_alloc(&s->bufs, &s->dk[l], ring) && mc5_alloc(&s->bufs, &s->dv[l], ring);
+  if (!ok)
+    return mc5_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
 }
 
@@ -59,6 +63,8 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
     return false;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
+  if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
+    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   return true;
 }
 
@@ -74,6 +80,7 @@ bool mc5_seq_reset(Mc5Seq *s, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence");
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->broken = false;
+  s->step_n = 0, s->df_lo = s->df_pos = 0; /* no step to seed from, no context */
   return true;
 }
 
@@ -150,6 +157,7 @@ bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   if (why)
     return refuse(s, err, why);
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;
+  s->step_n = 0, s->df_lo = s->df_pos = s->pos; /* the drafter's rings not the state's: its context starts here */
   return true;
 }
 
@@ -188,6 +196,7 @@ bool mc5_seq_mark_load(Mc5Seq *s, const void *in, uint64_t bytes, char err[OSMOS
   if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0;
+  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->step_n = 0;
+  s->df_lo = s->df_pos = h.pos; /* (the drafter's context from here: its rings past the mark another path's) */
   return true;
 }

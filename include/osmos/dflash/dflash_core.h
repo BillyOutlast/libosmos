@@ -23,6 +23,11 @@ typedef struct DfBuf
   float *h, *x, *xc, *dyn, *q, *att, *a, *gate, *up, *hn; /* the block's: residual, normed, convolved, .. its out */
   float *logits, *hp, *val; /* the head's at the block's drafts' places, the selector's projection, the top-k */
   float *top_p;             /* each place's greatest token's probability (q4x_top: a draft's confidence's) */
+  /* DSpark's (geo.confidence): each place's markov row W1[prev] (F32), its W2 term, the confidence head's two dots;
+     the argmax's scratch; the confidences' parts and bias out */
+  float *mrow, *mlog, *c1, *c2;
+  void *amax;
+  float *pin_c1, *pin_c2, *pin_bias;
   void *top_part;           /* q4x_top_fast's scratch */
   int32_t *idx, *path, *top_id;
   int32_t *tok, *iota; /* device: the block's tokens (y, then masks); 0 .. max_ctx + block (a run's positions) */
@@ -108,5 +113,8 @@ df_draft
   a block at pos0 - y and the mask after it - through the drafter's layers (attention over the rings from ctx_from
   within its window, and the block's own), the target's head at the block's places after y, the selector's greedy
   path from y: up to n drafts (n at most block - 1, the caller's caps applied), each kept while its confidence is at
-  least conf_min and their product at least cum_min - the count, or -1 with why.
+  least conf_min and their product at least cum_min - the count, or -1 with why. DSpark's (geo.confidence): no
+  convolutions; the head at every place from y's (n at most block); the markov chain over the whole vocabulary on the
+  GPU - place i's logits plus W2 W1[prev] (prev y, then the pick before), its argmax the pick (a NaN row ends the
+  drafts there); a draft's confidence the confidence head's, sigmoid(conf [h_i ; W1[prev]] + b).
 */

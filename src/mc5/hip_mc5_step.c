@@ -22,9 +22,13 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
             ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st);
+  const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     ok = mc5_layer(f, run, runs, n, l, read);
+    if (ok && f->df && f->tap_of[l] >= 0) /* the drafter's feature: the layer's output, every row of the step */
+      ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
+                            hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
     if (ok && f->tap && (ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess))
       f->tap(f->tap_arg, l, f->h, n, D);
   }
@@ -106,9 +110,11 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
                                  : fault ? "the router picked an expert out of range or twice (the step refused)"
                                          : "a GPU call failed in the step (its sequences refused until a load)");
   }
+  f->steps++;
   for (uint32_t r = 0; r < runs; r++)
   {
     Mc5Seq *s = run[r].s;
+    s->step_pos0 = s->pos, s->step_t0 = run[r].off, s->step_n = run[r].len, s->step_id = f->steps; /* its taps' rows */
     s->pos += (int32_t)run[r].len;
     s->back = s->back + run[r].len < MC5_MAX_BACK ? s->back + run[r].len : MC5_MAX_BACK;
   }
@@ -162,27 +168,4 @@ bool mc5_greedy(Mc5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char 
   mc5_kept(f, &k);
   const char *why = kept_greedy(&k, row0, rows, ids);
   return !why || osmos_fail(err, "%s", why);
-}
-
-/* DSpark: the drafter's not built yet (0.23.0's later step) - a forward made with one is refused at create */
-bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
-{
-  (void)f, (void)s, (void)from, (void)to;
-  return osmos_fail(err, "mc5: no drafter in this build yet");
-}
-
-int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
-                     float *conf, char err[OSMOS_ERR])
-{
-  (void)f, (void)s, (void)y, (void)max, (void)conf_min, (void)cum_min, (void)drafts, (void)conf;
-  return osmos_fail(err, "mc5: no drafter in this build yet"), -1;
-}
-
-bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
-                          float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
-                          char err[OSMOS_ERR])
-{
-  (void)f, (void)s, (void)y, (void)lanes, (void)max, (void)conf_min, (void)cum_min, (void)drafts, (void)conf,
-      (void)stride, (void)counts;
-  return osmos_fail(err, "mc5: no drafter in this build yet");
 }
