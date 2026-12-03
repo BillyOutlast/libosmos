@@ -7942,3 +7942,88 @@ vs ~169 GB/s). Bytes, not residency. So an evo pack, the 0.7.6 / 0.8.0 method on
 - **Shipped as** a delta on AngelSlim's Q3_K in two parts (43.4 + 40.4 GB: the hub's 50 GB a file), gguf_assemble
   rebuilding A tensor for tensor (the same 128-token ids hash, 03909a00293b9341); mrsirg97-rgb/osmos-evo-hy4 with the
   Tencent Hy License. The 1M needles were not run for this pack.
+
+## 0.23.0: MiniCPM5-15B-A2.5B (minicpm5) (design, 2026-12-03)
+
+the operator's: OpenBMB's MiniCPM5-15B-A2.5B (openbmb/MiniCPM5-15B-A2.5B @7fb38b9, Apache-2.0, public 2026-12-03),
+day 1 - 15B total, 2.5B active a token, 512K context, built for on-device agents. the box's shape: the whole model
+resident with room to spare (Q8_0 16 GB, Q4_K_M 9 GB), so every byte a token reads is GPU memory's - the reads are
+the speed. two packs, both OpenBMB's own GGUFs pinned (no delta): Q8_0 the quality pack, Q4_K_M the speed pack; and
+OpenBMB's DSpark drafter, in this release. a new family: a minor version.
+
+- **the files**: openbmb/MiniCPM5-15B-A2.5B-GGUF @9f0e57b - `-Q8_0.gguf` (15.97 GB), `-Q4_K_M.gguf` (9.12 GB; Q4_K,
+  Q6_K for attn_v in 14 layers, ffn_down_exps / _shexp in 13 and the head), `-BF16.gguf` (30.0 GB, the KL reference
+  only: kept on the archive drive). llama.cpp PR #32644 (= b12847)'s layout, `general.architecture` minicpm5_moe;
+  attn_q and attn_gate already split from the checkpoint's interleaved q_proj (each head's 128 query rows, then its
+  128 gate rows: conversion/minicpm.py). the drafter: openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF @fbb7871 (0.86 GB, BF16,
+  `general.architecture` dflash, dflash.target_layers [2, 8, 14, 20, 26] - the checkpoint's [1, 7, 13, 19, 25] + 1).
+  provenance: the Q8_0's and Q4_K_M's F32 tensors (norms, router, bias) against the BF16 GGUF's, bit for bit.
+- **references**: transformers' modeling_minicpm5_moe.py (the model: it runs here - 30 GB BF16 on the CPU), vLLM's
+  minicpm5_moe (#69127) and qwen3_dspark, SGLang's (#52071), llama.cpp b12847 - read, not run, in
+  ~/bench/minicpm5/ref; they agree on every point below. the oracle: oracle/minicpm5_forward.py, torch F32 on a
+  GGUF's dequantized weights (the house's shape, hy4_forward.py's), a whole sequence and each piece on fixed inputs;
+  KL / top-1 against the BF16 GGUF's run, and the transformers model on the release's safetensors once, a check of
+  the oracle itself.
+- **the backbone** (28 layers, D 2048, vocab 130,560, rms eps 1e-6, untied head, no MiniCPM scaling - no scale_emb,
+  scale_depth or dim_model_base: checked in all four references):
+  - attention (every layer the same): rms(h) -> q [32 x 128], gate [4096], k, v [2 x 128]; NeoX rope (rotate-half,
+    all 128 dims, base 5e6, no scaling); no q/k norm, no bias, no sink, no window; softmax(q k / sqrt(128)), 16 query
+    heads a KV head; the output [4096] times sigmoid(gate), elementwise, then attn_output. q35's attention exactly,
+    less its q/k norms.
+  - layer 0: SwiGLU 8,192. layers 1-27: the router F32 on the normed input, sigmoid, + exp_probs_b to choose 16 of
+    160 (ties the lower expert), the weights the chosen sigmoids normalized (+1e-20) x 3.66; 16 SwiGLU experts of 512
+    plus one shared (512, ungated, unscaled), summed. Hy4's MoE less its latent projections.
+- **the reads a token** (decode, Q8_0 / Q4_K_M, from the types): attention 734M parameters (q and gate 470M of it),
+  routed experts 1.36B, layer 0 + shared 135M, head 267M: ~2.65 GB / ~1.5 GB - ~75 / ~130 tok/s at 200 GB/s, an
+  estimate to measure. the attention is a third of a token; a drafted round's verify is the experts': 8 rows pick
+  16 of 160 each, ~57% of a layer's experts if picks were independent (~8 GB at Q8_0) - so a round reads ~4x a
+  plain token, and drafting pays only past ~4 tokens a round. measured before the drafter's default is set (the
+  draft length policy deterministic, frozen from the measurement: 0.20.0's rule).
+- **a sequence's state**: 28 layers x 2 heads x 128, K and V, Q8_0 rows in the paged pool: ~15.2 KB a token, 512K
+  ~7.8 GB. rollback by position (no state but the KV).
+- **the tokenizer**: gpt2 byte-level BPE (129,794 merges), pre `minicpm5`: the digits split 1-3, then the cl100k
+  expression over each piece (tokenizer.json) - pretok_llama3's, which already splits digits 1-3; whether the two
+  are the same split is the fixtures' to prove (tools/gen_tok_fixtures.py, the HF tokenizer's ids), else a split of
+  its own. BOS 0 once (the template writes it; the GGUF's add_bos must not add a second); stop on `</s>` (1) and
+  `<|im_end|>` (130073) - the GGUF names only 1.
+- **the dialect** (the release repo's chat_template.jinja is the truth; the GGUF's embedded copy differs - its
+  generation prompt and tool-call checks): ChatML, `<think>` (ids 8 / 9, one token each), the generation prompt
+  `<|im_start|>assistant\n<think>\n` (thinking off: an empty think block), past turns' thinking kept; tools in the
+  system turn as `<tools>` JSON lines; a call `<function name="f"><param name="p">v</param></function>` (a value with
+  `<`, `&` or a newline in CDATA; non-strings JSON), several on lines of their own; results as `<tool_response>`
+  blocks in one user turn. new: chat_minicpm5.c / _parse.c, request_minicpm5.c, a kDialects row; the ChatML pieces
+  shared with qwen's where the bytes are the same. efforts: thinking on / off (no levels). from the first run its
+  calls go through session bench and agent bench, held to the record OpenBMB's preview set here (0 malformed in 69).
+- **the drafter (DSpark)**: 5 Qwen3 layers (D 2048, 32 / 2 heads of 128, q/k norms, NeoX rope base 5e6, SwiGLU
+  8,192), the target's embedding and head borrowed. a committed token's features: the residual after target layers
+  1, 7, 13, 19, 25, concatenated (10,240) -> fc -> rms (hidden_norm) -> each layer's k (normed, roped) and v. a round:
+  [anchor, mask (id 5) x 6] at the next positions, not causal, attending the context and the block; output norm;
+  the head at all 7 places; a rank-256 markov term chained place to place (base_i + W2 W1[prev_i], prev_0 the anchor,
+  prev_{i+1} the pick); a confidence head sigmoid(proj [h_i ; W1[prev_i]] + b). the shared DFlash core (q4x, ink2,
+  lfm3's) carries it, extended, not copied: its dynamic convolutions optional (roles absent), DSpark's markov chain
+  and confidence head as the core's second head mode (DeepSeek's cut rule where the maths is the same). two choices
+  to measure, not assume: the markov term over the whole vocabulary (W2 read 7 times a round, 67 MB BF16) or the
+  selector's way (the head's top 16 a place rescored - DFlash2's) - drafts agreeing with the reference's, tokens a
+  round; and the context ring's window (the core's <= 8,192; the reference attends the whole context) - acceptance
+  against the full-context reference on long agent contexts.
+- **the kernels**: reused - mv / mm (Q8_0, Q4_K, Q6_K), the attention core (its heads block: head 128, 16 a KV head,
+  the value gate), q35's q/k pass and rope, the paged KV, the router (sigmoid + bias), Hy4's expert dispatch (the
+  whole set resident: no membrane needed at these sizes, its path kept for small budgets), SwiGLU, argmax / top,
+  the DFlash core. extended - q35's q/k pass with no norms (null = none; q35 / lfm3 bit for bit unchanged), the
+  DFlash core's heads (above). new - none expected; a kernel turns up only if the A/B says so.
+- **the shape**: src/minicpm5/ and include/osmos/minicpm5/ (geometry, roles, forward), hip_engine_minicpm5.c in the
+  families table; q35's attention and Hy4's MoE called, not branched into; every allocation through the ledger,
+  options not env knobs, files under ~300 lines (0.16.0's rules).
+- **out of scope for 0.23.0**: BF16 weights (no BF16 expert kernels; the GGUF is the reference only), an evo pack of
+  our own (GPTQ / imatrix work on the release: later, as osmos-evo-hy4 was), the SFT / base checkpoints, MiniCPM5-2B
+  and -1B (each a pack later if wanted - same family), the NPU.
+- **the order** (tests first, each seen to fail): provenance (F32 tensors bit for bit); geometry and roles - every
+  tensor a role, a broken copy refused; tokenizer and chat fixtures (HF's, byte for byte); q35's q/k pass with no
+  norms against the oracle; attention, MoE, the dense layer, each against the oracle by the piece; the forward
+  (KL / top-1 at 2K and 32K against the BF16 run; split steps and rollback bit for bit); the engine (osmos-serve
+  --budget auto, the shared engine tests over small_packs.h with Q4_K_M added, test_api's dialect cases); the
+  drafter against its oracle (oracle/minicpm5_dspark.py: drafts and confidences on fixed features), drafted ==
+  plain bit for bit, sampled too; then the packs (packs.json, gpu_gib, the rig rows), the gate, the numbers.
+- **done when**: both packs install and serve; the forward's KL against BF16 stated (Q8_0 and Q4_K_M, wiki and the
+  agent hold-out, the 0.21.2 method) and llama.cpp's on the same GGUF no better; drafted == plain; tool calls
+  through session and agent bench with no malformed call; README / CHANGELOG with numbers measured at low-power.
