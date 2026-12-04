@@ -24,7 +24,7 @@ import overlay_q4x
 from host import GPU_GIB_MEASURED
 
 VERSION = 1
-DRAFTER_KINDS = ("dspark", "mtp", "dfly", "dflash")
+DRAFTER_KINDS = ("dspark", "mtp", "dfly", "dflash", "inline")
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -180,9 +180,11 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "lsa"):
+        for k in ("picks", "overlay", "lsa", "engram"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
+        if p.get("table") is not None and p.get("engram") is not None:
+            raise ManifestError(f"pack {pid}: table and engram cannot both be set")
         if "gpu_gib" in p and not (type(p["gpu_gib"]) is int and 0 < p["gpu_gib"] <= GPU_GIB_MEASURED):
             raise ManifestError(f"pack {pid}: gpu_gib {p['gpu_gib']!r}: a measured start, 1 .. {GPU_GIB_MEASURED} GiB")
         if p.get("npu") is not None:
@@ -196,6 +198,8 @@ def check(m):
             raise ManifestError(f"pack {pid}: drafter_kind {kind!r} is not one of {DRAFTER_KINDS}")
         if kind in ("mtp", "dfly", "dflash") and len(p.get("drafter") or []) != 1:
             raise ManifestError(f"pack {pid}: an {kind} drafter is one file (the head's GGUF; DFly2's safetensors)")
+        if kind == "inline" and (p.get("drafter") or []):
+            raise ManifestError(f"pack {pid}: an inline drafter lives in the model's shard (drafter must be empty)")
         _rig(pid, p.get("rig"))
         if not isinstance(p.get("settings"), dict):
             raise ManifestError(f"pack {pid}: no settings")

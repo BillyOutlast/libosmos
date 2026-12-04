@@ -72,7 +72,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
-                                           "inkling-2-mini-liberated-s", "minicpm5"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
         self.assertEqual((v["shards"], v["lsa"], v["npu"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa", "npu-lfm3"))
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
@@ -106,7 +106,8 @@ class Manifest(unittest.TestCase):
                    "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
                    "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
-                   "minicpm5": (1.0, 0.95, None)}  # (0.23.0: its card's thinking mode - the pack thinks by default)
+                   "minicpm5": (1.0, 0.95, None),  # (0.23.0: its card's thinking mode - the pack thinks by default)
+                   "qwen4-35b-a3b": (1.0, 0.95, 20)}  # (0.24.0: Qwen4 card thinking mode, streamed BF16 Engram, inline MTP)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -122,6 +123,15 @@ class Manifest(unittest.TestCase):
             self.assertEqual((c["rig"]["efforts"], c["rig"]["effort"]), (["none", "high"], "high"), pid)  # on / off
         self.assertEqual((m["files"]["minicpm5-dspark"]["repo"], m["files"]["minicpm5-dspark"]["path"]),
                          ("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "MiniCPM5-15B-A2.5B-DSpark.gguf"))
+        q4 = m["packs"]["qwen4-35b-a3b"]  # 0.24.0: UD-Q4_K_M shard 1 + streamed lossless BF16 Engram + inline MTP
+        self.assertEqual((q4["shards"], q4["engram"], q4["table"], q4["drafter"], q4["drafter_kind"], q4["overlay"]),
+                         (["qwen4-35b-q4km-1"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+        self.assertEqual(q4["settings"], {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": True,
+                                          "preserve_thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual((q4["rig"]["efforts"], q4["rig"]["effort"], q4["rig"]["aliases"]),
+                         (["none", "low", "high", "xhigh"], "high", ["qwen4"]))
+        self.assertEqual({m["files"][f]["repo"] for f in q4["shards"] + [q4["engram"]]},
+                         {"unsloth/Qwen4-35B-A3B-GGUF"})
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
@@ -502,6 +512,36 @@ class Layout(unittest.TestCase):
             bad["packs"]["v"]["lsa"] = "nope"
             with self.assertRaises(manifest.ManifestError):
                 manifest.check(bad)
+
+    def test_engram_and_inline_drafter_pack(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "q4-00001-of-00002.gguf")
+            gguf(shard, 1, 2, b"q" * 600)
+            eng = os.path.join(have, "q4-engram-BF16.gguf_file")
+            gguf(eng, 1, 1, b"e" * 512)
+            m = {"version": 1, "rig": RIG_PIN, "files": {"s1": entry(shard), "eng": entry(eng)},
+                 "packs": {"q4": {"title": "t", "shards": ["s1"], "table": None, "engram": "eng", "picks": None,
+                                  "drafter": [], "drafter_kind": "inline", "overlay": None, "rig": ROW,
+                                  "settings": {"max_context": 1048576, "stream_ngram": True}}}}
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["q4"], False), ["s1", "eng"])
+            layout.lay(m, "q4", models, [have], trust_size=False, abliterated=False, fetch=None)
+            pack = os.path.join(models, "q4")
+            cfg = layout.read_config(os.path.join(pack, "osmos.json"))
+            self.assertEqual(cfg["engram"], os.path.join(pack, "q4-engram-BF16.gguf_file"))
+            self.assertEqual(os.path.realpath(cfg["engram"]), os.path.realpath(eng))
+            self.assertEqual((cfg["drafter"], cfg["stream_ngram"]), ("inline", True))
+            bad = json.loads(json.dumps(m))
+            bad["packs"]["q4"]["drafter"] = ["s1"]
+            with self.assertRaisesRegex(manifest.ManifestError, "inline"):
+                manifest.check(bad)
+            bad2 = json.loads(json.dumps(m))
+            bad2["files"]["eng"]["stamp"] = [1, 1]
+            bad2["packs"]["q4"]["table"] = {"file": "eng", "slot": [2, 2]}
+            with self.assertRaisesRegex(manifest.ManifestError, "table and engram"):
+                manifest.check(bad2)
 
     def test_missing_unpublished_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1383,7 +1423,7 @@ class Rig(unittest.TestCase):
                        "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
-                       "minicpm5": "minicpm5"})
+                       "minicpm5": "minicpm5", "qwen4-35b-a3b": "qwen4-35b-a3b"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

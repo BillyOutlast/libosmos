@@ -143,6 +143,8 @@ def report(res, total):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--engram", help="external Engram table GGUF")
+    ap.add_argument("--stream-ngram", action="store_true", help="stream Engram table from SSD")
     ap.add_argument("--picks")
     ap.add_argument("--dspark", help="the drafter (none: every turn plain - a pack without one, osmos1.7b)")
     ap.add_argument("--exe", default="bin/osmos-serve")
@@ -188,10 +190,12 @@ def main():
     if a.only in ("both", "osmos"):
         def run_osmos(dspark, tag=""):
             slots = tempfile.mkdtemp(prefix="osmos-bench-slots-", dir=a.slot_parent)  # on the SSD (/tmp: RAM here)
-            args = ["--model", a.model] + (["--dspark", dspark] if dspark else []) + ["--budget", a.budget,
+            args = (["--model", a.model] + (["--engram", a.engram] if a.engram else [])
+                    + (["--stream-ngram"] if a.stream_ngram else [])
+                    + (["--dspark", dspark] if dspark else []) + ["--budget", a.budget,
                     "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
-                    "--parallel", str(a.lanes or a.agents)] + (["--picks", a.picks] if a.picks else []) + \
-                a.osmos_flag + ["--slot-dir", slots] + ([] if a.slots == "on" else ["--no-slots"])
+                    "--parallel", str(a.lanes or a.agents)] + (["--picks", a.picks] if a.picks else [])
+                    + a.osmos_flag + ["--slot-dir", slots] + ([] if a.slots == "on" else ["--no-slots"]))
             env = dict(os.environ)
             try:
                 return run(f"osmos-serve{tag} (budget {a.budget} GiB, {a.max_tokens}-token steps, "

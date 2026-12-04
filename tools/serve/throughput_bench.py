@@ -167,6 +167,8 @@ def summarize(res):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--engram", help="external Engram table GGUF")
+    ap.add_argument("--stream-ngram", action="store_true", help="stream Engram table from SSD")
     ap.add_argument("--picks")
     ap.add_argument("--dspark", help="the drafter (none: plain alone - a pack without one, osmos1.7b)")
     ap.add_argument("--exe", default="bin/osmos-serve")
@@ -195,7 +197,9 @@ def main():
     for mode in modes:
         for n in counts:
             slots = tempfile.mkdtemp(prefix="osmos-tput-slots-", dir=a.slot_parent)
-            args = (["--model", a.model] + (["--dspark", a.dspark] if a.dspark and mode == "drafted" else [])
+            args = (["--model", a.model] + (["--engram", a.engram] if a.engram else [])
+                    + (["--stream-ngram"] if a.stream_ngram else [])
+                    + (["--dspark", a.dspark] if a.dspark and mode == "drafted" else [])
                     + (["--picks", a.picks] if a.picks else [])
                     + ["--budget", a.budget, "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
                        "--parallel", str(n), "--slot-dir", slots, "--slot-ram-gb", "0"] + a.osmos_flag)
