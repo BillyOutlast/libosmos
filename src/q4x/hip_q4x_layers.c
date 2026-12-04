@@ -249,9 +249,10 @@ static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
          q4x_ix_pool_runs(pr, runs, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
 }
 
-/* QSA's picks: the step's indexer queries (b.iqr, from b.mixed), each run's normed and roped at its positions
+/* QSA's picks: the step's indexer queries (b.iqr, from `mixed`), each run's normed and roped at its positions
    (b.iq), its tokens' blocks picked from its pooled keys (b.sel, b.npick at its rows) */
-static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n)
+static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n,
+                         const float *mixed)
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -267,7 +268,7 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
                             .npick = b->npick + t0, .n_tok = c[i].n, .pos0 = c[i].pos,
                             .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
   }
-  return mat(f, L->ix_q, ixq, D, b->mixed, D, n, b->iqr, ixq) &&
+  return mat(f, L->ix_q, ixq, D, mixed, D, n, b->iqr, ixq) &&
          q4x_ix_q_runs(qr, runs, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, f->st) &&
          q4x_ix_pick_runs(pkr, runs, heads, ratio, blocks, b->ixs, q4x_ix_scratch(f->max_ctx, ratio), f->st);
 }
@@ -305,29 +306,84 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   const Q4xX16 *all = q4x_side(f, n, q, &sd);
   const bool ready = n <= MM_MAX_TOKENS; /* b.x16 the mixer's mixed (q4x_mix), then the attention's output */
   const uint32_t ratio = (uint32_t)g->ix_ratio, blocks = (uint32_t)g->ix_top_k / ratio;
+  /* positions below dense_lim have (pos + 1) / ratio <= blocks so every visible block is picked (0-ULP identical to
+     dense attention): skip runs_ix_pick on dense prefixes/runs and unlock fa_whole_kernel<256> */
+  const uint64_t dense_lim = (uint64_t)blocks * ratio + ratio - 1;
+  uint32_t split_dense = 0;
+  bool any_sparse = false;
+  if (runs == 1 && (uint64_t)c[0].pos < dense_lim && (uint64_t)c[0].pos + c[0].n > dense_lim)
+    split_dense = (uint32_t)(dense_lim - (uint64_t)c[0].pos), any_sparse = true;
+  else
+    for (uint32_t i = 0; i < runs; i++)
+      if ((uint64_t)c[i].pos + c[i].n > dense_lim)
+        any_sparse = true;
+  Q4xCache c_sp;
+  const Q4xCache *pick_c = c;
+  uint32_t pick_runs = runs, pick_n = n;
+  const float *pick_mixed = b->mixed;
+  if (split_dense)
+  {
+    c_sp = c[0];
+    c_sp.t0 = 0;
+    c_sp.n = c[0].n - split_dense;
+    c_sp.pos = c[0].pos + (int32_t)split_dense;
+    pick_c = &c_sp, pick_runs = 1, pick_n = c_sp.n, pick_mixed = b->mixed + ((uint64_t)c[0].t0 + split_dense) * D;
+  }
   /* the indexer (its keys and picks from b.mixed, read by the attention alone): a small step's on s2 beside q, k, v and
      the cache's rows, waited for before the attention - else before the attention, b.x16 the mixed until the
      attention's output overwrites it */
   const uint32_t ixq = (uint32_t)g->ix_heads * Q4X_IX_DIM;
   const GgufTensor *it[2] = {L->ix_k, L->ix_q};
   const uint32_t ir[2] = {Q4X_IX_DIM, ixq}, ic[2] = {D, D};
-  const bool side_ix = beside(it, ir, ic, 2, n);
-  bool ok = !side_ix || (to_side(f) && runs_ix_keys(f, L, c, runs, n) && runs_ix_pick(f, L, c, runs, n));
+  const bool side_ix = beside(it, ir, ic, any_sparse ? 2 : 1, n);
+  bool ok = !side_ix || (to_side(f) && runs_ix_keys(f, L, c, runs, n) &&
+                         (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed)));
   f->st = NULL;
   ok = ok && (!side_ix || hipEventRecord(f->e_ix, f->s2) == hipSuccess) &&
        q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&
        q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready) && runs_kv(f, L, c, runs, heads) &&
-       (side_ix || (runs_ix_keys(f, L, c, runs, n) && runs_ix_pick(f, L, c, runs, n))) &&
+       (side_ix || (runs_ix_keys(f, L, c, runs, n) &&
+                    (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed)))) &&
        (!side_ix || hipStreamWaitEvent(NULL, f->e_ix, 0) == hipSuccess); /* the picks done */
+  if (split_dense)
+  {
+    const uint64_t t0 = c[0].t0, ts = t0 + split_dense;
+    const AttnStep st_d = {.q = b->q + t0 * q,
+                           .n_tok = split_dense,
+                           .pos0 = (uint32_t)c[0].pos,
+                           .keys = {.k = c[0].kc, .v = c[0].vc, .n_keys = (uint32_t)c[0].pos + split_dense,
+                                    .block_table = c[0].block_table},
+                           .gate = b->gt + t0 * q,
+                           .out = b->ao + t0 * q,
+                           .x16 = all ? all->x16 : NULL,
+                           .overflow = all ? all->overflow : NULL,
+                           .x16_row0 = (uint32_t)t0};
+    const AttnStep st_s = {.q = b->q + ts * q,
+                           .n_tok = c_sp.n,
+                           .pos0 = (uint32_t)c_sp.pos,
+                           .keys = {.k = c[0].kc, .v = c[0].vc, .n_keys = (uint32_t)c[0].pos + c[0].n,
+                                    .sel = b->sel, .npick = b->npick, .stride = blocks,
+                                    .block_table = c[0].block_table},
+                           .gate = b->gt + ts * q,
+                           .out = b->ao + ts * q,
+                           .x16 = all ? all->x16 : NULL,
+                           .overflow = all ? all->overflow : NULL,
+                           .x16_row0 = (uint32_t)ts};
+    return ok && attn_core_run(f->attn, &st_d, NULL) && attn_core_run(f->attn, &st_s, NULL) &&
+           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready);
+  }
   AttnStep st[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* each run over its own cache and picks, its output at its rows */
   {
     const uint64_t t0 = c[i].t0;
+    const bool sparse = (uint64_t)c[i].pos + c[i].n > dense_lim;
     st[i] = (AttnStep){.q = b->q + t0 * q,
                        .n_tok = c[i].n,
                        .pos0 = (uint32_t)c[i].pos,
                        .keys = {.k = c[i].kc, .v = c[i].vc, .n_keys = (uint32_t)c[i].pos + c[i].n,
-                                .sel = b->sel + t0 * blocks, .npick = b->npick + t0, .stride = blocks,
+                                .sel = sparse ? b->sel + t0 * blocks : NULL,
+                                .npick = sparse ? b->npick + t0 : NULL,
+                                .stride = sparse ? blocks : 0,
                                 .block_table = c[i].block_table},
                        .gate = b->gt + t0 * q,
                        .out = b->ao + t0 * q,
