@@ -17,7 +17,9 @@ context), pure `q35` removed, and external Engram tables wired end-to-end throug
   - Fused Qwen4 projection tensors (`hc_{attn,ffn}_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) handled alongside
     Qwen3.8's split tensors via row-offset slicing (zero Qwen3.8 regressions; `test_engine_q4x_gpu` bit-exact).
   - External Engram (`--engram`, shard-2-absent fallback) and inline MTP (`--dspark inline` or model path, plus
-    standalone `Q8_0` MTP files carrying redundant `token_embd`/`output`).
+    standalone `Q8_0` MTP files carrying redundant `token_embd`/`output`). A standalone head may leave out
+    `nextn_shared_target_tensors` only for a Qwen4 model (its head shares the model's embedding and output by design);
+    a Qwen3.8 head must still say it shares.
   - `q4x_rows` extended to `Q5_1`, `Q4_K`, `Q5_K`, and `BF16` (covering both `BF16` Engram and `Q5_K` `token_embd`),
     `Q5_K` enabled on `QTYPE_EMBED`, and `ple_conv1d.weight` `F16`/`BF16` widened once at load to F32.
   - `q4x_identity` hashes external Engram tables and MTP paths so saved conversation slots stay isolated.
@@ -25,8 +27,12 @@ context), pure `q35` removed, and external Engram tables wired end-to-end throug
   - `qwen4` pre-tokenizer (`pretok_split_qwen35` + `ignore_merges = true`): **10,424 / 10,424** tokens of `DESIGN.md`
     bit-for-bit identical to `llama_tokenize`.
   - Dedicated `qwen4` chat dialect (`include/osmos/text/chat_qwen4.h`, `tests/test_chat_qwen4.c`, `Qwen4Api`): leading
-    effort system turn (`xhigh` / `high` / `low` / `off`, mapping OpenAI `none` -> `off`), verbatim user system turns,
-    `<|im_start|>tool` turns reordered by `tool_call_id`, and `preserve_thinking` default on.
+    effort system turn (`xhigh` / `high` / `low` / `off`; OpenAI's `none` -> `off`, `medium` -> `high`, `minimal` ->
+    `low`, which clients send by default), verbatim user system turns, `<|im_start|>tool` turns reordered by
+    `tool_call_id`, and `preserve_thinking` default on (`osmos.json`'s `preserve_thinking` the pack's default when
+    set, `Qwen4PackPreserve`). Chosen by the pre-tokenizer (`tokenizer.ggml.pre` `qwen4`), not the chat template: a
+    Qwen4 GGUF with no or another template still gets Qwen4's dialect, not Qwen3.8's (same `qwen4exp` architecture;
+    `Qwen4NoTemplate`).
   - `"engram"` added to `osmos.json` (`tools/api/config.c`, `quant_report_with`, `tools/api/models.c`): forwarded as
     `--engram` and reported in `GET /v1/models` (`osmos.engram: {"quantization": "BF16", "bpw": 16.00}`) even when
     shard 2 is absent. Installer supports `"engram"` (direct symlink, no copy/stamp) and `"drafter_kind": "inline"`.

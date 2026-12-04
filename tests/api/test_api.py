@@ -1753,6 +1753,8 @@ class Qwen4Api(Served, unittest.TestCase):
             ({"messages": msgs, "reasoning_effort": "low"}, {"effort": "low"}),
             ({"messages": msgs, "reasoning_effort": "off"}, {"effort": "off"}),
             ({"messages": msgs, "reasoning_effort": "none"}, {"effort": "off"}),
+            ({"messages": msgs, "reasoning_effort": "medium"}, {"effort": "high"}),  # OpenAI's, a client's default
+            ({"messages": msgs, "reasoning_effort": "minimal"}, {"effort": "low"}),
             ({"messages": msgs, "chat_template_kwargs": {"enable_thinking": False}}, {"thinking": False}),
         ]:
             off = want_kw.get("effort") == "off" or want_kw.get("thinking") is False
@@ -1765,7 +1767,7 @@ class Qwen4Api(Served, unittest.TestCase):
         self.ready()
         msgs = [{"role": "user", "content": "hi"}]
         for body, needle in [
-            ({"messages": msgs, "reasoning_effort": "medium"}, "reasoning effort"),
+            ({"messages": msgs, "reasoning_effort": "max"}, "reasoning effort"),
             ({"messages": msgs, "reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": False}},
              "conflict"),
             ({"messages": msgs, "reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": True}},
@@ -1843,6 +1845,51 @@ class Qwen4Api(Served, unittest.TestCase):
         self.assertEqual(got.count(ids("</think>", QWEN4)), 1)
         self.assertEqual(got.count(ids("<tool_call>", QWEN4)), 0)
         self.assertEqual(got.count(ids(IM_END, QWEN4)), 2)
+
+    def test_7_preserve_default_on(self):  # osmos.json's preserve_thinking unset: the template's, on
+        self.ready()
+        hist = [{"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "add"},
+                {"role": "user", "content": "3+3?"}]
+        self.reply("six</think>6" + IM_END)
+        self.assertEqual(self.post({"messages": hist}).status, 200)
+        self.assertEqual(self.last_gen()[-1], self.prompt(hist, preserve=self.pack_preserve))
+
+    pack_preserve = True
+
+
+def gguf_without(src, dst, drop, gguf_py):
+    """a header-only copy of a GGUF (no tensors) without the keys in drop: the tokenizer and the family alone"""
+    code = ("import sys\nsys.path.insert(0, sys.argv[3])\nfrom gguf import GGUFReader, GGUFWriter, GGUFValueType\n"
+            "r = GGUFReader(sys.argv[1])\nw = GGUFWriter(sys.argv[2], r.fields['general.architecture'].contents())\n"
+            "for k, f in r.fields.items():\n"
+            "    if k.startswith(('GGUF.', 'split.')) or k == 'general.architecture' or k in sys.argv[4:]:\n"
+            "        continue\n"
+            "    t = f.types[0]\n"
+            "    w.add_key_value(k, f.contents(), t, f.types[-1] if t == GGUFValueType.ARRAY else None)\n"
+            "w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()\n")
+    subprocess.run([sys.executable, "-I", "-c", code, src, dst, gguf_py] + list(drop), check=True)
+
+
+@unittest.skipUnless(os.path.exists(QWEN4) and os.path.isdir(GGUF_PY), "no Qwen4 first shard, or no gguf-py")
+class Qwen4NoTemplate(Qwen4Api):
+    """0.24.0: Qwen4 by its pre-tokenizer (qwen4), not its template - a Qwen4 GGUF with no tokenizer.chat_template
+    still Qwen4's dialect (not Qwen3.8's, the same qwen4exp architecture): every Qwen4Api prompt the same"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.model = os.path.join(cls.tmp, "qwen4-no-template.gguf")
+        gguf_without(QWEN4, cls.model, ["tokenizer.chat_template"], GGUF_PY)
+        super().setUpClass()
+
+
+@unittest.skipUnless(os.path.exists(QWEN4) and os.path.isdir(GGUF_PY), "no Qwen4 first shard, or no gguf-py")
+class Qwen4PackPreserve(Qwen4Api):
+    """0.24.0: osmos.json's preserve_thinking false the pack's default - an earlier turn's reasoning dropped unless the
+    request says true"""
+    settings = {"preserve_thinking": False}
+    pack_preserve = False
 
 
 INK2 = os.environ.get("OSMOS_TEST_INK2") or os.path.expanduser(

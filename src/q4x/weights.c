@@ -362,10 +362,21 @@ size_t q4x_weights_experts(const Q4xWeights *w, const int *model_fds, PoolUnit *
 
 void q4x_mtp_destroy(Q4xMtp *m) { free(m); }
 
-/* the head's metadata against the model's geometry: its keys the model's widths, its one layer after the model's */
-static bool mtp_meta(const Gguf *mtp, const Q4xGeometry *g, char *err)
+/* a Qwen4 model (its pre-tokenizer's name): its MTP head borrows the model's embedding and output
+   (mtp_use_dedicated_embeddings false), whatever copies of them a standalone head's file carries */
+static bool qwen4_model(const Gguf *model)
+{
+  const GgufKv *pre = gguf_kv(model, "tokenizer.ggml.pre");
+  return pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "qwen4");
+}
+
+/* the head's metadata against the model's geometry: its keys the model's widths, its one layer after the model's;
+   nextn_shared_target_tensors set, or left out by a head that shares by its model's design (the model's own inline
+   layer, or a Qwen4 model's): a head carrying its own embedding and output refused */
+static bool mtp_meta(const Gguf *mtp, const Q4xWeights *w, char *err)
 {
   GgufMeta m = {mtp, err, NULL, 0};
+  const Q4xGeometry *g = &w->geo;
   const struct
   {
     const char *key;
@@ -392,7 +403,8 @@ static bool mtp_meta(const Gguf *mtp, const Q4xGeometry *g, char *err)
   for (size_t i = 0; i < sizeof same / sizeof *same; i++)
     if (!meta_uint_is(&m, same[i].key, (uint64_t)same[i].want))
       return false;
-  if (meta_present(&m, "qwen4exp.nextn_shared_target_tensors") &&
+  const bool shares_by_design = mtp == w->model || qwen4_model(w->model);
+  if ((meta_present(&m, "qwen4exp.nextn_shared_target_tensors") || !shares_by_design) &&
       !meta_flag_set(&m, "qwen4exp.nextn_shared_target_tensors"))
     return meta_fail(&m, "qwen4exp.nextn_shared_target_tensors",
                      "not set: a head carrying its own embedding and output (the shared variant borrows the model's)");
@@ -411,7 +423,7 @@ Q4xMtp *q4x_mtp_create(const Gguf *mtp, const Q4xWeights *w, char err[OSMOS_ERR]
   const Claim c = {mtp, NULL, taken, NULL}; /* the head's own file: no overlay */
   const Q4xGeometry *g = &w->geo;
   const int l = g->n_layers;
-  bool ok = mtp_meta(mtp, g, err) && claim_layer(&c, g, &m->layer, l, true, err) && claim_nextn(&c, g, m, l, err);
+  bool ok = mtp_meta(mtp, w, err) && claim_layer(&c, g, &m->layer, l, true, err) && claim_nextn(&c, g, m, l, err);
   if (ok && mtp != w->model)
   {
     /* Qwen4 standalone MTP files carry copies of token_embd.weight and output.weight (mtp_use_dedicated_embeddings:

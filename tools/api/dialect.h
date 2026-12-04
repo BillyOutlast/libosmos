@@ -38,11 +38,14 @@ typedef struct Dialect
   long (*header)(const char *p, size_t n, DialectField *field);
   const char *block_end;
   void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
+  bool preserves; /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this (a reader
+                     that takes the pack's: Request.preserve_default) */
 } Dialect;
 
-/* the dialect of a model family, or NULL (one naming more than DIALECT_REFUSED_MAX refused texts too) - tmpl the model's
-   chat template (tokenizer.chat_template, or NULL): Hy4-flash's special tokens and efforts are its template's */
-const Dialect *dialect_of(const char *arch, const char *tmpl);
+/* the dialect of a model family, or NULL (one naming more than DIALECT_REFUSED_MAX refused texts too) - pre the model's
+   pre-tokenizer (tokenizer.ggml.pre, or NULL: Qwen4's against Qwen3.8's), tmpl its chat template
+   (tokenizer.chat_template, or NULL): Hy4-flash's special tokens and efforts are its template's */
+const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl);
 
 /* request_ds.c, request_qwen.c: a request's messages, tools and effort as the family's template takes them */
 bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR]);

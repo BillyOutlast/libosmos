@@ -31,8 +31,10 @@ bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR])
   return request_tools(body, &r->tools, err);
 }
 
-/* Qwen4's reader: supports xhigh / high (default) / low / off (plus OpenAI's "none" -> off), checks conflicts with
-   chat_template_kwargs.enable_thinking and thinking.type="disabled" (encoding_qwen4.py's THINKING_MAPPING) */
+/* Qwen4's reader: supports xhigh / high (default) / low / off (plus OpenAI's "none" -> off, and its "medium" ->
+   high, "minimal" -> low: clients send them by default, the template names neither), checks conflicts with
+   chat_template_kwargs.enable_thinking and thinking.type="disabled" (encoding_qwen4.py's THINKING_MAPPING);
+   preserve_thinking the request's, else the pack's (osmos.json's, else the template's: on) */
 bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
@@ -50,7 +52,7 @@ bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)
     return osmos_fail(err, "chat_template_kwargs.preserve_thinking: true or false");
   if (eff && eff->type != JSON_NULL && (eff->type != JSON_STRING || eff->len >= sizeof r->level))
-    return osmos_fail(err, "reasoning_effort: xhigh, high, low, off or none");
+    return osmos_fail(err, "reasoning_effort: xhigh, high, medium, low, minimal, off or none");
   if (eff && eff->type == JSON_STRING)
   {
     const bool off = !strcmp(eff->s, "off") || !strcmp(eff->s, "none");
@@ -65,10 +67,11 @@ bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
     {
       if (r->mode == CHAT_PLAIN)
         return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%s", eff->s);
-      memcpy(r->level, eff->s, eff->len + 1);
+      const char *word = !strcmp(eff->s, "medium") ? "high" : !strcmp(eff->s, "minimal") ? "low" : eff->s;
+      snprintf(r->level, sizeof r->level, "%s", word);
     }
   }
-  r->preserve = !pt || pt->type != JSON_FALSE;
+  r->preserve = pt && pt->type != JSON_NULL ? pt->type == JSON_TRUE : r->preserve_default;
   if (!request_messages(msgs, &r->messages, err))
     return false;
   return request_tools(body, &r->tools, err);

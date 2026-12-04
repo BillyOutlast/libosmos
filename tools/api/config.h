@@ -16,6 +16,7 @@ typedef struct Config
   double fill_gib;
   bool no_guess;
   bool fill_orphans; /* an orphaned tool call given LOOP_ORPHAN_TEXT as its result (loop.h); else flagged */
+  bool preserve_set;      /* preserve_thinking given (else the dialect's template's default: Dialect.preserves) */
   bool preserve_thinking; /* a request's chat_template_kwargs.preserve_thinking unset, this (LFM3's: its
                              template drops an earlier turn's reasoning - a long tool loop then read again at the
                              next user turn; a pack's own choice, its training's) */

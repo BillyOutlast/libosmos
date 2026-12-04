@@ -118,7 +118,7 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return c->fill_gib >= 0 || fail(err, "a number of GiB, 0 or more", k);
   }
   if (!strcmp(k, "preserve_thinking"))
-    return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->preserve_thinking = v->type == JSON_TRUE, true
+    return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->preserve_thinking = v->type == JSON_TRUE, c->preserve_set = true, true
                                                          : fail(err, "true or false", k);
   if (!strcmp(k, "fill_orphans"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->fill_orphans = v->type == JSON_TRUE, true

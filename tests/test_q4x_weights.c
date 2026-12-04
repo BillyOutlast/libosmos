@@ -325,6 +325,11 @@ static void test_mtp(const Q4xWeights *w, const char *path)
   assert(!q4x_mtp_create(mtp, w, err) && strstr(err, "shared"));
   printf("    %-36s -> %s\n", "a self-contained head", err);
   shared->v.u = 1;
+  shared->key[0] = 'X'; /* the key left out: a Qwen3.8 head says it shares (only Qwen4's and an inline head need not) */
+  osmos_clear(err);
+  assert(!q4x_mtp_create(mtp, w, err) && strstr(err, "shared"));
+  printf("    %-36s -> %s\n", "a head not saying it shares", err);
+  shared->key[0] = 'q';
   GgufTensor *t = (GgufTensor *)gguf_tensor(mtp, "blk.48.nextn.eh_proj.weight");
   assert(t);
   t->name[0] = 'X';
