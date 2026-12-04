@@ -67,10 +67,13 @@ __device__ inline float mul(float a, float b) { return __fmul_rn(a, b); }
 
 template <Type T> __device__ void decode(const uint8_t* b, int k, float* v);
 
-// d * x
+// d * x (wide 64-bit load of the 8 int8 codes: 0-ULP identical to byte loads)
 template <> __device__ inline void decode<kQ8_0>(const uint8_t* b, int k, float* v) {
   const float d = f16(ld16(b));
-  for (int j = 0; j < kChunk; j++) v[j] = mul((float) (int8_t) b[2 + k * kChunk + j], d);
+  uint64_t q;
+  __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
+  const int8_t* qs = (const int8_t*) &q;
+  for (int j = 0; j < kChunk; j++) v[j] = mul((float) qs[j], d);
 }
 
 // (d * sc) * q - (dmin * m); 8 groups of 32, q 4 low bits from qs and a fifth from qh. a block is 176 bytes and

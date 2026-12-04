@@ -44,8 +44,8 @@ constexpr Tune tune(quant::Type t, int nt) {
   }
 }
 
-// the wide tile: R rows a wave, NW tokens a block (gfx1151 sweep: 3x12 keeps VGPRs under the 96-VGPR occupancy cliff
-// and beats 4x8 by 12-41% across Q8_0/Q3_K/BF16; 3x16 wins where ceil(n/16)*4 < ceil(n/12)*3, e.g. n=13..16, 25..32)
+// the wide tile: R rows a wave, NW tokens a block (gfx1151 sweep: t-outer 3x12 (92 VGPR) & 3x16 (116 VGPR) stay
+// under 120 VGPRs with zero spills and 1 LDS load per token; pick 3x16 where ceil(n/16) < ceil(n/12), else 3x12)
 struct Wide {
   int r, nw;
 };
@@ -53,7 +53,7 @@ constexpr Wide kWide12 = {3, 12}, kWide16 = {3, 16};
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
-constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 * 4 < (n_tok + 11) / 12 * 3; }
+constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
 
 constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
 
@@ -100,10 +100,10 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && (xs < cols || ys < rows)) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
-    if constexpr (T == quant::kF32) {
+    if constexpr (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16)
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    if constexpr (T == quant::kF32)
       return mv::wide_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    }
     if (use_wide16(n_tok)) return mv::wide_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
     return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
   }

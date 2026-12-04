@@ -192,7 +192,9 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
   for (int q = 0; q < R; q++) rid[q] = row0 + q < rows ? row0 + q : 0, base[q] = quant::row_base<T>(w, rid[q], cols);
   const uint32_t chunks = cols / quant::kChunk;
   float acc[R][NW];
+#pragma unroll
   for (int q = 0; q < R; q++)
+#pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
   for (uint32_t s = 0; s < chunks; s += kWave) {
     for (int i = threadIdx.x; i < NW * 2 * kWave; i += threads) {
@@ -201,17 +203,43 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + c) * quant::kChunk;
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
-    __syncthreads();
     const uint32_t c = s + lane;
+    // overlap Q8_0's DRAM weight fetch (3 VGPRs/row) with the xl LDS write + barrier (0-ULP identical FMA order)
+    uint16_t q8d[R];
+    uint64_t q8q[R];
+    if constexpr (T == quant::kQ8_0) {
+      if (c < chunks) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          __builtin_memcpy(&q8d[q], b, sizeof q8d[q]);
+          __builtin_memcpy(&q8q[q], b + 2 + k * quant::kChunk, sizeof q8q[q]);
+        }
+      }
+    }
+    __syncthreads();
     if (c < chunks) {
       float v[R][quant::kChunk];
-      for (int q = 0; q < R; q++) {
-        int k;
-        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
-        quant::decode<T>(b, k, v[q]);
+      if constexpr (T == quant::kQ8_0) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float d = quant::f16(q8d[q]);
+          const int8_t* qs = (const int8_t*) &q8q[q];
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
+        }
+      } else {
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          quant::decode<T>(b, k, v[q]);
+        }
       }
+#pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
+#pragma unroll
         for (int q = 0; q < R; q++) {
           const float* vv = v[q];
           float m = acc[q][t];
@@ -223,9 +251,11 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
     }
     __syncthreads();
   }
+#pragma unroll
   for (int q = 0; q < R; q++) {
     const bool valid = row0 + q < rows;
     const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{nullptr, 0};
+#pragma unroll
     for (int t = 0; t < NW; t++) {
       float m = acc[q][t];
       for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);

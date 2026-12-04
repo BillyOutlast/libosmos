@@ -96,21 +96,22 @@ static void test_mv_joint() {
   const uint32_t slice_rows[4] = {256, 64, 64, 16};
   const uint32_t total_rows = 256 + 64 + 64 + 16;
   const uint32_t types[] = {QTYPE_Q8_0, QTYPE_BF16, QTYPE_F32};
-  const uint32_t nts[] = {1, 2, 4, 5, 8, 17};
+  const uint32_t nts[] = {1, 2, 4, 5, 8, 12, 16, 17, 20, 24, 32, 37, 48, 56, 60};
+  constexpr uint32_t kMaxNt = 60;
 
   for (uint32_t type : types) {
     std::vector<uint8_t> w = make_weights(type, total_rows, cols);
     const QTypeInfo* qi = qtype_info(type);
     const size_t rb = (size_t) (cols / qi->values) * qi->bytes;
     uint8_t* dw = dev_up(w);
-    std::vector<float> x(17 * cols);
+    std::vector<float> x(kMaxNt * cols);
     for (auto& v : x) v = urnd(1.0f);
     float* dx = dev_up(x);
 
-    float *ref[4], *got[4];
+    float *ref[4], *got[4], *one = dev_zero<float>(total_rows);
     for (int k = 0; k < 4; k++) {
-      ref[k] = dev_zero<float>(17 * (slice_rows[k] + 8));
-      got[k] = dev_zero<float>(17 * (slice_rows[k] + 8));
+      ref[k] = dev_zero<float>(kMaxNt * (slice_rows[k] + 8));
+      got[k] = dev_zero<float>(kMaxNt * (slice_rows[k] + 8));
     }
 
     for (uint32_t nt : nts) {
@@ -131,6 +132,14 @@ static void test_mv_joint() {
         const auto b = dev_down(got[k], (size_t) nt * ys);
         CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0);
       }
+      // also verify last token matches n=1 bit-for-bit across wide tiles (3x12, 3x16)
+      if (nt > 8) {
+        CHECK(mv_strided(type, dw, slice_rows[0], cols, dx + (size_t) (nt - 1) * cols, cols, 1, one, slice_rows[0],
+                         nullptr));
+        const auto s1 = dev_down(one, slice_rows[0]);
+        const auto sn = dev_down(got[0] + (size_t) (nt - 1) * outs[0].ys, slice_rows[0]);
+        CHECK(std::memcmp(s1.data(), sn.data(), (size_t) slice_rows[0] * 4) == 0);
+      }
     }
     // refusals
     MvOut bad = {got[0], 0, 16};
@@ -141,9 +150,9 @@ static void test_mv_joint() {
     CHECK(!mv_joint(type, dw, cols, dx, cols, 4, &bad_ys, 1, nullptr));
 
     for (int k = 0; k < 4; k++) (void) hipFree(ref[k]), (void) hipFree(got[k]);
-    (void) hipFree(dw), (void) hipFree(dx);
+    (void) hipFree(one), (void) hipFree(dw), (void) hipFree(dx);
   }
-  std::printf("  mv_joint: Q8_0, BF16, F32 across NT={1,2,4,5,8,17} bit-exact + refusals ok\n");
+  std::printf("  mv_joint: Q8_0, BF16, F32 across NT={1..60} bit-exact (incl. 3x12/3x16 vs n=1) + refusals ok\n");
 }
 
 static void test_lfm3_shortconv_runs() {
