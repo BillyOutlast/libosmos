@@ -18,7 +18,7 @@
 #define T_F32 0
 #define NAME_MAX_LEN 64
 
-typedef enum Dim { D_NONE, D_EMBD, D_TAPS, D_Q, D_KV, D_HEAD, D_FF, D_CONV, D_CONV_PROJ, D_RANK, D_VOCAB, D_TWO } Dim;
+typedef enum Dim { D_NONE, D_EMBD, D_TAPS, D_Q, D_KV, D_HEAD, D_FF, D_CONV, D_CONV_PROJ, D_RANK, D_VOCAB, D_TWO, D_ONE, D_CONF } Dim;
 
 typedef struct Role
 {
@@ -55,6 +55,25 @@ static const Role layers[] = {
     {"ffn_conv_proj.weight", LAY(ffn_conv_proj), MAT, {D_EMBD, D_CONV_PROJ}},
 };
 
+/* DSpark's (llama.cpp's architecture dflash): its matrices BF16 - any type the GPU decodes (the family holds them in
+   its own format), its markov head's rows a row gather's, no convolutions */
+#define DECODED QTYPE_DECODE
+static const Role sp_tops[] = {
+    {"fc.weight", TOP(fc), DECODED, {D_TAPS, D_EMBD}},          {"enc.output_norm.weight", TOP(hidden_norm), F32, {D_EMBD}},
+    {"output_norm.weight", TOP(output_norm), F32, {D_EMBD}},    {"markov_w1.weight", TOP(sel_pred), ROWS, {D_RANK, D_VOCAB}},
+    {"markov_w2.weight", TOP(sel_succ), ROWS, {D_RANK, D_VOCAB}}, {"conf_proj.weight", TOP(conf_proj), DECODED, {D_CONF, D_ONE}},
+    {"conf_proj.bias", TOP(conf_bias), F32, {D_ONE}},
+};
+
+static const Role sp_layers[] = {
+    {"attn_norm.weight", LAY(attn_norm), F32, {D_EMBD}},       {"attn_q.weight", LAY(q), DECODED, {D_EMBD, D_Q}},
+    {"attn_k.weight", LAY(k), DECODED, {D_EMBD, D_KV}},        {"attn_v.weight", LAY(v), DECODED, {D_EMBD, D_KV}},
+    {"attn_output.weight", LAY(out), DECODED, {D_Q, D_EMBD}},  {"attn_q_norm.weight", LAY(q_norm), F32, {D_HEAD}},
+    {"attn_k_norm.weight", LAY(k_norm), F32, {D_HEAD}},        {"ffn_norm.weight", LAY(ffn_norm), F32, {D_EMBD}},
+    {"ffn_gate.weight", LAY(gate), DECODED, {D_EMBD, D_FF}},   {"ffn_up.weight", LAY(up), DECODED, {D_EMBD, D_FF}},
+    {"ffn_down.weight", LAY(down), DECODED, {D_FF, D_EMBD}},
+};
+
 static uint64_t dim(const Q4xDflashGeometry *g, Dim d)
 {
   switch (d)
@@ -70,6 +89,8 @@ static uint64_t dim(const Q4xDflashGeometry *g, Dim d)
   case D_RANK: return (uint64_t)g->sel_rank;
   case D_VOCAB: return (uint64_t)g->n_vocab;
   case D_TWO: return 2; /* before and after its block (prepare, finish) */
+  case D_ONE: return 1;
+  case D_CONF: return (uint64_t)g->n_embd + (uint64_t)g->sel_rank; /* [h ; the markov row of the previous token] */
   default: return 0;
   }
 }
@@ -102,6 +123,55 @@ static bool in(GgufMeta *m, const char *key, int lo, int hi, const char *why, in
   return true;
 }
 
+#define SP(s) "dflash." s
+
+/* DSpark's keys (llama.cpp's dflash.*): its taps the layers' inputs (one past the house's outputs), no window in the
+   file (the forward's), its markov rank its rows', a block drafted from the anchor, a confidence head - both required */
+static bool dspark_geometry(const Gguf *gg, const Q4xDflashTarget *t, int valid, Q4xDflashGeometry *g, char *err)
+{
+  GgufMeta m = {gg, err, NULL, 0};
+  int embd = 0;
+  if (!in(&m, SP("block_count"), 1, Q4X_DFLASH_MAX_LAYERS, "its layers past Q4X_DFLASH_MAX_LAYERS", &g->n_layers) ||
+      !in(&m, SP("embedding_length"), t->n_embd, t->n_embd, "not the target's width", &embd) ||
+      !in(&m, SP("feed_forward_length"), 1, INT_MAX, "no width", &g->ff) ||
+      !in(&m, SP("attention.head_count"), 1, INT_MAX, "no heads", &g->n_heads) ||
+      !in(&m, SP("attention.head_count_kv"), 1, INT_MAX, "no heads", &g->n_kv_heads) ||
+      !in(&m, SP("attention.key_length"), Q4X_DFLASH_HEAD_DIM, Q4X_DFLASH_HEAD_DIM, "not the kernel's head dim (128)",
+          &g->head_dim) ||
+      !meta_uint_is(&m, SP("attention.value_length"), Q4X_DFLASH_HEAD_DIM) ||
+      !in(&m, SP("block_size"), 2, Q4X_DFLASH_BLOCK_MAX, "a block past Q4X_DFLASH_BLOCK_MAX", &g->block) ||
+      !in(&m, "tokenizer.ggml.mask_token_id", 0, valid - 1, "not a token of the vocabulary", &g->mask_token) ||
+      !meta_real(&m, SP("attention.layer_norm_rms_epsilon"), &g->eps) || !meta_real(&m, SP("rope.freq_base"), &g->rope_base))
+    return false;
+  if (!meta_flag_set(&m, SP("sample_from_anchor")))
+    return meta_fail(&m, SP("sample_from_anchor"), "false or missing: this build drafts from the anchor alone");
+  if (!meta_flag_set(&m, SP("has_confidence_head")))
+    return meta_fail(&m, SP("has_confidence_head"), "false or missing: this build reads DSpark's confidence head");
+  if (g->n_heads % g->n_kv_heads)
+    return meta_fail(&m, SP("attention.head_count_kv"), "the heads not a multiple of it");
+  const GgufTensor *w1 = gguf_tensor(gg, "markov_w1.weight");
+  if (w1 && w1->n_dims == 2 && w1->dims[1] != (uint64_t)t->n_vocab)
+    return osmos_fail(err, "%s: %s", "markov_w1.weight", "its markov head not the target's vocabulary");
+  g->sel_rank = w1 && w1->n_dims == 2 && w1->dims[0] <= INT_MAX ? (int)w1->dims[0] : 0;
+  if (!g->sel_rank || g->sel_rank % 32) /* (q4x_df_select's: its rows Q8_0, 32 a block) */
+    return osmos_fail(err, "%s: %s", "markov_w1.weight", "missing, or its rank not a multiple of 32");
+  int64_t taps[Q4X_MAX_TAPS];
+  size_t n = 0;
+  if (!meta_ints(&m, SP("target_layers"), 1, Q4X_MAX_TAPS, taps, &n))
+    return false;
+  for (size_t i = 0; i < n; i++)
+  {
+    const int64_t out = taps[i] - 1; /* the layer before's output: the house's tap */
+    if (out < 0 || out >= t->n_layers || (i && out <= g->taps[i - 1]))
+      return meta_fail(&m, SP("target_layers"), "a tap at the embedding or past the target's layers, or out of order");
+    g->taps[i] = (int32_t)out;
+  }
+  g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = t->n_vocab, g->valid_vocab = valid, g->final_tap = false;
+  g->window = Q4X_DFLASH_WINDOW_MAX, g->conv_group = 0, g->sel_top_k = Q4X_DFLASH_TOPK_MAX;
+  g->sel_hidden = false, g->from_anchor = true, g->confidence = true, g->softcap = 0.0f, g->softcap_after = false;
+  return true;
+}
+
 static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry *g, char *err)
 {
   GgufMeta m = {gg, err, NULL, 0};
@@ -109,6 +179,9 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
   const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
   if (valid < 1 || valid > t->n_vocab)
     return osmos_fail(err, "q4x_dflash_create: target valid_vocab past n_vocab");
+  const GgufKv *arch = gguf_kv(gg, "general.architecture");
+  if (arch && arch->type == GGUF_STRING && !strcmp(arch->v.s, "dflash"))
+    return dspark_geometry(gg, t, valid, g, err);
   if (!meta_text_is(&m, "general.architecture", "dflash2"))
     return false;
   if (!in(&m, KEY("block_count"), 1, Q4X_DFLASH_MAX_LAYERS, "its layers past Q4X_DFLASH_MAX_LAYERS", &g->n_layers) ||
@@ -170,6 +243,7 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
       return meta_fail(&m, KEY("selector_softcap_mode"), "set without final_logit_softcapping");
   }
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = vocab, g->valid_vocab = valid, g->final_tap = t->final_tap;
+  g->sel_hidden = true, g->from_anchor = false, g->confidence = false;
   return true;
 }
 
@@ -191,15 +265,21 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
     return free(d), free(taken), osmos_fail(err, "%s: %s", "q4x_dflash_create", "out of memory"), NULL;
   d->model = g;
   bool ok = geometry(g, target, &d->geo, err);
-  for (size_t i = 0; ok && i < sizeof tops / sizeof *tops; i++)
-    ok = (*(const GgufTensor **)((char *)d + tops[i].field) = claim(g, taken, &d->geo, &tops[i], tops[i].name, err));
+  const bool sp = d->geo.confidence; /* DSpark's tables, else DFlash2's */
+  const Role *top = sp ? sp_tops : tops, *lay = sp ? sp_layers : layers;
+  const size_t n_top = sp ? sizeof sp_tops / sizeof *sp_tops : sizeof tops / sizeof *tops;
+  const size_t n_lay = sp ? sizeof sp_layers / sizeof *sp_layers : sizeof layers / sizeof *layers;
+  for (size_t i = 0; ok && i < n_top; i++)
+    ok = (*(const GgufTensor **)((char *)d + top[i].field) = claim(g, taken, &d->geo, &top[i], top[i].name, err));
   char name[NAME_MAX_LEN];
   for (int l = 0; ok && l < d->geo.n_layers; l++)
-    for (size_t i = 0; ok && i < sizeof layers / sizeof *layers; i++)
+    for (size_t i = 0; ok && i < n_lay; i++)
     {
-      snprintf(name, sizeof name, "blk.%d.%s", l, layers[i].name);
-      ok = (*(const GgufTensor **)((char *)&d->layer[l] + layers[i].field) = claim(g, taken, &d->geo, &layers[i], name, err));
+      snprintf(name, sizeof name, "blk.%d.%s", l, lay[i].name);
+      ok = (*(const GgufTensor **)((char *)&d->layer[l] + lay[i].field) = claim(g, taken, &d->geo, &lay[i], name, err));
     }
+  if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
+    ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
   for (size_t i = 0; ok && i < g->n_tensors; i++)
     if (!taken[i])
       ok = osmos_fail(err, "%s: %s", g->tensors[i].name, "a tensor no role of the drafter takes");

@@ -32,7 +32,7 @@ struct KvPutBatch {
 // row with its gate beside each head (Qwen's: [q h, gate h], the gate copied out) or plain (gate NULL: LFM3's, its gate
 // its own matrix). the norm, then the first rope.dim rotated in pairs (i, i + rope.dim / 2) for i < rope.pairs -
 // theta_i a running product as ggml's rope cache builds it - the pairs past them (LFM3's zero tail) unrotated, times
-// the rotation's magnitude (cos mscale, sin 0: Liquid's)
+// the rotation's magnitude (cos mscale, sin 0: Liquid's). no norms (both NULL): the rotation alone
 template <int H, uint32_t N>
 __global__ __launch_bounds__(H) void qk_runs_kernel(QkBatch<N> b, uint32_t heads, uint32_t kv_heads, Q4xRope rope,
                                                     const float* q_norm, const float* k_norm, float eps) {
@@ -52,8 +52,13 @@ __global__ __launch_bounds__(H) void qk_runs_kernel(QkBatch<N> b, uint32_t heads
   } else {
     x = run.k[((uint64_t) t * kv_heads + g) * H + d];
   }
-  const float r = 1.0f / sqrtf(block_sum<H>(x * x, lds) / (float) H + eps);
-  y[d] = x * r * (is_q ? q_norm : k_norm)[d];
+  const float* w = is_q ? q_norm : k_norm;  // NULL (both, the host's check): no norm - MiniCPM5's
+  if (w) {
+    const float r = 1.0f / sqrtf(block_sum<H>(x * x, lds) / (float) H + eps);
+    y[d] = x * r * w[d];
+  } else {
+    y[d] = x;
+  }
   __syncthreads();
   float v = y[d];
   const uint32_t half = rope.dim / 2;
@@ -158,7 +163,7 @@ extern "C" bool q4x_rope(uint32_t dim, uint32_t pairs, float base, uint32_t nati
 
 extern "C" bool q4x_qk_runs(const Q4xQkRun* runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                             const Q4xRope* rope, const float* q_norm, const float* k_norm, float eps, void* stream) {
-  if (!runs || !n_runs || !rope || !q_norm || !k_norm || !kv_heads || (dim != kHead && dim != Q4X_QK_HEAD_NARROW) ||
+  if (!runs || !n_runs || !rope || (q_norm == nullptr) != (k_norm == nullptr) || !kv_heads || (dim != kHead && dim != Q4X_QK_HEAD_NARROW) ||
       !rope->dim || rope->dim > dim || rope->dim % 2 || !rope->pairs || rope->pairs > rope->dim / 2)
     return false;
   for (uint32_t r = 0; r < n_runs; r++)

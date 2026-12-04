@@ -5,6 +5,7 @@
 #include "osmos/text/chat_hy4.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/text/chat_lfm3.h"
+#include "osmos/text/chat_mc5.h"
 #include "osmos/text/chat_qwen.h"
 
 /* each family's chat: DeepSeek's encoding (osmos/text/chat.h), Qwen's template (osmos/text/chat_qwen.h), Inkling's
@@ -79,6 +80,20 @@ static bool ink2_parse(const Request *r, const char *text, const char *shape, si
   return ichat_parse_shaped(text, shape, n, out, err);
 }
 
+static bool mc5_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  return mchat_render(r->messages, r->tools, r->mode, out, err);
+}
+
+static bool mc5_parse(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
+                      char err[OSMOS_ERR])
+{
+  return mchat_parse_shaped(text, shape, n, r->mode, r->tools, out, err);
+}
+
+/* MiniCPM5's and Inkling's templates keep every turn's reasoning */
+static bool mc5_drops(const Request *r) { return (void)r, false; }
+
 /* Inkling's template keeps every turn's reasoning */
 static bool ink2_drops(const Request *r) { return (void)r, false; }
 
@@ -142,6 +157,9 @@ static const Dialect kDialects[] = {
        message unless preserve_thinking (the request's, off unless true: the template's default) */
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
      qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
+    /* MiniCPM5's: ChatML with <think>, its calls <function name=".."> after the content (the parse cuts there) */
+    {"minicpm5_moe", MCHAT_EOS, QCHAT_THINK_END, "<function", true, mchat_refused, request_mc5, mc5_render, mc5_parse,
+     mc5_drops, QCHAT_THINK_END, NULL, NULL, NULL},
     /* Inkling's turn: blocks, the thinking optional (none at effort 0) - no answer-after (a block's end is every
        block's: the rule would refuse a text block's end of turn) */
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,

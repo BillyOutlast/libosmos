@@ -1357,15 +1357,16 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
     v[j] = i < n ? yr[i] : 0.0f, hv[j] = i < n ? hr[i] : 0.0f;
     if (i < n) ss += v[j] * v[j];
   }
-  const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+  const float r = w_post ? 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps) : 1.0f;  // (no post-norm: y as is)
   float ss2 = 0;
 #pragma unroll
   for (uint32_t j = 0; j < kRmsAddRegs; j++) {
     const uint32_t i = threadIdx.x + j * kThreads;
     if (i >= n) continue;
-    const float o = (v[j] * r) * w_post[i];
+    const float o = w_post ? (v[j] * r) * w_post[i] : v[j];
     hv[j] += o;
-    yr[i] = o, hr[i] = hv[j];
+    if (w_post) yr[i] = o;
+    hr[i] = hv[j];
     ss2 += hv[j] * hv[j];
   }
   if (!w_next) return;
@@ -1384,7 +1385,7 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
 
 extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
                                 uint32_t rows, float* xn, void* stream) {
-  if (!h || !y || !w_post || (w_next && !xn) || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
+  if (!h || !y || (w_next && !xn) || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
   rms_add_rms_kernel<false><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
                                                                nullptr);
   return ok();
@@ -1393,7 +1394,7 @@ extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const f
 extern "C" bool ops_rms_add_rms_x16(float* h, float* y, const float* w_post, const float* w_next, float eps,
                                     uint32_t dim, uint32_t rows, float* xn, void* x16, int32_t* overflow,
                                     void* stream) {
-  if (!h || !y || !w_post || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
+  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
   if (!x16) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
   if (!w_next || !overflow || dim % mm::kTile || rows > MM_X16_ROWS_MAX) return false;
   const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;

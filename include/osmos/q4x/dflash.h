@@ -26,8 +26,14 @@ typedef struct Q4xDflashGeometry
   int mask_token;  /* the drafts' input token */
   int n_taps;      /* the target's layers its features are (Q4xOptions' tap_layers) */
   int32_t taps[Q4X_MAX_TAPS];
-  int conv_group;  /* the dynamic convolutions' channels a group (a group's own kernel per token) */
+  int conv_group;  /* the dynamic convolutions' channels a group (a group's own kernel per token); 0: none (DSpark) */
   int sel_rank, sel_top_k;
+  bool sel_hidden;  /* the selector's pairwise term through the drafter's hidden (DFlash2's sel_proj); false: the
+                       previous token's and the candidate's rows alone (DSpark's markov head) */
+  bool from_anchor; /* every block place a draft, the anchor's the first (DSpark's sample_from_anchor: block drafts
+                       a round); false: the places after the anchor (block - 1) */
+  bool confidence;  /* a confidence head (DSpark's): a draft's confidence sigmoid(conf [h ; pred[prev]] + b), not the
+                       head's probability */
   float eps, rope_base;
   float softcap;      /* final_logit_softcapping (0: none; Ink2: 30.0) */
   bool softcap_after; /* true: softcap applied after selector edge correction; false: before */
@@ -40,13 +46,15 @@ typedef struct Q4xDflashLayer
   const GgufTensor *attn_conv, *attn_conv_proj, *ffn_conv, *ffn_conv_proj;
 } Q4xDflashLayer;
 
-/* DFlash2 (incoai's Qwen3.8-Flash-Next-DFlash2, tools/convert/dflash2_gguf.py's GGUF): a block-diffusion drafter of
-   the target's own tokens - the target's embedding and output borrowed - fed the target's taps */
+/* a block-diffusion drafter of the target's own tokens - the target's embedding and output borrowed - fed the
+   target's taps: DFlash2 (incoai's Qwen3.8-Flash-Next-DFlash2, tools/convert/dflash2_gguf.py's GGUF, architecture
+   dflash2) or DSpark (OpenBMB's MiniCPM5 drafter, llama.cpp's GGUF, architecture dflash) */
 typedef struct Q4xDflash
 {
   const Gguf *model;
   Q4xDflashGeometry geo;
   const GgufTensor *fc, *hidden_norm, *output_norm, *sel_proj, *sel_pred, *sel_succ;
+  const GgufTensor *conf_proj, *conf_bias; /* the confidence head (geo.confidence), else NULL */
   Q4xDflashLayer layer[Q4X_DFLASH_MAX_LAYERS];
 } Q4xDflash;
 
@@ -75,7 +83,15 @@ q4x_dflash_create
   takes refused. NULL with why, the key or the tensor named. the drafter points into g's tensors: g outlives it.
 
 q4x_dflash_create_for
-  the same against a target's width, vocabulary and layer count alone.
+  the same against a target's width, vocabulary and layer count alone - and the other file, DSpark's (architecture
+  dflash, llama.cpp's keys: dflash.*, its mask token tokenizer.ggml.mask_token_id): no convolutions (conv_group 0),
+  no sliding window in the file (window the caller's: Q4X_DFLASH_WINDOW_MAX here, a forward's option narrows it), its
+  target_layers each a layer's input (llama.cpp's: the residual after the layer before - taps[i] one less, the
+  convention DFlash2's), sample_from_anchor and has_confidence_head as from_anchor and confidence (both required:
+  the drafter's file this build reads), its markov head the selector's rows (markov_w1 the previous token's: sel_pred;
+  markov_w2 the candidate's: sel_succ; no sel_proj: sel_hidden false), sel_top_k Q4X_DFLASH_TOPK_MAX, its hidden norm
+  enc.output_norm, conf_proj (n_embd + rank wide, one row) and its F32 bias. a DSpark block of
+  Q4X_DFLASH_BLOCK_MAX places at most, as DFlash2's.
 
 q4x_dflash_destroy
   frees it. NULL is nothing to do.

@@ -24,7 +24,7 @@
   } while (0)
 
 static const SmallPack kPacks[] = {
-    kSmallPacks[0], kSmallPacks[1],
+    kSmallPacks[0], kSmallPacks[1], kSmallPacks[2],
     {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", nullptr},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr},
     {"osmos-evo-inkling", "/Models/osmos/osmos-evo-inkling/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf", nullptr},

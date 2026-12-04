@@ -7942,3 +7942,248 @@ vs ~169 GB/s). Bytes, not residency. So an evo pack, the 0.7.6 / 0.8.0 method on
 - **Shipped as** a delta on AngelSlim's Q3_K in two parts (43.4 + 40.4 GB: the hub's 50 GB a file), gguf_assemble
   rebuilding A tensor for tensor (the same 128-token ids hash, 03909a00293b9341); mrsirg97-rgb/osmos-evo-hy4 with the
   Tencent Hy License. The 1M needles were not run for this pack.
+
+## 0.23.0: MiniCPM5-15B-A2.5B (minicpm5) (design, 2026-12-03)
+
+the operator's: OpenBMB's MiniCPM5-15B-A2.5B (openbmb/MiniCPM5-15B-A2.5B @7fb38b9, Apache-2.0, public 2026-12-03),
+day 1 - 15B total, 2.5B active a token, 512K context, built for on-device agents. the box's shape: the whole model
+resident with room to spare (Q8_0 16 GB, Q4_K_M 9 GB), so every byte a token reads is GPU memory's - the reads are
+the speed. two packs, both OpenBMB's own GGUFs pinned (no delta): Q8_0 the quality pack, Q4_K_M the speed pack; and
+OpenBMB's DSpark drafter, in this release. a new family: a minor version.
+
+- **the files**: openbmb/MiniCPM5-15B-A2.5B-GGUF @9f0e57b - `-Q8_0.gguf` (15.97 GB), `-Q4_K_M.gguf` (9.12 GB; Q4_K,
+  Q6_K for attn_v in 14 layers, ffn_down_exps / _shexp in 13 and the head), `-BF16.gguf` (30.0 GB, the KL reference
+  only: kept on the archive drive). llama.cpp PR #32644 (= b12847)'s layout, `general.architecture` minicpm5_moe;
+  attn_q and attn_gate already split from the checkpoint's interleaved q_proj (each head's 128 query rows, then its
+  128 gate rows: conversion/minicpm.py). the drafter: openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF @fbb7871 (0.86 GB, BF16,
+  `general.architecture` dflash, dflash.target_layers [2, 8, 14, 20, 26] - the checkpoint's [1, 7, 13, 19, 25] + 1).
+  provenance: the Q8_0's and Q4_K_M's F32 tensors (norms, router, bias) against the BF16 GGUF's, bit for bit.
+- **references**: transformers' modeling_minicpm5_moe.py (the model: it runs here - 30 GB BF16 on the CPU), vLLM's
+  minicpm5_moe (#69127) and qwen3_dspark, SGLang's (#52071), llama.cpp b12847 - read, not run, in
+  ~/bench/minicpm5/ref; they agree on every point below. the oracle: oracle/mc5_forward.py, torch F32 on a
+  GGUF's dequantized weights (the house's shape, hy4_forward.py's), a whole sequence and each piece on fixed inputs;
+  KL / top-1 against the BF16 GGUF's run, and the transformers model on the release's safetensors once, a check of
+  the oracle itself.
+- **the backbone** (28 layers, D 2048, vocab 130,560, rms eps 1e-6, untied head, no MiniCPM scaling - no scale_emb,
+  scale_depth or dim_model_base: checked in all four references):
+  - attention (every layer the same): rms(h) -> q [32 x 128], gate [4096], k, v [2 x 128]; NeoX rope (rotate-half,
+    all 128 dims, base 5e6, no scaling); no q/k norm, no bias, no sink, no window; softmax(q k / sqrt(128)), 16 query
+    heads a KV head; the output [4096] times sigmoid(gate), elementwise, then attn_output. the GGUF's gate its own
+    matrix (attn_gate): q4x_qk's narrow head (128, LFM3's) with the gate apart, the core's value gate (q35's), less
+    the q/k norms.
+  - layer 0: SwiGLU 8,192. layers 1-27: the router F32 on the normed input, sigmoid, + exp_probs_b to choose 16 of
+    160 (ties the lower expert), the weights the chosen sigmoids normalized (+1e-20) x 3.66; 16 SwiGLU experts of 512
+    plus one shared (512, ungated, unscaled), summed. Hy4's MoE less its latent projections.
+- **the reads a token** (decode, Q8_0 / Q4_K_M, from the types): attention 734M parameters (q and gate 470M of it),
+  routed experts 1.36B, layer 0 + shared 135M, head 267M: ~2.65 GB / ~1.5 GB - ~75 / ~130 tok/s at 200 GB/s, an
+  estimate to measure. the attention is a third of a token; a drafted round's verify is the experts': 8 rows pick
+  16 of 160 each, ~57% of a layer's experts if picks were independent (~8 GB at Q8_0) - so a round reads ~4x a
+  plain token, and drafting pays only past ~4 tokens a round. measured before the drafter's default is set (the
+  draft length policy deterministic, frozen from the measurement: 0.20.0's rule).
+- **a sequence's state**: 28 layers x 2 heads x 128, K and V, Q8_0 rows in the paged pool: ~15.2 KB a token, 512K
+  ~7.8 GB. rollback by position (no state but the KV).
+- **the tokenizer**: gpt2 byte-level BPE (129,794 merges), pre `minicpm5`: the digits split 1-3, then the cl100k
+  expression over each piece (tokenizer.json) - pretok_llama3's, which already splits digits 1-3; whether the two
+  are the same split is the fixtures' to prove (tools/gen_tok_fixtures.py, the HF tokenizer's ids), else a split of
+  its own. BOS 0 once (the template writes it; the GGUF's add_bos must not add a second); stop on `</s>` (1) and
+  `<|im_end|>` (130073) - the GGUF names only 1.
+- **the dialect** (the release repo's chat_template.jinja is the truth; the GGUF's embedded copy differs - its
+  generation prompt and tool-call checks): ChatML, `<think>` (ids 8 / 9, one token each), the generation prompt
+  `<|im_start|>assistant\n<think>\n` (thinking off: an empty think block), past turns' thinking kept; tools in the
+  system turn as `<tools>` JSON lines; a call `<function name="f"><param name="p">v</param></function>` (a value with
+  `<`, `&` or a newline in CDATA; non-strings JSON), several on lines of their own; results as `<tool_response>`
+  blocks in one user turn. new: chat_mc5.c / _parse.c, request_mc5.c, a kDialects row; the ChatML pieces
+  shared with qwen's where the bytes are the same. efforts: thinking on / off (no levels). from the first run its
+  calls go through session bench and agent bench, held to the record OpenBMB's preview set here (0 malformed in 69).
+- **the drafter (DSpark)**: 5 Qwen3 layers (D 2048, 32 / 2 heads of 128, q/k norms, NeoX rope base 5e6, SwiGLU
+  8,192), the target's embedding and head borrowed. a committed token's features: the residual after target layers
+  1, 7, 13, 19, 25, concatenated (10,240) -> fc -> rms (hidden_norm) -> each layer's k (normed, roped) and v. a round:
+  [anchor, mask (id 5) x 6] at the next positions, not causal, attending the context and the block; output norm;
+  the head at all 7 places; a rank-256 markov term chained place to place (base_i + W2 W1[prev_i], prev_0 the anchor,
+  prev_{i+1} the pick) - DFlash2's selector's pairwise term with its hidden projection taken out (its pred[prev] .
+  hp . succ[c], hp 1: W1 the pred rows, W2 the succ); a confidence head sigmoid(proj [h_i ; W1[prev_i]] + b). the shared DFlash core (q4x, ink2,
+  lfm3's) carries it, extended, not copied: its dynamic convolutions optional (roles absent), DSpark's markov chain
+  and confidence head as the core's second head mode (DeepSeek's cut rule where the maths is the same). two choices
+  to measure, not assume: the markov term over the whole vocabulary (W2 read 7 times a round, 67 MB BF16) or the
+  selector's way (the head's top 16 a place rescored - DFlash2's) - drafts agreeing with the reference's, tokens a
+  round; and the context ring's window (the core's <= 8,192; the reference attends the whole context) - acceptance
+  against the full-context reference on long agent contexts.
+- **the kernels**: reused - mv / mm (Q8_0, Q4_K, Q6_K), the attention core (its heads block: head 128, 16 a KV head,
+  the value gate), q35's q/k pass and rope, the paged KV, the router (sigmoid + bias), Hy4's expert dispatch (the
+  whole set resident: no membrane needed at these sizes, its path kept for small budgets), SwiGLU, argmax / top,
+  the DFlash core. extended - q35's q/k pass with no norms (null = none; q35 / lfm3 bit for bit unchanged), the
+  DFlash core's heads (above). new - none expected; a kernel turns up only if the A/B says so.
+- **the shape**: the family `mc5` (the house's short ids: hy4, ink2, q35, lfm3) - src/mc5/ and include/osmos/mc5/
+  (geometry, roles, forward), hip_engine_mc5.c in the families table, the chat mchat_* (chat_mc5.h); the dialect
+  and the rig rows named minicpm5; q35's attention and Hy4's MoE called, not branched into; every allocation through the ledger,
+  options not env knobs, files under ~300 lines (0.16.0's rules).
+- **out of scope for 0.23.0**: BF16 weights (no BF16 expert kernels; the GGUF is the reference only), an evo pack of
+  our own (GPTQ / imatrix work on the release: later, as osmos-evo-hy4 was), the SFT / base checkpoints, MiniCPM5-2B
+  and -1B (each a pack later if wanted - same family), the NPU.
+- **the order** (tests first, each seen to fail): provenance (F32 tensors bit for bit); geometry and roles - every
+  tensor a role, a broken copy refused; tokenizer and chat fixtures (HF's, byte for byte); q35's q/k pass with no
+  norms against the oracle; attention, MoE, the dense layer, each against the oracle by the piece; the forward
+  (KL / top-1 at 2K and 32K against the BF16 run; split steps and rollback bit for bit); the engine (osmos-serve
+  --budget auto, the shared engine tests over small_packs.h with Q4_K_M added, test_api's dialect cases); the
+  drafter against its oracle (oracle/mc5_dspark.py: drafts and confidences on fixed features), drafted ==
+  plain bit for bit, sampled too; then the packs (packs.json, gpu_gib, the rig rows), the gate, the numbers.
+- **done when**: both packs install and serve; the forward's KL against BF16 stated (Q8_0 and Q4_K_M, wiki and the
+  agent hold-out, the 0.21.2 method) and llama.cpp's on the same GGUF no better; drafted == plain; tool calls
+  through session and agent bench with no malformed call; README / CHANGELOG with numbers measured at low-power.
+
+### 0.23.0 step 2: the forward, against transformers' (measured, 2026-12-03, low-power)
+
+src/mc5: the dense tensors uploaded, the routed experts behind the membrane (whole at Q4_K_M: route_tok's tables), one
+attention core for every layer (GQA 32 / 2 over the paged Q8_0 rows, the value gate - one kernel for a prompt and a
+decode: 16 query heads a key head is past the decode-apart kernels' groups), q4x_qk's narrow head with no norms, Hy4's
+MoE dispatch without the latent (the router F32 on the matvec in both maths), ops_add then ops_rms between blocks (no
+post-norm: no fused kernel takes it - a later launch saving). the reference oracle/mc5_forward.py (transformers 5.25.1's
+modeling_minicpm5_moe.py, a layer at a time, F32 on the GGUF's values, K and V through Q8_0):
+
+- **each layer on osmos's own input** (--check-layer, the decode's math on 64 ids, layers 0, 1, 2, 5, 13, 27): within
+  6.6e-4 of the largest, no row past 1e-3 - the attention kernel's f16 products (row 0 attends itself alone: its output
+  V rounded, 4.7e-4). no layer's maths off.
+- **the logits** (the last 64 rows): a read 64 ids KL mean 2.2e-3, max 0.019, top-1 63 / 64; 2,048 ids 4.1e-3, 0.030,
+  62 / 64; a decode's 2.8e-3 / 4.3e-3, max 0.015 / 0.049, 62 / 63. the spread a MoE's: 27 layers of top-16 of 160 flip
+  near-ties, every later row moved (Hy4's the same; its read 0.019 - 0.33). test_mc5_forward_gpu's bounds twice these.
+- **mutations**: the shared expert dropped - KL mean 10.5, top-1 0 / 64; q and its gate swapped - 9.3, 0 / 64. the
+  bounds 1,000x below a wrong term.
+- the bits: three read steps the one step's, two sequences in a step each its own, a rollback, a state saved and
+  loaded, a mark - each bit for bit.
+- later, measured first: a decode attention kernel at 16 a key head (its F32 products: the f16 rounding gone, and its
+  speed), the residual add fused with the next norm.
+
+### 0.23.0 step 3: DSpark on the DFlash core (measured, 2026-12-03, low-power)
+
+the shared core (src/dflash/hip_dflash_core.c) takes DSpark beside DFlash2: no convolutions (a Qwen3 block: plain_layer),
+the head at every block place from the anchor's, the markov chain over the whole vocabulary on the GPU - place i's
+logits plus W2 W1[prev] (prev the anchor, then the pick before: the gathered row the next place's input, no host
+round trip), its argmax the pick - and the confidence head as two F32 dots (h_i, the markov row) plus the bias, its
+sigmoid on the host over the block's 7. the drafter's own BF16 values (the matvec and the row gather read BF16: no
+conversion; its Q8_0 copy a later A/B, half its reads). its window 8,192 (Q4X_DFLASH_WINDOW_MAX; Mc5Options'
+dspark_window), the reference's whole context: measured below on contexts under it.
+
+- **the reference** (oracle/mc5_dspark.py: vLLM's / llama.cpp's math in F32 on the drafter's values, fed transformers'
+  target hidden states): on wiki text 0.60 drafts accepted a round (its spacing not the drafter's data); on the model's
+  own greedy answer (a hash-map explanation and code, 948 ids, 114 rounds) 3.85 a round over the whole vocabulary,
+  3.61 over the head's top 16 rescored (q4x_df_select's way) - the whole vocabulary taken: the reference's chain, +0.24
+  a round for ~250 MB of W2 reads a round against a verify's ~5-8 GB.
+- **osmos against it** (test_mc5_dspark_gpu): the picks the reference's 752 of 798 (0.942), accepted 3.94 a round (the
+  reference's 3.85), confidences within 0.040 where the chains agree; a round after a seed rolled back the same bits.
+  mutations: the markov term dropped - 0.467, 1.89 a round; the taps a layer late - 0.617, 3.03.
+- **through the engine** (test_mc5_draft_gpu): 96 tokens drafted the bits of plain greedy, 4.52 tokens a round, at the
+  engine's floors and at none.
+- **end to end** (osmos-api, Q4_K_M at 512K, the same 900-token greedy answer, its text the same): plain 67.6 / 68.2
+  tok/s, DSpark 97.3 / 94.1 - 1.4x. drafting pays at 4.5 tokens a round: the design's estimate (a round ~4x a plain
+  token's reads) held - the verify's 8 rows share more experts than independent picks would.
+
+### 0.23.0 step 4: speed, first pass (measured, 2026-12-03, low-power, Q4_K_M unless named)
+
+the GPU's own times read 0 on this box (rocprofv3's durations, hipEventElapsedTime alike), so MC5_PROFILE=2 times each
+part to a stream sync (Hy4's way: each part's sync in it) and the A/Bs are wall times. a decode token's bytes, from the
+types: ~1.4 ms of attention projections, 0.66 the output, 4.2 the routed experts (Q4_K_M's Q6_K downs), 0.25 shared,
+0.18 the router, 1.1 the head - ~7.8 ms at 200 GB/s; ~754 launches a token.
+
+- **decode attention apart**: attn_q35's decode kernel instanced at 16 query heads a key head (the narrow head alone:
+  the wide head's 16 x 8 values a lane would spill) - its F32 products, its keys over warps; the prompt keeps the matrix
+  cores'. plain 13.43 -> 13.30 ms (a short context: attention small); the decode's KL against the reference 4.3e-3 ->
+  3.0e-3 (the f16 products gone). test_attn_core_apart_gpu takes the shape (paged == contiguous).
+- **launches**: q, gate, k, v one joint a type (mv_joint: Q4_K_M's v Q6_K in 14 layers its own run), the shared expert's
+  (and the dense layer's) gate and up one; the residual's add and the next norm one launch (ops_rms_add_rms with no
+  post-norm: w_post NULL, y as it is - the other families' bits unchanged); the routed sum straight into y. 13.30 ->
+  12.85 ms (77.8 tok/s; Q8_0 16.41, 60.9).
+- **the drafter's Q8_0 copy** (Mc5Options' dspark_q8, the engine's default): its matrices and markov rows rounded at
+  load (q4x_kv_put's quantize_row_q8_0 on the GPU, the BF16 freed; the confidence head kept BF16) - a draft 11.05 ->
+  7.04 ms; against the reference the picks 0.950 (BF16's 0.942), 3.96 a round (3.94): no loss.
+- **a round**: a draft 7.0 ms, a verify of 8 tokens 30.8 (a plain token 12.7) - 37.9 ms for ~4.5 tokens.
+- **end to end** (osmos-api at 512K, the same 900-token greedy answer, plain's and DSpark's the same text): plain 76.9 /
+  76.8 tok/s (was 67.6), DSpark 117.4 / 114.6 (was 97.3 / 94.1).
+- left, measured first: the verify (8 rows' experts: 2.4x a plain token's time), the experts' kernel at 16 picks of
+  512-wide experts (~76% of their bytes' time), the drafter's draft_all in one pass for several lanes.
+
+### 0.23.0 step 5: long horizons - decode at depth on the matrix cores (measured, 2026-12-03, low-power, Q4_K_M)
+
+the operator saw a 32K prefill at half the short one's rate. measured by depth (a 2,048-token prompt chunk before it,
+a decode token there): 2K 886 ms / 14.7 ms, 8K 1,358 / 21.3, 32K 3,513 / 38.2, 64K 6,236 / 59.1 - decode +0.7 ms a 1K
+keys against the cache's ~0.08 (1 GB at 64K, ~5 ms).
+
+- **decode**: attn_q35's decode at 16 query heads a key head is instruction-bound (a lane 4 of a key's 128 dims: every
+  (head, key) its 5 shuffles and its exps) - its 16 heads split over 4 blocks of 4 (the same bits) bought 65.5 -> 52.6
+  ms at 64K, not enough. the matrix cores' chunk path (fa_kernel: a block one token's 16 heads - a WMMA's 16 rows -
+  over a 128-key chunk, ~1,000 blocks at 64K) wins at every depth: MiniCPM5's decode core is the prompt core's desc
+  with a window the whole context (no key excluded: the dense maths; the chunk path, not the spans) - 2K 11.9 ms, 8K
+  12.8, 32K 20.6, 64K 32.1 (was 14.7 / 21.3 / 38.2 / 59.1). the decode's KL against the reference 3.8e-3 (its f16
+  products; the bound 0.01); drafted == plain, 5.0 tokens a round. attn_q35's 16 instance not kept (no user).
+- **prefill at depth**: the spans' kernel at 16 waves when 16 query heads a key head (16 tokens a step's keys, not 8;
+  LFM3's 8 unchanged): 64K's chunk 6,236 -> 5,793 ms - the keys' re-reads were not the cost. dense attention is the
+  work itself: a 2,048-token chunk at 64K ~6e13 FLOPs over 28 layers, ~1 s at the matrix cores' peak - the kernel at
+  ~25% of it. what is left: the kernel nearer its peak (2-3x at most), or a sparse read (LSA: maps the model has none
+  of yet) - later work, stated in the README.
+
+### 0.23.0 step 6: the prompt's attention at depth (measured, 2026-12-03, low-power, Q4_K_M)
+
+the operator would not release with the 64K chunk at 15% of the 2K one's rate. measured first, not guessed: the GPU's
+timestamps read 0 here, so a microbenchmark (~/bench/minicpm5/attn_bench.hip: one layer's span path, a 2,048-token
+chunk at a depth, wall time to a sync, the output's FNV) and the ISA's instruction counts; the peaks measured
+(~/bench/minicpm5/wmma_peak.hip, wmma_lds.hip): the WMMA's 48 TFLOPS from registers, 40 with an operand from the LDS.
+the kernel was at 13.5 - a step's 32 keys ~1,470 instructions a wave, 32 of them WMMAs.
+
+what paid (a layer at 64K, the engine's paged cache; each the same bits unless said):
+- the row max and sum by DPP row_xmask (port.h's osmos_row_max / osmos_row_sum: __shfl_xor's ds_bpermute ran through
+  the LDS pipe the WMMAs' operands share; every kernel using them, the same lanes so the same bits): -4%.
+- MiniCPM5's 16-wave instance: native exp2 (log2(e) folded into the scale; KL to the old kernel 1.2e-3 at 32K on real
+  text, the two maths' own spread ~4e-3), spans of 8,192 keys (32 partial rows a token at 64K the merge's 1 GB a layer
+  - the parallelism of 2,048-key spans not needed at a prompt's chunk; 64 tokens at 64K no slower), pieces of 1,024
+  tokens: 160 -> 114 ms.
+- a row a pass leaves gets P 0 and alpha 1 (no O selects: x 1 and + 0 exact): -6%.
+- **transposed** (fa_span_t_kernel): S^T = K Q^T, O^T = V^T P^T - a lane a query row, the row's max and sum its
+  registers' and one permlanex16, P^T the next WMMA's B operand straight from registers (no LDS, no wave barrier),
+  the softmax's state a scalar a lane. 254 -> 209 VGPRs (occupancy 5 -> 7); the outputs 6e-8 relative of the old.
+- O's rescale skipped when no row's max moved (most steps on real text: the sinks): bigger on the model than here.
+- a step every row is past unmasked (a wave-uniform branch); P^T's halves by v_perm with a lane's selector.
+- the page looked up once a step (its 32 keys within one 512-key page: a scalar load), not a lookup a thread a key:
+  the paged cache's cost ~10% -> ~3%.
+
+tried, not kept (each A/B back to back - the GPU drifted ~10% over the afternoon; an A/B against an earlier number
+misleads): Q in LDS (the compiler spends the freed registers; occupancy no higher, slower), 64-key steps (spills),
+double-buffered K/V (registers: occupancy 7 -> 6), four QK chains (no latency to hide), 8-wave blocks (the same),
+packed-f16 dequant (the compiler's own already f16: 25% slower), 64 keys staged a barrier pair (occupancy 6),
+4,096-token steps (the matrices already full at 2,048: within 2%).
+
+where it stands: the kernel 85 ms a layer at 64K (paged), ~25 TFLOPS; the WMMAs alone from the LDS ~54 ms - the rest
+the ALU work beside them (on RDNA the WMMA shares the VALU: nothing overlaps it), and every remaining idea adds state
+past 214 VGPRs (7 waves a SIMD). frozen here. the model, a 2,048-token chunk at a depth (prefill tok/s / decode):
+
+| depth | before (low-power) | now (low-power) | now (performance) |
+| --- | ---: | ---: | ---: |
+| 2K | 2,283 / 68 | 2,407 / 84 | 2,791 / 84 |
+| 8K | 1,506 / 47 | 2,028 / 78 | 2,245 / 79 |
+| 16K | 1,011 / - | 1,472 / 65 | 1,679 / 66 |
+| 32K | 631 / 26 | 1,013 / 49 | 1,160 / 52 |
+| 64K | 354 / 17 | 631 / 31 | 718 / 34 |
+
+flat at depth is LSA's (a trained indexer, MiniCPM5's 16 query heads a key head in the list kernels) - a later release.
+
+### 0.23.0 step 7: the packs against the release (measured, 2026-12-03)
+
+the reference: oracle/mc5_forward.py --logp-out on the BF16 GGUF (/media/sirg/Extreme/osmos-archive/minicpm5-bf16: the
+release's values; F32 arithmetic, eager attention and experts, no KV rounding), ~100 s a 4,096-token segment on the CPU.
+the text as Hy4's (0.22.2): wiki10k [0, 4096) and [4096, 8192) in MiniCPM5's ids (BOS 0), and the four hold-out
+sessions (the same as Hy4's, rendered with MiniCPM5's template by ~/bench/minicpm5/eval/rig_holdout_mc5.py, local
+only) - each one's first 8,192 tokens as two segments, a mask 1 for the assistant's (after <|im_start|>assistant,
+through <|im_end|>). the run: tools/bench/ekld (REF, DUMP: the engine's decode math, steps of 512 - a family keeps at
+most a round's 576 rows), the masks applied after (~/bench/minicpm5/eval/kl_summary.py).
+
+| pack | wiki KLD | +- | median | p99 | top-1 | ppl | hold-out KLD | +- | top-1 | ppl |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 0.0047 | 0.0001 | 0.0024 | 0.036 | 96.89% | 9.258 | 0.0063 | 0.0001 | 96.66% | 4.683 |
+| Q4_K_M | 0.0400 | 0.0009 | 0.0239 | 0.281 | 90.70% | 9.455 | 0.0458 | 0.0008 | 90.69% | 4.813 |
+
+(8,190 wiki rows, 11,138 assistant rows.) Q8_0's includes osmos's own arithmetic (f16 activations into the matrices, the
+Q8_0 cache): the weights' share smaller still.
+
+**a hold-out's other rows** (the user's and the tools' text, not scored): Q8_0 there 0.03-0.77 a segment, p99 to 11
+nats - rows inside tool output where both models price the true token at ~12 nats and both guess <think>. the control:
+the reference itself with K and V through Q8_0 (--kv-q8) sits 0.55 from the plain one on hold1_0 (546 rows past a nat;
+osmos's 0.77, 703), the two per row correlated 0.56 - the Q8_0 cache's rounding moving a confused row's mass, every
+pack's cache, not this forward. the assistant's rows do not see it (0.0063).

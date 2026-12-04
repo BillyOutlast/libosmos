@@ -7,7 +7,9 @@
 
 #include <cstdlib>
 
+#include "attn_core_dec16.h"
 #include "attn_core_draft.h"
+#include "attn_core_draft_g16.h"
 #include "attn_core_heads.h"
 #include "attn_core_latent.h"
 #include "attn_core_mla.h"
@@ -279,6 +281,12 @@ const char* draft_bad(const AttnCoreDesc& d) {
                    : nullptr;
 }
 
+// DSpark's GQA-16 F32-ring draft attention (does not overlap Qwen / Ink2 / osmos1.7b DFlash2, which all have G == 4)
+bool is_df16(const AttnCoreDesc& d) {
+  return d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F32 && d.dk == Q4X_DF_HEAD && d.kv_heads &&
+         d.heads / d.kv_heads == (uint32_t) attn_df16::kTile && d.slots >= attn_df16::kStep;
+}
+
 // a drafter's step: its family's kernel as its caller had it - the context from keys.key0 to the block, then its own
 bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
@@ -290,6 +298,7 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
     return attn_mtp::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const uint16_t*) k.k, (const uint16_t*) k.v,
                          d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream, k.block_table,
                          log2_u32(d.page_size));
+  if (is_df16(d)) return attn_df16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   return attn_df::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const float*) k.k, (const float*) k.v, d.slots,
                       (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream);
 }
@@ -317,11 +326,21 @@ const char* heads_bad(const AttnCoreDesc& d) {
                                                  : nullptr;
 }
 
+// MiniCPM5 decode/verify (HD == 128, G == 16, Q8_0, dense causal, non-read): fixed chunks across single & batched runs
+bool is_dec16_desc(const AttnCoreDesc& d) {
+  return d.dk == Q4X_QK_HEAD_NARROW && d.kv_heads && d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile && !d.apart &&
+         !d.slots && (!d.window || d.window >= d.max_keys);
+}
+bool is_dec16_step(const AttnCoreDesc& d, const AttnStep& s) {
+  return is_dec16_desc(d) && !s.read && !s.keys.lists && !s.keys.sel;
+}
+
 // a heads block's step: the prompt's kernels (q4x_attn's - its picks or a window and ring - and q4x_attn_lists' for
 // LSA's lists) or, apart and not a read, the decode's (q35_attn_decode's in steps of Q35_ATTN_DECODE_MAX tokens,
 // q35_attn_read's a token at a time) - each as its caller had it, its bits
 bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
+  if (is_dec16_step(d, s)) return attn_dec16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   const AttnKeys& k = s.keys;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1, gstride = d.heads * d.dv / span;  // a token's gates
   const AttnShape sh = {span, d.window, d.slots};
@@ -367,8 +386,9 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 
 extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
   if (!d) return 0;
-  if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's spans' partials; DFlash's in its LDS
-    return d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads) : 0;
+  if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's / DSpark's spans' partials; DFlash2's in its LDS
+    return d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads)
+                                      : is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys) : 0;
   if (d->block == ATTN_BLOCK_HEADS && is_mla(*d)) return attn_hy4::scratch_floats(d->heads) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS && is_latent(*d))
     return OPS_ATTN_SCRATCH(d->max_tokens, d->heads, (uint64_t) d->window + d->max_sel) * sizeof(float);
@@ -505,6 +525,7 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
   const AttnCoreDesc& d = c->d;
   if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+  if (is_df16(d)) return attn_df16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
     bool all_decode = true;
     const float* sinks = steps[0].sink;
@@ -520,6 +541,12 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
     if (same_sink) return attn_ds4::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   }
   if (d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d)) {
+    if (is_dec16_desc(d)) {
+      bool all_dec16 = true;
+      for (uint32_t i = 0; i < n_steps; i++)
+        if (!is_dec16_step(d, steps[i])) all_dec16 = false;
+      if (all_dec16) return attn_dec16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+    }
     if (d.apart) {
       bool all_decode = true;
       for (uint32_t i = 0; i < n_steps; i++)

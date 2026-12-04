@@ -23,12 +23,21 @@ typedef struct DfBuf
   float *h, *x, *xc, *dyn, *q, *att, *a, *gate, *up, *hn; /* the block's: residual, normed, convolved, .. its out */
   float *logits, *hp, *val; /* the head's at the block's drafts' places, the selector's projection, the top-k */
   float *top_p;             /* each place's greatest token's probability (q4x_top: a draft's confidence's) */
+  /* DSpark's (geo.confidence): each place's markov row W1[prev] (F32), its W2 term, the confidence head's two dots;
+     the argmax's scratch; the confidences' parts and bias out */
+  float *mrow, *mlog, *c1, *c2;
+  void *amax;
+  /* lanes (df_draft_lanes: block buffers sized for g.block rows in all - lanes x the drafter's block): a row's
+     position (each lane's from its anchor) and each lane's anchor, on the device and pinned */
+  int32_t *lpos, *pin_lpos, *yl, *pin_yl;
+  float *pin_c1, *pin_c2, *pin_bias;
   void *top_part;           /* q4x_top_fast's scratch */
   int32_t *idx, *path, *top_id;
   int32_t *tok, *iota; /* device: the block's tokens (y, then masks); 0 .. max_ctx + block (a run's positions) */
   int32_t *pin_tok, *pin_path, *pin_idx; /* pinned: the block's anchor in; its path, the top-k's ids, values, p out */
   float *pin_val, *pin_p;
   GpuBufs bufs;        /* the device buffers' record (osmos/gpu/bufs.h: its ledger the pinned ones' too) */
+  float *attn_scratch; /* split-K scratch for DSpark's GQA-16 attention, or NULL (DFlash2 uses LDS) */
   AttnCore *attn;      /* the layers' attention (the core's draft block: the rings' ring rows, the window) */
   void *wait_ev;       /* spin-wait event for low-latency draft completion (osmos/run/gpu.h) */
 } DfBuf;
@@ -49,6 +58,8 @@ typedef struct DfHost
   void (*seen)(void *ctx, const float *hn, uint64_t n);   /* the block's normed output (a probe), or NULL */
   bool (*before_sync)(void *ctx);                         /* queued before the draft's sync, or NULL */
   bool (*after_sync)(void *ctx, char *err);               /* checked after it (an overflow's), or NULL */
+  uint32_t (*type)(void *ctx, const GgufTensor *t);       /* a drafter tensor's type as held (a copy's: MiniCPM5's
+                                                             Q8_0), or NULL: the file's */
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */
@@ -65,6 +76,13 @@ bool df_seed(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, c
              uint32_t n);
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err);
+/* DSpark's draft for `lanes` sequences in one pass (each lane its rings r[i], anchor y[i] at pos0[i], context from
+   ctx_from[i], up to n[i] drafts - each n[i] at least 1); lane i's drafts at drafts + i * stride, its confidences at
+   conf + i * stride, its count counts[i]: the bits of df_draft on it alone. the buffers' block rows at least lanes x
+   the drafter's block (df_buffers' g.block). false with why */
+bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes, const int32_t *y,
+                    const int32_t *pos0, const int32_t *ctx_from, const uint32_t *n, float conf_min, float cum_min,
+                    int32_t *drafts, float *conf, uint32_t stride, int *counts, char *err);
 
 /* advance a sequence's drafter cursor after seeding [from, to): a gap resets df_lo to from */
 static inline void df_cursor_advance(int32_t *df_lo, int32_t *df_pos, int32_t from, int32_t to)
@@ -108,5 +126,14 @@ df_draft
   a block at pos0 - y and the mask after it - through the drafter's layers (attention over the rings from ctx_from
   within its window, and the block's own), the target's head at the block's places after y, the selector's greedy
   path from y: up to n drafts (n at most block - 1, the caller's caps applied), each kept while its confidence is at
-  least conf_min and their product at least cum_min - the count, or -1 with why.
+  least conf_min and their product at least cum_min - the count, or -1 with why. DSpark's (geo.confidence): no
+  convolutions; the head at every place from y's (n at most block); the markov chain over the whole vocabulary on the
+  GPU - place i's logits plus W2 W1[prev] (prev y, then the pick before), its argmax the pick (a NaN row ends the
+  drafts there); a draft's confidence the confidence head's, sigmoid(conf [h_i ; W1[prev]] + b).
+
+df_draft_lanes
+  DSpark's df_draft for several sequences at once: the lanes' blocks one set of rows (lane-major) through every matrix,
+  norm, rotation (each row its own position) and the head - each row's arithmetic its own, whatever the rows beside
+  it - each lane's attention over its own rings; the markov chain a place at a time over every lane (the picks
+  place-major: a place's prevs together), one wait. a lane's drafts, confidences and count the bits of its df_draft.
 */
