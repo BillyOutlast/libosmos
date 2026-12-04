@@ -9,6 +9,16 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 EOS = "<|im_end|>"
 
 
+class _GenerationExt(jinja2.ext.Extension):
+    """HF transformers' {% generation %}...{% endgeneration %} no-op tag for assistant-mask spans."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno)
+
+
 def make_template(path, gguf_py, extra_extensions=()):
     sys.path.insert(0, gguf_py)
     from gguf import GGUFReader
@@ -22,7 +32,7 @@ def make_template(path, gguf_py, extra_extensions=()):
 
     env = ImmutableSandboxedEnvironment(
         trim_blocks=True, lstrip_blocks=True,
-        extensions=[jinja2.ext.loopcontrols, *extra_extensions],
+        extensions=[jinja2.ext.loopcontrols, _GenerationExt, *extra_extensions],
     )
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception

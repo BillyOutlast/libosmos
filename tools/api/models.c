@@ -10,12 +10,26 @@
 /* the model's headers and the overlay's, read for the report, then let go: osmos-serve opens the model itself. a
    report not read (a shard or the overlay missing, an overlay that does not fit) is said and its fields left out -
    unknown, as before 0.22.1; the engine refuses such a model on its own */
-void api_models_read(Api *a, const char *model, const char *overlay)
+void api_models_read(Api *a, const char *model, const char *engram, const char *overlay)
 {
   char err[OSMOS_ERR] = "";
-  Gguf *m = gguf_create(model, err), *o = m && overlay[0] ? gguf_create(overlay, err) : NULL;
-  a->has_quant = m && (!overlay[0] || o) && quant_report(m, o, &a->quant, err);
-  gguf_destroy(o), gguf_destroy(m);
+  Gguf *e = engram[0] ? gguf_create(engram, err) : NULL;
+  Gguf *m = (!engram[0] || e) ? gguf_create(model, err) : NULL;
+  if (!m && e)
+  {
+    /* with an external Engram table, a 2-shard model's table shard (-00002-of-00002) may be absent */
+    char herr[OSMOS_ERR] = "";
+    Gguf *h = gguf_header(model, herr);
+    const GgufKv *sc = h ? gguf_kv(h, "split.count") : NULL;
+    int64_t count = 0;
+    if (h && (!sc || (gguf_int(sc, 0, &count) && count <= 2)))
+      m = h;
+    else
+      gguf_destroy(h);
+  }
+  Gguf *o = m && overlay[0] ? gguf_create(overlay, err) : NULL;
+  a->has_quant = m && (!engram[0] || e) && (!overlay[0] || o) && quant_report_with(m, e, o, &a->quant, err);
+  gguf_destroy(o), gguf_destroy(m), gguf_destroy(e);
   if (!a->has_quant)
     fprintf(stderr, "osmos-api: no quantization report (GET /v1/models leaves it out): %s\n", err);
 }

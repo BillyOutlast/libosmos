@@ -47,6 +47,7 @@ const Dialect *dialect_of(const char *arch, const char *tmpl);
 /* request_ds.c, request_qwen.c: a request's messages, tools and effort as the family's template takes them */
 bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_lfm3(const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_hy4(const Json *body, Request *r, char err[OSMOS_ERR]);

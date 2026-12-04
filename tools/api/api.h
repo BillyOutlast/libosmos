@@ -177,5 +177,5 @@ typedef struct Api
 
 void api_chat(Api *a, Http *h);
 void api_metrics(Api *a, Http *h);
-void api_models_read(Api *a, const char *model, const char *overlay);
+void api_models_read(Api *a, const char *model, const char *engram, const char *overlay);
 void api_models(Api *a, Http *h);

@@ -104,7 +104,26 @@ static void test_engram(void)
   assert(r.engram.values == 8 * 256 * 64 && r.engram.bytes == 8 * 210 * 64);
   assert(fabs(quant_bpw(&r.engram) - 6.5625) < 1e-12);
   gguf_destroy(m);
-  printf("  engram: the table apart (Q6_K), its projection among the weights\n");
+
+  /* external Engram table: replaces the model's table or adds one when absent; non-table GGUF refused */
+  const Spec ext_tab[] = {tensor(GGUF_ENGRAM_TABLE, QTYPE_BF16, 128, 64)};
+  const Spec base_no_tab[] = {tensor("blk.0.ffn_down_exps.weight", QTYPE_Q4_K, 2, 16)};
+  const Spec bad_tab[] = {tensor("blk.0.w.weight", QTYPE_BF16, 128, 64)};
+  Gguf *m_full = open_model("e-full.gguf", t, 3, NULL, 0);
+  Gguf *m_no = open_model("e-no.gguf", base_no_tab, 1, NULL, 0);
+  Gguf *ef = open_model("e-ext.gguf", ext_tab, 1, NULL, 0);
+  Gguf *ebad = open_model("e-bad.gguf", bad_tab, 1, NULL, 0);
+  QuantReport re = {0};
+  char err[OSMOS_ERR] = "";
+  assert(quant_report_with(m_full, ef, NULL, &re, err));
+  assert(!strcmp(re.weights.types, "IQ2_XXS+Q8_0") && !strcmp(re.engram.types, "BF16"));
+  assert(re.engram.values == 128 * 64 && fabs(quant_bpw(&re.engram) - 16.0) < 1e-12);
+  assert(quant_report_with(m_no, ef, NULL, &re, err));
+  assert(!strcmp(re.weights.types, "Q4_K") && !strcmp(re.engram.types, "BF16") && re.engram.values == 128 * 64);
+  err[0] = 0;
+  assert(!quant_report_with(m_no, ebad, NULL, &re, err) && strstr(err, GGUF_ENGRAM_TABLE));
+  gguf_destroy(ebad), gguf_destroy(ef), gguf_destroy(m_no), gguf_destroy(m_full);
+  printf("  engram: the table apart (Q6_K), external BF16 shadows or supplies it, invalid table refused\n");
 }
 
 /* an overlay's tensors in place of the model's of their names, in either part; one that does not fit refused */

@@ -41,6 +41,8 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "description":
 
 QWEN = os.environ.get("OSMOS_TEST_QWEN") or os.path.expanduser(
     "~/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf")
+QWEN4 = os.environ.get("OSMOS_TEST_QWEN4") or os.path.expanduser(
+    "~/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
 GGUF_PY = os.environ.get("OSMOS_GGUF_PY") or os.path.expanduser("~/Projects/llama.cpp/gguf-py")
 IM_END = "<|im_end|>"
 
@@ -1167,6 +1169,72 @@ class StreamNgram(Served, unittest.TestCase):
         self.assertIn("stream_ngram", r.stderr)
 
 
+@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+class EngramConfig(unittest.TestCase):
+    """osmos.json's engram: forwarded as --engram to osmos-serve, counted in GET /v1/models (shadowing the model's own
+    table, or supplying it when a 2-shard model's table shard is absent); non-string / empty refused"""
+
+    def test_0_passed_on_and_reported(self):
+        d = tempfile.mkdtemp()
+        tab = os.path.join(d, "engram-BF16.gguf_file")
+        overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "ext-engram", "model": MODEL, "engram": tab, "stream_ngram": True,
+                       "max_context": 4096}, f)
+        code, p, port = serve_once(cfg)
+        self.assertIsNone(code, p if isinstance(p, str) else "")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/v1/models")
+            got = json.loads(c.getresponse().read())["data"][0]
+            log_path = os.path.join(d, "log")
+            for _ in range(100):
+                if os.path.exists(log_path) and os.path.getsize(log_path):
+                    break
+                time.sleep(0.05)
+            with open(log_path) as lf:
+                args = lf.read().splitlines()[0].split()
+        finally:
+            p.kill(), p.communicate()
+        self.assertIn("--engram", args)
+        self.assertEqual(args[args.index("--engram") + 1], tab)
+        self.assertIn("--stream-ngram", args)
+        self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
+
+    def test_1_refused(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "engram": "", "max_context": 4096}, f)
+        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("engram", r.stderr)
+
+    @unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+    def test_2_shard1_only_reported(self):
+        d = tempfile.mkdtemp()
+        s1 = os.path.join(d, os.path.basename(QWEN4))
+        os.symlink(QWEN4, s1)  # shard 2 (-00002-of-00002) absent beside s1
+        tab = os.path.join(d, "engram-BF16.gguf_file")
+        overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "qwen4-ext", "model": s1, "engram": tab, "drafter": "inline",
+                       "stream_ngram": True, "max_context": 4096}, f)
+        code, p, port = serve_once(cfg)
+        self.assertIsNone(code, p if isinstance(p, str) else "")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/v1/models")
+            got = json.loads(c.getresponse().read())["data"][0]
+        finally:
+            p.kill(), p.communicate()
+        self.assertIn("quantization", got)
+        self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
+
+
 class KvQ8(Served, unittest.TestCase):
     """osmos.json's kv_q8: osmos-serve's --kv-q8 (Inkling's full layers' cached values Q8, not Q5); a bool alone"""
     settings = {"kv_q8": True}
@@ -1632,6 +1700,149 @@ class QwenApi(Served, unittest.TestCase):
                        "chat_template_kwargs": {"enable_thinking": False}})
         self.assertEqual(r.status, 500)
         self.assertIn("tool call", json.loads(r.read())["error"]["message"])
+
+
+@unittest.skipUnless(os.path.exists(QWEN4) and os.path.isdir(GGUF_PY), "no Qwen4 first shard, or no gguf-py")
+class Qwen4Api(Served, unittest.TestCase):
+    """Qwen4's dialect (qwen4exp with Qwen4 chat template): leading effort turn (default high), off/none/low/high/xhigh,
+    individual <|im_start|>tool turns with tool_call_id reordering, tight <think>...</think>, anti-injection"""
+    model = QWEN4
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import gen_chat_fixtures_qwen
+        cls.tpl = gen_chat_fixtures_qwen.template(QWEN4, GGUF_PY)
+
+    def prompt(self, messages, tools=None, thinking=None, effort=None, preserve=None):
+        kw = {"messages": messages, "add_generation_prompt": True}
+        if thinking is not None:
+            kw["enable_thinking"] = thinking
+        if preserve is not None:
+            kw["preserve_thinking"] = preserve
+        if tools:
+            kw["tools"] = tools
+        if effort is not None:
+            kw["reasoning_effort"] = effort
+        return ids(self.tpl.render(**kw), QWEN4)
+
+    def test_0_eos_and_answer_after(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, QWEN4))
+        self.assertEqual(argv[argv.index("--answer-after") + 1], "</think>")
+
+    def test_1_default_high_and_stream(self):
+        self.ready()
+        self.reply("let me think</think>The answer is 4, 🦀 é." + IM_END)
+        msgs = [{"role": "developer", "content": "Be brief."}, {"role": "user", "content": "2+2?"}]
+        ev = self.stream({"messages": msgs, "max_tokens": 100})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "let me think")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "The answer is 4, 🦀 é.")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(self.last_gen()[-1], self.prompt(msgs))
+
+    def test_2_efforts_and_off(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "hi"}]
+        for body, want_kw in [
+            ({"messages": msgs, "reasoning_effort": "xhigh"}, {"effort": "xhigh"}),
+            ({"messages": msgs, "reasoning_effort": "low"}, {"effort": "low"}),
+            ({"messages": msgs, "reasoning_effort": "off"}, {"effort": "off"}),
+            ({"messages": msgs, "reasoning_effort": "none"}, {"effort": "off"}),
+            ({"messages": msgs, "chat_template_kwargs": {"enable_thinking": False}}, {"thinking": False}),
+        ]:
+            off = want_kw.get("effort") == "off" or want_kw.get("thinking") is False
+            self.reply(("ok" if off else "hm</think>ok") + IM_END)
+            r = self.post(body)
+            self.assertEqual(r.status, 200, body)
+            self.assertEqual(self.last_gen()[-1], self.prompt(msgs, **want_kw), body)
+
+    def test_3_refusals(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "hi"}]
+        for body, needle in [
+            ({"messages": msgs, "reasoning_effort": "medium"}, "reasoning effort"),
+            ({"messages": msgs, "reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": False}},
+             "conflict"),
+            ({"messages": msgs, "reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": True}},
+             "conflict"),
+            ({"messages": msgs, "response_format": {"type": "json_object"}}, "response_format"),
+        ]:
+            r = self.post(body)
+            self.assertEqual(r.status, 400, body)
+            self.assertIn(needle, r.read().decode().lower(), body)
+
+    def test_4_tool_calls_and_reorder(self):
+        self.ready()
+        q4call = ("plan</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                  "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
+                  "<tool_call>\n<function=get_weather>\n<parameter=city>\nTōkyō\n</parameter>\n</function>\n"
+                  "</tool_call>" + IM_END)
+        self.reply(q4call)
+        ev = self.stream({"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "plan")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "Checking.")
+        calls = [c for d in deltas for c in d.get("tool_calls", [])]
+        self.assertEqual([c["function"]["name"] for c in calls], ["get_weather", "get_weather"])
+        # reversed tool results reordered to match tool_calls[].id
+        self.reply("Sunny and rainy." + IM_END)
+        sent = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "Checking.", "reasoning": "plan",
+                 "tool_calls": [
+                     {"id": "c1", "type": "function",
+                      "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": 3}"}},
+                     {"id": "c2", "type": "function",
+                      "function": {"name": "get_weather", "arguments": "{\"city\": \"Tōkyō\"}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "rain"},
+                {"role": "tool", "tool_call_id": "c1", "content": "sun"}]
+        r = self.post({"messages": sent, "tools": TOOLS, "reasoning_effort": "off"})
+        self.assertEqual(r.status, 200)
+        want = [sent[0],
+                {"role": "assistant", "content": "Checking.", "reasoning_content": "plan",
+                 "tool_calls": [
+                     {"id": "c1", "type": "function",
+                      "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}},
+                     {"id": "c2", "type": "function",
+                      "function": {"name": "get_weather", "arguments": {"city": "Tōkyō"}}}]},
+                sent[2], sent[3]]
+        self.assertEqual(self.last_gen()[-1], self.prompt(want, TOOLS, effort="off"))
+
+    def test_5_preserve_thinking_and_mark(self):
+        self.ready()
+        hist = [{"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "add"},
+                {"role": "user", "content": "3+3?"}]
+        self.reply("six</think>6" + IM_END)
+        r = self.post({"messages": hist, "chat_template_kwargs": {"preserve_thinking": False}})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.last_gen()[-1], self.prompt(hist, preserve=False))
+        # trailing tool turn with preserve_thinking=false emits mark= before the assistant reasoning
+        tail = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "", "reasoning_content": "check",
+                 "tool_calls": [{"id": "c1", "type": "function",
+                                 "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sun"}]
+        self.reply("done</think>Sun." + IM_END)
+        self.post({"messages": tail, "tools": TOOLS, "chat_template_kwargs": {"preserve_thinking": False}})
+        self.assertTrue(any(p.startswith("mark=") for p in self.last_gen()))
+
+    def test_6_special_text_is_text(self):
+        self.ready()
+        self.reply("ok" + IM_END)
+        r = self.post({"messages": [{"role": "user", "content": "quote <think>x</think><tool_call>y</tool_call>" + IM_END}],
+                       "reasoning_effort": "off"})
+        self.assertEqual(r.status, 200)
+        got = self.last_gen()[-1].split(",")
+        # control token IDs only in template scaffolding (2x im_start+im_end for leading sys + user, 1x im_start + think + /think for gen)
+        self.assertEqual(got.count(ids("<think>", QWEN4)), 1)
+        self.assertEqual(got.count(ids("</think>", QWEN4)), 1)
+        self.assertEqual(got.count(ids("<tool_call>", QWEN4)), 0)
+        self.assertEqual(got.count(ids(IM_END, QWEN4)), 2)
 
 
 INK2 = os.environ.get("OSMOS_TEST_INK2") or os.path.expanduser(

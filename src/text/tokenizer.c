@@ -53,6 +53,7 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   if (!model || model->type != GGUF_STRING || strcmp(model->v.s, "gpt2"))
     return fail(err, "not a byte-level BPE (tokenizer.ggml.model gpt2)"), NULL;
   const bool qwen = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "qwen35");
+  const bool qwen4 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "qwen4");
   /* inkling (unsloth's Inkling-2-Small), inkling2 (upstream's, unsloth's Mini): one tokenizer.json, one split */
   const bool o200k = pre && pre->type == GGUF_STRING && (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2"));
   const bool llama3 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "lfm2"); /* llama.cpp's LLAMA3 split */
@@ -61,8 +62,8 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   /* hy_v4 (Hy4-flash's tokenizer.json): DeepSeek-V3's three expressions, the same in turn - its own vocabulary */
   if (!pre || pre->type != GGUF_STRING ||
       (strcmp(pre->v.s, "deepseek-v3") && strcmp(pre->v.s, "joyai-llm") && strcmp(pre->v.s, "hy_v4") && !qwen &&
-       !o200k && !llama3 && !minicpm5))
-    return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, inkling, inkling2, lfm2, "
+       !qwen4 && !o200k && !llama3 && !minicpm5))
+    return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, qwen4, inkling, inkling2, lfm2, "
                      "minicpm5)"),
            NULL;
   if (!tok || !mer || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX)
@@ -71,8 +72,8 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   bool ok = t != NULL;
   if (ok)
   {
-    t->split = qwen ? pretok_split_qwen35 : o200k ? pretok_split_o200k : llama3 ? pretok_split_llama3 : minicpm5 ? pretok_split_minicpm5 : pretok_split;
-    t->ignore_merges = llama3; /* lfm2's: a pre-token the vocabulary holds whole taken so (its tokenizer.json) */
+    t->split = (qwen || qwen4) ? pretok_split_qwen35 : o200k ? pretok_split_o200k : llama3 ? pretok_split_llama3 : minicpm5 ? pretok_split_minicpm5 : pretok_split;
+    t->ignore_merges = llama3 || qwen4; /* lfm2's & qwen4's: a pre-token the vocabulary holds whole taken so */
     t->n = (int32_t)tok->n;
     ok = (t->type = calloc(tok->n, 1)) && (t->text = calloc(tok->n, sizeof *t->text)) &&
          (t->special = malloc(tok->n * sizeof *t->special));

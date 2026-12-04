@@ -7,6 +7,7 @@
 #include "osmos/text/chat_lfm3.h"
 #include "osmos/text/chat_mc5.h"
 #include "osmos/text/chat_qwen.h"
+#include "osmos/text/chat_qwen4.h"
 
 /* each family's chat: DeepSeek's encoding (osmos/text/chat.h), Qwen's template (osmos/text/chat_qwen.h), Inkling's
    (osmos/text/chat_ink2.h) */
@@ -25,6 +26,12 @@ static bool qwen_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
   return qchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode,
                            r->level[0] ? r->level : NULL, r->preserve, out, err);
+}
+
+static bool qwen4_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  return q4chat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode,
+                            r->level[0] ? r->level : NULL, r->preserve, out, err);
 }
 
 static bool qwen_parse(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -149,10 +156,6 @@ static const Dialect kDialects[] = {
      ds_drops, CHAT_THINK_END, NULL, NULL, NULL},
     {"qwen4exp", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
      qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
-    /* Qwen3.5 / 3.8's dense models (vibes27b): Qwen-Next's turn - their template the same but for several system
-       messages (the first one alone, not merged) and "high" effort (not raised to "xhigh") */
-    {"qwen35", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
     /* LFM3's (osmos1.7b): ChatML with <think>, Qwen3.5's calls - its template drops reasoning before the last user
        message unless preserve_thinking (the request's, off unless true: the template's default) */
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
@@ -168,10 +171,16 @@ static const Dialect kDialects[] = {
      ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose},
 };
 
+static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,
+                                      request_qwen4, qwen4_render, qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL,
+                                      NULL};
+
 const Dialect *dialect_of(const char *arch, const char *tmpl)
 {
   if (arch && !strcmp(arch, "hy_v4_flash"))
     return hy4_of(tmpl);
+  if (arch && !strcmp(arch, "qwen4exp") && tmpl && strstr(tmpl, "<|im_start|>tool"))
+    return &kQwen4Dialect;
   for (size_t i = 0; arch && i < sizeof kDialects / sizeof *kDialects; i++)
     if (!strcmp(arch, kDialects[i].arch))
     {
