@@ -327,9 +327,12 @@ const char* heads_bad(const AttnCoreDesc& d) {
 }
 
 // MiniCPM5 decode/verify (HD == 128, G == 16, Q8_0, dense causal, non-read): fixed chunks across single & batched runs
+// (the kernel's own: Q8_0 rows, the sigmoid gate, no term or sink - heads_bad's too today, here whatever it allows)
 bool is_dec16_desc(const AttnCoreDesc& d) {
-  return d.dk == Q4X_QK_HEAD_NARROW && d.kv_heads && d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile && !d.apart &&
-         !d.slots && (!d.window || d.window >= d.max_keys);
+  return d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW && d.kv_heads &&
+         d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile && d.k_rows == ATTN_ROWS_Q8_0 &&
+         d.v_rows == ATTN_ROWS_Q8_0 && d.gate != ATTN_GATE_NONE && d.term == ATTN_TERM_NONE &&
+         d.sink == ATTN_SINK_NONE && !d.apart && !d.slots && (!d.window || d.window >= d.max_keys);
 }
 bool is_dec16_step(const AttnCoreDesc& d, const AttnStep& s) {
   return is_dec16_desc(d) && !s.read && !s.keys.lists && !s.keys.sel;

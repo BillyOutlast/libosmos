@@ -23,7 +23,8 @@
 typedef struct Mc5DfCtx
 {
   Mc5Forward *f;
-  bool ovf_hit;
+  bool mm;      /* the matrices on the matrix cores (f16 activations, f->df_overflow) where mm takes them, else the matvec */
+  bool ovf_hit; /* a draft's f16 past its range (its drafts none) */
 } Mc5DfCtx;
 
 static const void *ddev(const Mc5Forward *f, const GgufTensor *t) { return f->df_dev[t - f->df->model->tensors]; }
@@ -36,9 +37,9 @@ static uint32_t h_type(void *c, const GgufTensor *t)
   return f->df_type[t - f->df->model->tensors];
 }
 
-static bool df_mm_takes(uint32_t type, uint32_t rows, uint32_t cols)
+static bool df_mm_takes(const void *c, uint32_t type, uint32_t rows, uint32_t cols)
 {
-  return (type == QTYPE_BF16 || mm_known(type)) && mm_fits(type, rows, cols);
+  return ((const Mc5DfCtx *)c)->mm && (type == QTYPE_BF16 || mm_known(type)) && mm_fits(type, rows, cols);
 }
 
 static bool h_mat(void *c, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
@@ -47,7 +48,7 @@ static bool h_mat(void *c, const GgufTensor *t, uint32_t rows, uint32_t cols, co
   Mc5Forward *f = ((Mc5DfCtx *)c)->f;
   const uint32_t type = h_type(c, t);
   const void *w = ddev(f, t);
-  if (df_mm_takes(type, rows, cols))
+  if (df_mm_takes(c, type, rows, cols))
     return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->x16, f->df_overflow, false, f->st);
   return mv_strided(type, w, rows, cols, x, xs, n, y, ys, f->st);
 }
@@ -57,7 +58,7 @@ static bool h_mat2(void *c, const GgufTensor *t0, uint32_t rows0, float *y0, uin
 {
   Mc5Forward *f = ((Mc5DfCtx *)c)->f;
   const uint32_t type = h_type(c, t0);
-  if (h_type(c, t1) == type && df_mm_takes(type, rows0, cols) && df_mm_takes(type, rows1, cols))
+  if (h_type(c, t1) == type && df_mm_takes(c, type, rows0, cols) && df_mm_takes(c, type, rows1, cols))
     return mm_tokens(type, ddev(f, t0), rows0, y0, ys0, ddev(f, t1), rows1, y1, ys1, cols, x, xs, n, f->x16,
                      f->df_overflow, false, f->st);
   return h_mat(c, t0, rows0, cols, x, xs, n, y0, ys0) && h_mat(c, t1, rows1, cols, x, xs, n, y1, ys1);
@@ -75,7 +76,7 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
   const GgufTensor *t = f->w->output;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  if (v16 && (!rem || !(V % 8)) && df_mm_takes(t->type, v16, D))
+  if (v16 && (!rem || !(V % 8)) && df_mm_takes(c, t->type, v16, D))
   {
     const uint8_t *w = mc5_dev(f, t);
     if (!mm_tokens(t->type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, false, f->st))
@@ -200,17 +201,25 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
     return osmos_fail(err, "positions not of the sequence's last step, or past its position");
   const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd, n = (uint32_t)(to - from);
   const float *taps = f->taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
-  Mc5DfCtx ctx = {f, false};
+  /* a prompt's rows (past MV_MAX_TOKENS) on the matrix cores, their f16 checked here (past its range: the rows again on
+     the matvec, F32); a round's few on the matvec, nothing to check (no context row past f16 unchecked in the rings) */
+  Mc5DfCtx ctx = {f, n > MV_MAX_TOKENS, false};
   const DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
-  if (n > MV_MAX_TOKENS)
+  if (ctx.mm)
   {
     if (!overflow_read(&f->df_ovf, f->st) || !gpu_stream_wait(f->d.wait_ev, f->st, false))
       return osmos_fail(err, "a GPU call failed (the drafter's context)");
     if (*f->df_pin_overflow)
-      return overflow_reset(&f->df_ovf, NULL), osmos_fail(err, "the drafter's context past f16's range");
+    {
+      ctx.mm = false;
+      if (!overflow_reset(&f->df_ovf, err))
+        return false;
+      if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
+        return osmos_fail(err, "a GPU call failed (the drafter's context)");
+    }
   }
   df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
   return true;
@@ -246,7 +255,7 @@ int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float co
     return n;
   if (!overflow_settle(&f->df_ovf, err))
     return -1;
-  Mc5DfCtx ctx = {f, false};
+  Mc5DfCtx ctx = {f, true, false};
   const DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   const int k = df_draft(&h, f->df, &f->d, &r, y, s->pos, ctx_from, (uint32_t)n, conf_min, cum_min, drafts, conf, err);
@@ -282,7 +291,7 @@ bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uin
   int32_t dr[MC5_DRAFT_LANES][Q4X_DFLASH_BLOCK_MAX];
   float cf[MC5_DRAFT_LANES][Q4X_DFLASH_BLOCK_MAX];
   int cn[MC5_DRAFT_LANES];
-  Mc5DfCtx ctx = {f, false};
+  Mc5DfCtx ctx = {f, true, false};
   const DfHost h = host(&ctx);
   if (!df_draft_lanes(&h, f->df, &f->d, r, k, ly, pos0, from, ln, conf_min, cum_min, &dr[0][0], &cf[0][0],
                       Q4X_DFLASH_BLOCK_MAX, cn, err))
