@@ -48,7 +48,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | **Top 1M-context coding & math** | `hy4-flash` (Hy4-flash 220B) | 157 GB · 1M | `python3 tools/install/osmos_install.py hy4-flash --serve` |
 | **Biggest brain (768B)** | `osmos-evo-1017` (DeepSeek-V4.1) | 350 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1017 --serve` |
 | **Snappy everyday / 8-agent beast** | `inkling-2-mini` (Inkling-2 26B) | 20 GB · 1M | `python3 tools/install/osmos_install.py inkling-2-mini --serve` |
-| **Fastest compact agentic MoE** | `minicpm5` (MiniCPM5-15B-A2.5B) | 17 GB · 512K | `python3 tools/install/osmos_install.py minicpm5 --serve` |
+| **Compact agentic MoE, 512K** | `minicpm5` (MiniCPM5-15B-A2.5B) | 17 GB · 512K | `python3 tools/install/osmos_install.py minicpm5 --serve` |
 | **Ultra-fast tiny helper** | `osmos1.7b` (LFM3-1.7B) | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
@@ -65,7 +65,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | `inkling-2-mini` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | Inkling-2-Mini as released: fast prompts, 1M context, huge headroom |
 | `inkling-2-mini-liberated` | 19.6 GB (all resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`), native NVFP4 / MXFP8 weights, 1M context |
 | `inkling-2-mini-liberated-s` | 12.15 GB (14.1 GiB resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`) `Q2_0-hybrid`: faster & leaner |
-| `minicpm5` | 16.0 GB (Q8\_0, all resident) + 0.86 GB DSpark | 512K | OpenBMB MiniCPM5-15B-A2.5B (`Q8_0` + DSpark): blazing multi-stream agent model |
+| `minicpm5` | 16.0 GB (Q8\_0, all resident) + 0.86 GB DSpark | 512K | OpenBMB MiniCPM5-15B-A2.5B (`Q8_0` + DSpark): a fast multi-stream agent model |
 | `osmos1.7b` | 1.85 GB + 0.8 MB LSA maps | 256K | small fast agent model (LFM3-1.7B, sparse long context) |
 
 Useful installer flags:
@@ -303,7 +303,7 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 - **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all seven model families (`ink2`, `q4x`, `lfm3`, `q35`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
 - **Shared expert cache (the membrane):** dense weights stay in GPU memory while routed experts share one LRU cache auto-sized to available RAM (leaving 8 GiB free via `--fill`). Calibration preloads hot experts; misses stream via `O_DIRECT` into registered host memory scheduled by [libevt](https://github.com/mrsirg97-rgb/libevt), with separate prompt read pools so prefills never evict decode's hot experts.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
-- **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, and DS4 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
+- **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, DS4, and MiniCPM5 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).
 
 See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverted experiment, and [CHANGELOG.md](CHANGELOG.md) for release notes.
