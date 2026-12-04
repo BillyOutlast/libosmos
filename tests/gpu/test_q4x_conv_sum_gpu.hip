@@ -126,6 +126,54 @@ static void moe_sum(uint32_t n, uint32_t k, uint32_t dim, size_t pad) {
   CHECK(hipFree(dwh) == hipSuccess && hipFree(oa) == hipSuccess && hipFree(ob) == hipSuccess);
 }
 
+// verify q4x_conv & q4x_conv_runs ring history slots (h = 3, wrap-around, n < h, n > slots) bit-exact vs host
+static void conv_ring(uint32_t ch) {
+  constexpr uint32_t kTaps = 4, kHist = kTaps - 1, kSlots = 10;
+  std::vector<float> w((size_t) ch * kTaps);
+  for (float& v : w) v = uniform();
+  float* dw = dev(w);
+  for (uint32_t cur : {0u, 7u, 9u})
+    for (uint32_t n : {1u, 2u, 3u, 5u, 17u}) {
+      std::vector<float> x((size_t) n * ch), ring((size_t) kSlots * kHist * ch);
+      for (float& v : x) v = 4.0f * uniform();
+      for (float& v : ring) v = 4.0f * uniform();
+      std::vector<float> want = ring;
+      const uint32_t keep = n < kSlots ? n : kSlots;
+      const size_t slot = (size_t) kHist * ch;
+      std::vector<float> old(ring.begin() + (size_t) cur * slot, ring.begin() + (size_t) (cur + 1) * slot);
+      for (uint32_t t = n - keep; t < n; t++)
+        for (uint32_t k = 0; k < kHist; k++) {
+          const uint32_t at = t + 1 + k;
+          const uint32_t dst = (cur + 1 + t) % kSlots;
+          for (uint32_t c = 0; c < ch; c++)
+            want[dst * slot + (size_t) k * ch + c] = at < kHist ? old[(size_t) at * ch + c] : x[(size_t) (at - kHist) * ch + c];
+        }
+      // single run (q4x_conv) and multi-run batch (q4x_conv_runs, 2 runs)
+      float *dx = dev(x), *dr0 = dev(ring), *dr1 = dev(ring), *dy0 = nullptr, *dy1 = nullptr;
+      CHECK(hipMalloc(&dy0, x.size() * 4) == hipSuccess && hipMalloc(&dy1, x.size() * 4) == hipSuccess);
+      CHECK(q4x_conv(dx, n, ch, kTaps, 1, dw, dr0, kSlots, cur, dy0, nullptr));
+      Q4xConvRun runs[2] = {{dx, dr1, dy1, n, cur}, {dx, dr1, dy1, n, cur}};
+      // test two independent rings in one batched launch
+      float *dr2 = dev(ring), *dy2 = nullptr;
+      CHECK(hipMalloc(&dy2, x.size() * 4) == hipSuccess);
+      runs[1].ring = dr2, runs[1].y = dy2;
+      CHECK(q4x_conv_runs(runs, 2, ch, kTaps, 1, dw, kSlots, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> got0(ring.size()), got1(ring.size()), got2(ring.size());
+      CHECK(hipMemcpy(got0.data(), dr0, ring.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(got1.data(), dr1, ring.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(got2.data(), dr2, ring.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::memcmp(got0.data(), want.data(), want.size() * 4) == 0);
+      CHECK(std::memcmp(got1.data(), want.data(), want.size() * 4) == 0);
+      CHECK(std::memcmp(got2.data(), want.data(), want.size() * 4) == 0);
+      CHECK(differ(dy0, dy1, x.size()) == 0 && differ(dy0, dy2, x.size()) == 0);
+      CHECK(hipFree(dx) == hipSuccess && hipFree(dr0) == hipSuccess && hipFree(dr1) == hipSuccess &&
+            hipFree(dr2) == hipSuccess && hipFree(dy0) == hipSuccess && hipFree(dy1) == hipSuccess &&
+            hipFree(dy2) == hipSuccess);
+    }
+  CHECK(hipFree(dw) == hipSuccess);
+  std::printf("  conv_ring: 4 taps, slots=10, cur={0,7,9}, n={1,2,3,5,17} single & batched: bit-exact\n");
+}
+
 int main() {
   std::printf("[test_q4x_conv_sum_gpu] start\n");
   int ndev = 0;
@@ -135,6 +183,7 @@ int main() {
   }
   for (uint32_t n : {1u, 3u, 8u, 37u, 2048u}) conv(n, 10240);  // Qwen3.8's DeltaNet channels
   conv(5, 300);                                                // channels past a block's, not 256s
+  conv_ring(300);
   for (uint32_t n : {1u, 7u, 512u}) moe_sum(n, 10, 2560, 0);  // Qwen3.8's experts
   moe_sum(9, 3, 2560, 1);                                      // a misaligned row: the fallback
   moe_sum(9, 3, 2562, 0);                                      // a width not a multiple of 4: the fallback

@@ -174,13 +174,14 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
   const bool ready = n <= MM_MAX_TOKENS;
   if (!q4x_inj_wait(f)) /* the last inject done: b.inj read here, b.xn written */
     return false;
-  /* a prompt's step: the norm and its inject one launch (q4x_hc_norm_inject: xn not read back, mv's bits) where the
-     inject is F32. a small step keeps the two, the inject beside on s2 (fused, a block a token would be the one
+  /* a prompt's step: the norm and its inject one launch (q4x_hc_norm_inject_t: xn not read back, mv's bits) where the
+     inject is F32 or Q8_0. a small step keeps the two, the inject beside on s2 (fused, a block a token would be the one
      block: slower) */
   const uint64_t inj_row0 = inject && inject == down ? r : 0; /* fused hc_*_down_inject: [down (r); inject (hc)] */
-  if (n > MM_TILE && inject && TY(inject) == QTYPE_F32 && inject->dims[0] == hd && inject->dims[1] >= inj_row0 + hc &&
-      q4x_hc_norm_inject(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
-                         q4x_side(f, n, hd, &sd), (const float *)dev_at(f, inject, inj_row0), b->inj, combine, NULL))
+  if (n > MM_TILE && inject && (TY(inject) == QTYPE_F32 || TY(inject) == QTYPE_Q8_0) && inject->dims[0] == hd &&
+      inject->dims[1] >= inj_row0 + hc &&
+      q4x_hc_norm_inject_t(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
+                           q4x_side(f, n, hd, &sd), TY(inject), dev_at(f, inject, inj_row0), b->inj, combine, NULL))
     return down_up(f, down, up, n, hc, D, r, ready);
   return (combine ? q4x_hc_combine_norm(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps,
                                         b->xn, q4x_side(f, n, hd, &sd), NULL)
