@@ -30,6 +30,9 @@ typedef struct DfBuf
   /* lanes (df_draft_lanes: block buffers sized for g.block rows in all - lanes x the drafter's block): a row's
      position (each lane's from its anchor) and each lane's anchor, on the device and pinned */
   int32_t *lpos, *pin_lpos, *yl, *pin_yl;
+  int32_t *spos, *pin_spos; /* batched seed positions (seed_cap entries) */
+  uint32_t seed_cap;
+  uint64_t mlog_floats; /* d->mlog capacity in floats (B * V) */
   float *pin_c1, *pin_c2, *pin_bias;
   void *top_part;           /* q4x_top_fast's scratch */
   int32_t *idx, *path, *top_id;
@@ -40,6 +43,7 @@ typedef struct DfBuf
   float *attn_scratch; /* split-K scratch for DSpark's GQA-16 attention, or NULL (DFlash2 uses LDS) */
   AttnCore *attn;      /* the layers' attention (the core's draft block: the rings' ring rows, the window) */
   void *wait_ev;       /* spin-wait event for low-latency draft completion (osmos/run/gpu.h) */
+  void *seed_ev;       /* completion event for pin_spos -> spos copy (df_seed_lanes) */
 } DfBuf;
 
 /* a target's calls the drafter's math goes through - each on its own stream, its own matrices' path */
@@ -74,6 +78,8 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
 void df_buffers_free(DfBuf *d);
 bool df_seed(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, const float *taps, int32_t from,
              uint32_t n);
+bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes,
+                   const float *taps, const int32_t *from, const uint32_t *n);
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err);
 /* DSpark's draft for `lanes` sequences in one pass (each lane its rings r[i], anchor y[i] at pos0[i], context from

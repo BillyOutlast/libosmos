@@ -255,6 +255,21 @@ bool q4x_df_rope_from(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride,
 bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, const float *base, const float *dyn,
                  uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);
+#define Q4X_DF_RING_RUNS 16 /* max lanes per q4x_df_ring_runs launch (chunked past it) */
+typedef struct Q4xDfRingRun
+{
+  float *rk, *rv;
+  uint32_t ring_rows, t0, n;
+  int32_t pos0;
+} Q4xDfRingRun;
+bool q4x_df_ring_runs(const Q4xDfRingRun *runs, uint32_t n_runs, const float *k, const float *v, uint32_t row,
+                      void *stream);
+#define Q4X_DF_MARKOV_MAX_COLS 128
+#define Q4X_DF_MARKOV_MAX_TOK 8
+uint64_t q4x_df_markov_scratch(uint32_t n_tok);
+bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);
+bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const float *logits, uint32_t logits_stride,
+                        uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
 bool q4x_df_topk(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx, void *stream);
 bool q4x_df_select(const float *val, const int32_t *idx, uint32_t rows, uint32_t k, const float *hp, uint32_t rank,
                    const void *pred, const void *succ, uint32_t vocab, int32_t anchor, float post_softcap,
@@ -292,9 +307,16 @@ q4x_df_conv
   each base's term then dyn's (z += base x; z += dyn x: its reference's order). base [2][dim]; dyn a token's 2 groups
   of dim / group weights (prepare's or finish's half of its kernel projection: dyn points at it).
 
-q4x_df_ring
+q4x_df_ring, q4x_df_ring_runs
   n rows of x (row floats each) into a sequence's ring of ring_rows: x's row t at ring row (pos0 + t) % ring_rows;
-  more rows than the ring: only the newest ring_rows written (each slot once).
+  more rows than the ring: only the newest ring_rows written (each slot once). q4x_df_ring_runs writes both k and v
+  rings for n_runs sequences in one launch (chunked by Q4X_DF_RING_RUNS).
+
+q4x_df_markov_pick
+  fused DSpark Markov step for n_tok (1 .. Q4X_DF_MARKOV_MAX_TOK) lanes: out[t] = argmax_r (logits[t * logits_stride + r]
+  + dot(w[r], x[t])) for Q8_0 or BF16 w (rows x cols, cols % 32 == 0, cols <= Q4X_DF_MARKOV_MAX_COLS), matching
+  mv_strided + ops_add_strided + ops_argmax bit for bit (lowest index on ties, -1 on any NaN) without writing mlog or
+  logits. scratch needs at least q4x_df_markov_scratch(n_tok) bytes.
 
 q4x_df_attn
   moved into the attention core (osmos/gpu/attn_core.h's ATTN_BLOCK_DRAFT: kernels/attn_core_draft.h, its bits) - a

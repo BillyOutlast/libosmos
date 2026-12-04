@@ -99,39 +99,82 @@ static bool own_rows(Q4xForward *f, Q4xSeq *s, int32_t from)
          zero_ring(s->mixr, Q4X_IX_RING(r), z0, b);
 }
 
-bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t runs,
+                      char err[OSMOS_ERR])
 {
-  if (!f || !s || s->f != f || !f->mtp)
-    return osmos_fail(err, "no forward with an MTP head, or a sequence of another forward");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step (its states part written): load it, or make another");
-  if (s->step_n && s->step_id != f->steps) /* (DFlash's guard: m.hid a later step's rows, another sequence's h
-                                              else read as its own) */
-    return osmos_fail(err, "the head's h another step's: seed right after the sequence's step (a batch of at most 64 "
-                         "sequences)");
-  if (!s->step_n || from < s->step_pos0 || from >= to || to > s->step_pos0 + (int32_t)s->step_n || to > s->pos)
-    return osmos_fail(err, "positions not of the sequence's last step");
+  if (!f || !f->mtp || !s || !from || !to || !runs || runs > Q4X_MAX_RUNS)
+    return osmos_fail(err, "no forward with an MTP head, no sequences or bounds, or past Q4X_MAX_RUNS");
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < runs; i++)
+  {
+    if (!s[i] || s[i]->f != f)
+      return osmos_fail(err, "no sequence, or a sequence of another forward");
+    if (s[i]->broken)
+      return osmos_fail(err, "a sequence after a failed step (its states part written): load it, or make another");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "a sequence twice");
+    if (s[i]->step_n && s[i]->step_id != f->steps)
+      return osmos_fail(err, "the head's h another step's: seed right after the sequence's step (a batch of at most 64 "
+                             "sequences)");
+    if (!s[i]->step_n || from[i] < s[i]->step_pos0 || from[i] >= to[i] ||
+        to[i] > s[i]->step_pos0 + (int32_t)s[i]->step_n || to[i] > s[i]->pos)
+      return osmos_fail(err, "positions not of the sequence's last step");
+    total += (uint64_t)(to[i] - from[i]);
+  }
+  if (total > f->max_tokens)
+  {
+    for (uint32_t i = 0; i < runs; i++)
+      if (!q4x_mtp_seed(f, s[i], from[i], to[i], err))
+        return false;
+    return true;
+  }
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->mtp->layer;
   Q4xMtpBuf *m = &f->m;
-  const uint32_t n = (uint32_t)(to - from);
   const uint64_t hd = (uint64_t)g->hc * g->n_embd;
-  const float *rows = m->hid + (uint64_t)s->step_row0 * hd; /* the step's h, position step_pos0 first */
-  const int32_t at = from - s->step_pos0;
-  bool ok = own_rows(f, s, from) && tokens_in(f, s->step_tok + at, n);
-  if (at > 0)
-    ok = ok && copy(m->hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
-  else
-    ok = ok && first_h(f, s, from, m->hin) && (n == 1 || copy(m->hin + hd, rows, (n - 1) * hd * F));
-  ok = ok && head_in(f, n) && q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, n, false) &&
-       q4x_attention_kv(f, L, &(Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s->mixr, s->kv.d_pages, from, 0, n},
-                        1, n) &&
-       copy(s->pend, rows + (uint64_t)(to - 1 - s->step_pos0) * hd, hd * F);
+  if (!q4x_pin_wait(f))
+    return osmos_fail(err, "a GPU call failed (the MTP head's seeding)");
+  Q4xCache c[Q4X_MAX_RUNS];
+  bool ok = true;
+  uint32_t off = 0;
+  for (uint32_t i = 0; ok && i < runs; i++)
+  {
+    const uint32_t n = (uint32_t)(to[i] - from[i]);
+    const int32_t at = from[i] - s[i]->step_pos0;
+    const float *rows = m->hid + (uint64_t)s[i]->step_row0 * hd;
+    float *hin = m->hin + (uint64_t)off * hd;
+    memcpy(f->b.pin_tok + off, s[i]->step_tok + at, n * sizeof *f->b.pin_tok);
+    ok = own_rows(f, s[i], from[i]);
+    if (ok && at > 0)
+      ok = copy(hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
+    else if (ok)
+      ok = first_h(f, s[i], from[i], hin) && (n == 1 || copy(hin + hd, rows, (n - 1) * hd * F));
+    c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, from[i], off, n};
+    off += n;
+  }
+  ok = ok && hipMemcpyAsync(f->b.tok, f->b.pin_tok, total * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
+       q4x_pin_sent(f) && head_in(f, (uint32_t)total) &&
+       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, (uint32_t)total, false) &&
+       q4x_attention_kv(f, L, c, runs, (uint32_t)total);
+  for (uint32_t i = 0; ok && i < runs; i++)
+  {
+    const float *rows = m->hid + (uint64_t)s[i]->step_row0 * hd;
+    ok = copy(s[i]->pend, rows + (uint64_t)(to[i] - 1 - s[i]->step_pos0) * hd, hd * F);
+  }
   if (!ok) /* its f16 overflow, if any, the next draft's or step's read finds (the flag accumulates) */
     return osmos_fail(err, "a GPU call failed (the MTP head's seeding)");
-  s->pend_pos = to - 1;
-  s->mtp_own = to > s->mtp_own ? to : s->mtp_own;
+  for (uint32_t i = 0; i < runs; i++)
+  {
+    s[i]->pend_pos = to[i] - 1;
+    s[i]->mtp_own = to[i] > s[i]->mtp_own ? to[i] : s[i]->mtp_own;
+  }
   return true;
+}
+
+bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+{
+  return q4x_mtp_seed_all(f, &s, &from, &to, 1, err);
 }
 
 /* a draft step for n sequences, row i sequence s[i]'s at position pos[i] from token tok[i] and m.hin's row i: each

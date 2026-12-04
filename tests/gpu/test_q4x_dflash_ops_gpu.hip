@@ -15,8 +15,10 @@
 #include "../../tools/bench/attn_core_call.h"
 
 extern "C" {
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/model/qtype.h"
 }
 
 #define CHECK(x)                                                                 \
@@ -289,6 +291,114 @@ static void select() {
   hipFree(dpd), hipFree(dsc), hipFree(dv), hipFree(dh), hipFree(di), hipFree(dpath);
 }
 
+static void ring_runs() {
+  const uint32_t row = 512, n_runs = 18;  // crosses Q4X_DF_RING_RUNS (16)
+  std::vector<uint32_t> rcap(n_runs), ns(n_runs);
+  std::vector<int32_t> pos0(n_runs);
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    rcap[i] = 16 + (i % 5) * 8;
+    ns[i] = i == 7 ? rcap[i] + 5 : 1 + (i * 3) % 9;  // run 7 wraps past ring capacity
+    pos0[i] = (int32_t) (i * 19);
+    total += ns[i];
+  }
+  const std::vector<float> k = rand_vec((size_t) total * row), v = rand_vec((size_t) total * row);
+  float *dk = dev_of(k), *dv = dev_of(v);
+  std::vector<float*> rk_ref(n_runs), rv_ref(n_runs), rk_got(n_runs), rv_got(n_runs);
+  std::vector<Q4xDfRingRun> runs(n_runs);
+  uint32_t t0 = 0;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    const std::vector<float> init((size_t) rcap[i] * row, -9.0f);
+    rk_ref[i] = dev_of(init), rv_ref[i] = dev_of(init);
+    rk_got[i] = dev_of(init), rv_got[i] = dev_of(init);
+    CHECK(q4x_df_ring(rk_ref[i], rcap[i], dk + (size_t) t0 * row, ns[i], row, pos0[i], nullptr));
+    CHECK(q4x_df_ring(rv_ref[i], rcap[i], dv + (size_t) t0 * row, ns[i], row, pos0[i], nullptr));
+    runs[i] = {rk_got[i], rv_got[i], rcap[i], t0, ns[i], pos0[i]};
+    t0 += ns[i];
+  }
+  CHECK(q4x_df_ring_runs(runs.data(), n_runs, dk, dv, row, nullptr));
+  for (uint32_t i = 0; i < n_runs; i++) {
+    const std::vector<float> kr = host_of(rk_ref[i], (size_t) rcap[i] * row);
+    const std::vector<float> kg = host_of(rk_got[i], (size_t) rcap[i] * row);
+    const std::vector<float> vr = host_of(rv_ref[i], (size_t) rcap[i] * row);
+    const std::vector<float> vg = host_of(rv_got[i], (size_t) rcap[i] * row);
+    CHECK(std::memcmp(kr.data(), kg.data(), kr.size() * 4) == 0);
+    CHECK(std::memcmp(vr.data(), vg.data(), vr.size() * 4) == 0);
+    hipFree(rk_ref[i]), hipFree(rv_ref[i]), hipFree(rk_got[i]), hipFree(rv_got[i]);
+  }
+  Q4xDfRingRun bad = runs[0];
+  bad.pos0 = -1;
+  CHECK(!q4x_df_ring_runs(&bad, 1, dk, dv, row, nullptr));
+  CHECK(!q4x_df_ring_runs(nullptr, 1, dk, dv, row, nullptr));
+  hipFree(dk), hipFree(dv);
+  std::printf("  ring_runs: %u lanes (incl. wrap & >16 chunk) match q4x_df_ring bit for bit\n", n_runs);
+}
+
+static void markov_pick() {
+  for (uint32_t type : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_BF16}) {
+    for (uint32_t cols : {64u, 128u}) {
+      const uint32_t rows = cols == 128 ? 16384u : 7u;  // both large (>160 blocks) and tiny (<160 blocks)
+      const uint32_t stride = rows * 3 + 17;            // strided logits like B * V
+      const QTypeInfo* qi = qtype_info(type);
+      const uint64_t rb = (uint64_t) (cols / qi->values) * qi->bytes;
+      std::vector<uint8_t> hw((size_t) rows * rb);
+      if (type == QTYPE_Q8_0) {
+        std::vector<float> tmp;
+        for (uint32_t r = 0; r < rows; r++) q8_row(&hw[(size_t) r * rb], cols, tmp);
+      } else {
+        for (uint32_t r = 0; r < rows; r++)
+          for (uint32_t c = 0; c < cols; c++) {
+            const float f = rnd() * 0.25f;
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            const uint16_t bf = (uint16_t) (u >> 16);
+            std::memcpy(&hw[(size_t) r * rb + (size_t) c * 2], &bf, 2);
+          }
+      }
+      uint8_t* dw = dev_of(hw);
+      for (uint32_t nt : {1u, 2u, 4u, 7u, 8u}) {
+        std::vector<float> hx = rand_vec((size_t) nt * cols);
+        std::vector<float> hl = rand_vec((size_t) nt * stride);
+        if (rows >= 100 && nt >= 4) {
+          // tie on lane 1 (two identical rows of w + equal logits -> lower index wins)
+          std::memcpy(&hw[(size_t) 77 * rb], &hw[(size_t) 19 * rb], rb);
+          CHECK(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess);
+          hl[(size_t) 1 * stride + 19] = hl[(size_t) 1 * stride + 77] = 1e6f;
+          // NaN on lane 2 -> -1 for lane 2 only
+          hl[(size_t) 2 * stride + 123] = NAN;
+          // all -INFINITY on lane 3 -> row 0 wins
+          for (uint32_t r = 0; r < rows; r++) hl[(size_t) 3 * stride + r] = -INFINITY;
+        }
+        float *dx = dev_of(hx), *dl_ref = dev_of(hl), *dl_got = dev_of(hl), *dmlog;
+        int32_t *dout_ref, *dout_got;
+        void *scr_ref, *scr_got;
+        CHECK(hipMalloc(&dmlog, (size_t) nt * rows * 4) == hipSuccess &&
+              hipMalloc(&dout_ref, (size_t) nt * 4) == hipSuccess &&
+              hipMalloc(&dout_got, (size_t) nt * 4) == hipSuccess &&
+              hipMalloc(&scr_ref, ops_argmax_scratch(nt)) == hipSuccess &&
+              hipMalloc(&scr_got, q4x_df_markov_scratch(nt)) == hipSuccess);
+        CHECK(q4x_df_markov_takes(type, cols, nt));
+        CHECK(mv_strided(type, dw, rows, cols, dx, cols, nt, dmlog, rows, nullptr) &&
+              ops_add_strided(dl_ref, stride, dmlog, rows, rows, nt, nullptr) &&
+              ops_argmax(dl_ref, rows, nt, stride, dout_ref, scr_ref, nullptr));
+        CHECK(q4x_df_markov_pick(type, dw, dx, dl_got, stride, rows, cols, nt, dout_got, scr_got, nullptr));
+        const std::vector<int32_t> ref = host_of(dout_ref, nt), got = host_of(dout_got, nt);
+        CHECK(std::memcmp(ref.data(), got.data(), (size_t) nt * 4) == 0);
+        if (rows >= 100 && nt >= 4) CHECK(got[1] == 19 && got[2] == -1 && got[3] == 0);
+        hipFree(dx), hipFree(dl_ref), hipFree(dl_got), hipFree(dmlog), hipFree(dout_ref), hipFree(dout_got),
+            hipFree(scr_ref), hipFree(scr_got);
+      }
+      hipFree(dw);
+    }
+  }
+  CHECK(!q4x_df_markov_takes(QTYPE_F32, 128, 1));
+  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 160, 1));
+  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 48, 1));
+  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, 0));
+  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, Q4X_DF_MARKOV_MAX_TOK + 1));
+  std::printf("  markov_pick: Q8_0 & BF16 (cols 64/128, rows 7/16384, nt 1..8, tie/NaN/-inf) match mv+add+argmax bit for bit\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_q4x_dflash_ops_gpu] start\n");
@@ -297,9 +407,11 @@ int main() {
   rope();
   conv();
   ring_attn();
+  ring_runs();
   topk();
   softcap();
   select();
+  markov_pick();
   std::printf("[test_q4x_dflash_ops_gpu] ok\n");
   return 0;
 }

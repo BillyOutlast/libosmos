@@ -240,4 +240,5 @@ const OsmosFamily osmos_ds4 = {
     NULL,
     e_kv_full,
     s_pages,
+    NULL,
 };
