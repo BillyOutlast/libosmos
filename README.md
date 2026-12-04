@@ -45,7 +45,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | --- | --- | --- | --- |
 | **Best overall coding agent** | `osmos-evo-inkling` (Inkling-2-Small) | 158 GB · 512K | `python3 tools/install/osmos_install.py osmos-evo-inkling --serve` |
 | **Fastest big all-resident model** | `qwen38-ud-iq3_xxs` (Qwen3.8 177B) | 87 GB · 512K | `python3 tools/install/osmos_install.py qwen38-ud-iq3_xxs --serve` |
-| **1M-context daily driver (35B MoE)** | `qwen4-35b-a3b` (Qwen4-35B-A3B) | 65 GB (24 GB GPU) · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b --serve` |
+| **1M-context daily driver (35B MoE)** | `qwen4-35b-a3b` (Qwen4-35B-A3B) | 65 GB (41 GB Engram read from SSD) · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b --serve` |
 | **Top 1M-context coding & math** | `hy4-flash` (Hy4-flash 220B) | 157 GB · 1M | `python3 tools/install/osmos_install.py hy4-flash --serve` |
 | **Biggest brain (768B)** | `osmos-evo-1017` (DeepSeek-V4.1) | 350 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1017 --serve` |
 | **Snappy everyday / 8-agent beast** | `inkling-2-mini` (Inkling-2 26B) | 20 GB · 1M | `python3 tools/install/osmos_install.py inkling-2-mini --serve` |
@@ -72,7 +72,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 
 Useful installer flags:
 - `--have <dir>`: reuse local GGUFs you already downloaded (matched by SHA-256).
-- `--abliterated`: overlay huihui-ai's abliteration without modifying stock shards (DeepSeek & Qwen).
+- `--abliterated`: overlay huihui-ai's abliteration without modifying stock shards (DeepSeek & Qwen3.8).
 - `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).
 
@@ -127,7 +127,7 @@ Previously, running `N` agents at 512K–1M reserved `N × max_context` of GPU K
 
 ### 2. Prompt Processing & Decode Speed Across Context Depth (`4K → 1M`)
 
-Single-stream prompt prefill (`0 → D`) and plain decode throughput across context depths on `v0.22.0` (shipped KV format and auto-sized budgets; sparse/hybrid architectures — LSA, DeltaNet+QSA, sparse MLA — stay nearly flat through 128K–1M):
+Single-stream prompt prefill (`0 → D`) and plain decode throughput across context depths on `v0.22.0`–`v0.24.0` (each row's version; shipped KV format and auto-sized budgets; sparse/hybrid architectures — LSA, DeltaNet+QSA, sparse MLA — stay nearly flat through 128K–1M):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/depth_scaling-dark.png">
@@ -221,7 +221,7 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 
 ### 4. Real-World Coding Session Speed (Single Stream)
 
-Replaying a real multi-turn coding session step-by-step through `osmos-api` (`tools/serve/session_bench.py --fast`, shipped defaults, speculative drafting enabled where available — 11/11 replays, 88/88 steps bit-exact, 0 loops):
+Replaying a real multi-turn coding session step-by-step through `osmos-api` (`tools/serve/session_bench.py --fast`, shipped defaults, speculative drafting enabled where available — 13/13 replays, 104/104 steps bit-exact, 0 loops):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/session_speed-dark.png">
@@ -237,6 +237,7 @@ Replaying a real multi-turn coding session step-by-step through `osmos-api` (`to
 | `osmos1.7b` | T=0.1, top\_k=50 | **91.9** tok/s (`92.5` greedy) | **10.5 s** | 6.3 GiB | 8/8 exact (`session-180`) |
 | `inkling-2-mini` | T=1.0, kv\_q8 | **81.1** tok/s (`86.7` greedy) | **29.2 s** | 30.8 GiB | 8/8 exact (`session-180`) |
 | `minicpm5` (`0.23.0`) | T=1.0, 512K Q8\_0 | **66.9** / 58.0 plain tok/s | **15.5 s** | 14.0 GiB | 8/8 `drafted == plain` |
+| `qwen4-35b-a3b` (`0.24.0`) | T=1.0, 1M, streamed BF16 Engram, inline MTP | **63.4** / 44.3 plain tok/s | **19.3 s** | 25.9 GiB | 8/8 `drafted == plain` |
 | `qwen38-ud-iq3_xxs` | greedy, 512K | **66.9** tok/s | **30.2 s** | 53.8 GiB | 8/8 exact (`session-180`) |
 | `osmos-evo-1017` | T=1.0, 1M | **37.0** sampled / **42.8** greedy tok/s | **74.2 / 70.8 s** | 18.1 GiB | 8/8 exact (`session-180`) |
 | `hy4-flash` | greedy, 1M | **35.3** tok/s | **39.8 s** | 27.8 GiB | 8/8 exact (`session-180`) |
@@ -247,7 +248,7 @@ Replaying a real multi-turn coding session step-by-step through `osmos-api` (`to
 
 ### 5. Coding, Math, Tool-Calling & Long-Context Quality
 
-Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine errors and 0 tool-parse errors across 1,704 items**):
+Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine errors and 0 tool-parse errors across 1,968 items**):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/quality_eval-dark.png">
@@ -263,6 +264,7 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 | Pack | Parallel / Effort | HumanEval-164 | GSM8K-100 | Agent-Tool-20 | Agg. tok/s (HE / GSM) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `osmos-evo-inkling` | P=4 / `high` | **154/164 (93.9%)** | **97/100 (97.0%)** | **19/20 (95.0%)** | 34.2 / 35.6 |
+| `qwen4-35b-a3b` (`0.24.0`) | P=8 / `high` | **154/164 (93.9%)**\*\*\*\*\* | **99/100 (99.0%)** | —\*\*\*\*\* | 181.1 / 194.3 |
 | `hy4-flash` | P=4 / `high` | **153/164 (93.3%)**\* | **98/100 (98.0%)** | **19/20 (95.0%)** | 49.7 / 48.9 |
 | `inkling-2-mini` | P=8 / `high` | **151/164 (92.1%)** | **96/100 (96.0%)** | **16/20 (80.0%)** | 148.9 / 140.7 |
 | `osmos-evo-1017` | P=4 / `max` | **149/164 (90.9%)**\* | **99/100 (99.0%)** | **17/20 (85.0%)** | 47.6 / 45.2 |
@@ -270,6 +272,8 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 | `osmos1.7b` | P=8 / `high` | **110/164 (67.1%)** | **94/100 (94.0%)** | **14/20 (70.0%)** | **508.2 / 481.0** |
 
 \*100% of finished solutions on `hy4-flash` (153/153), `osmos-evo-1017` (149/149), and `qwen38-ud-iq3_xxs` (148/148) passed; remaining items hit the `max_tokens=4096` reasoning cutoff.
+
+\*\*\*\*\*`qwen4-35b-a3b` (`v0.24.0`): HumanEval-164 and GSM8K-100 through a rebuilt harness (the 0.21.2 one is not in this release): pass@1 of the last ```python block run without network, and GSM8K's final number, one request an item at the pack's sampling - close to the rows above, not the identical run. 154/158 finished solutions passed; 6 hit the `max_tokens=4096` cutoff. Agent-Tool-20 not run (no harness).
 
 #### Max-context multi-needle recall (10 planted codes + 1 unplanted negative control)
 
@@ -282,10 +286,12 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 | `osmos-evo-inkling` | **512K** (511K doc) | **10/10** | **1/1** | 12.61 tok/s | 8.2 GiB |
 | `osmos1.7b` | **256K** (250K doc) | **9/10**\*\*\* | **1/1** | **83.70 tok/s** | 113.9 GiB |
 | `minicpm5` (`0.23.1`) | **512K** (128K doc; 502K doc: 1/10)\*\*\*\* | **10/10** | **1/1** | 37.36 tok/s | 64.7 GiB |
+| `qwen4-35b-a3b` (`0.24.0`) | **1M** (1,036K doc)\*\*\*\*\*\* | **10/10** | **1/1** | 37.81 tok/s | 66.5 GiB |
 
 \*\*Evaluated at `effort=high`; teacher-forced recall at 1.04M is **11/11** (`0.955–0.998` prob, `0.0000` unplanted), and `effort=max` hits 10/10 at 14.6K & 59.8K.
 \*\*\*`osmos1.7b`'s 10th code was recalled verbatim inside its reasoning trace before the `max_tokens=1024` cap.
 \*\*\*\*`minicpm5` scores **10/10** at 32K (`49.66 tok/s`) and 128K (`37.36 tok/s`), dropping past its 128K trained/evaluated horizon to **5/10** greedy (`0/10` default, reasoning loop) at 256K (`55.5–60.6 tok/s`) and **1/10** at 502K (`40.4 tok/s`, 89.4 GiB free RAM; `spec=0` identical). Confirmed as a model limit against `llama-server` (F16 KV, same 264K prompt: `0/10` default and `0/10` greedy at `20.7 tok/s`; see [DESIGN.md](DESIGN.md) "0.23.1").
+\*\*\*\*\*\*`qwen4-35b-a3b` also **10/10 + 1/1** at 512K (525K doc, `48.02 tok/s`, 73.2 GiB free). The 1,036K prompt read in **1,552 s** at the shipped step (4,096): ~1,230 tok/s over its first 64K, ~530 tok/s by 850K (a prompt token's cost grows with depth past 256K).
 
 #### Long-context Inkling-2 prefill (`fa_interior_kernel`, `0.21.2+`, 0-ULP bit-exact)
 

@@ -440,16 +440,18 @@ def make_session_speed(mode):
         "Ink2-Mini (26B)",
         "MiniCPM5 (15B)",
         "Qwen3.8 (177B)",
+        "Qwen4 (35B)",
         "DeepSeek (768B)",
         "Hy4-flash (220B)",
         "Ink2-Small (512K)",
     ]
-    speeds = [91.9, 81.1, 66.9, 66.9, 42.8, 35.3, 33.1]
+    speeds = [91.9, 81.1, 66.9, 66.9, 63.4, 42.8, 35.3, 33.1]
     notes = [
         "91.9 tok/s   ·  256K · plain (LSA)",
         "81.1 tok/s   ·  1M · T=1.0 · q8 KV · drafted",
         "66.9 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark",
         "66.9 tok/s   ·  512K · 100% resident · MTP",
+        "63.4 tok/s   ·  1M · T=1.0 · SSD Engram · inline MTP",
         "42.8 tok/s   ·  1M · greedy (37.0 sampled) · DSpark",
         "35.3 tok/s   ·  1M · DFly2 drafter",
         "33.1 tok/s   ·  512K · T=1.0 · q8 KV · drafted",
@@ -475,7 +477,7 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · 11/11 replays, 88/88 steps bit-exact, 0 loops",
+        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · 13/13 replays, 104/104 steps bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=8.0, color=t["muted"],
     )
 
@@ -496,21 +498,22 @@ def make_quality_eval(mode):
 
     packs = [
         "Ink2-Small\n(P=4 · high)",
+        "Qwen4\n(P=8 · high)",
         "Hy4-flash\n(P=4 · high)",
         "Ink2-Mini\n(P=8 · high)",
         "DeepSeek\n(P=4 · max)",
         "Qwen3.8\n(P=4 · xhigh)",
         "osmos1.7b\n(P=8 · high)",
     ]
-    he   = [93.9, 93.3, 92.1, 90.9, 90.2, 67.1]
-    gsm  = [97.0, 98.0, 96.0, 99.0, 97.0, 94.0]
-    tool = [95.0, 95.0, 80.0, 85.0, 85.0, 70.0]
+    he   = [93.9, 93.9, 93.3, 92.1, 90.9, 90.2, 67.1]
+    gsm  = [97.0, 99.0, 98.0, 96.0, 99.0, 97.0, 94.0]
+    tool = [95.0, None, 95.0, 80.0, 85.0, 85.0, 70.0]  # None: not run (Qwen4: no Agent-Tool-20 harness in 0.24.0)
 
     x = np.arange(len(packs))
     w = 0.255
     b1 = ax.bar(x - w, he,   width=w, color=t["he"],   label="HumanEval-164", zorder=3)
     b2 = ax.bar(x,     gsm,  width=w, color=t["gsm"],  label="GSM8K-100",     zorder=3)
-    b3 = ax.bar(x + w, tool, width=w, color=t["tool"], label="Agent-Tool-20", zorder=3)
+    b3 = ax.bar(x + w, [v or 0 for v in tool], width=w, color=t["tool"], label="Agent-Tool-20", zorder=3)
 
     ax.set_xticks(x)
     ax.set_xticklabels(packs, fontsize=9.4, fontweight="medium")
@@ -519,12 +522,12 @@ def make_quality_eval(mode):
     ax.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=9.0)
     ax.set_ylabel("Pass / Accuracy (%)", fontsize=10, fontweight="semibold", labelpad=8)
 
-    for bars in (b1, b2, b3):
-        for bar in bars:
+    for bars, vals in ((b1, he), (b2, gsm), (b3, tool)):
+        for bar, v in zip(bars, vals):
             h = bar.get_height()
             ax.text(
                 bar.get_x() + bar.get_width() / 2, h + 1.5,
-                f"{h:.1f}" if h % 1 else f"{h:.0f}",
+                "n/a" if v is None else f"{h:.1f}" if h % 1 else f"{h:.0f}",
                 ha="center", va="bottom", fontsize=7.9, fontweight="semibold", color=t["fg"],
             )
 
@@ -540,7 +543,7 @@ def make_quality_eval(mode):
     )
     fig.text(
         0.5, 0.015,
-        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 1,704 items · 0 HTTP/engine errors · 0 tool-parse errors",
+        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 1,968 items · 0 HTTP/engine errors · 0 tool-parse errors",
         ha="center", va="bottom", fontsize=8.0, color=t["muted"],
     )
 

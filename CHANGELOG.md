@@ -53,6 +53,15 @@ context), pure `q35` removed, and external Engram tables wired end-to-end throug
     82.6 / 103.6 tok/s** (148.2 s wall at S=8), plain **43.9 / 64.0 / 67.8 / 85.7 tok/s** (166.8 s wall).
   - **Concurrent agents (`agent_bench`, 4 agents × 8 turns, 32/32 bit-exact):** **146.2 s** wall drafted (**165.6 s**
     plain), 28/28 in-place, first token p50 **1.42 s** / p95 **17.19 s**, turn done p50 **14.32 s** / p95 **30.69 s**.
+- **Long context & quality (shipped 1M pack, `performance`):**
+  - **Multi-needle (10 planted + 1 unplanted, `T=1.0`, `effort=high`):** **10/10 + 1/1** at 1M (1,036,095-token prompt,
+    read in 1,552 s at step 4,096: ~1,230 tok/s over its first 64K, ~530 tok/s by 850K; `37.81 tok/s` decode, 66.5 GiB
+    free) and at 512K (525,357 tokens, `48.02 tok/s`, 73.2 GiB free).
+  - **Coding-session replay (`session_bench.py --fast --sampled --plain`):** **63.4** drafted / 44.3 plain tok/s median,
+    19.3 s wall, 8/8 steps `drafted == plain`, 25.9 GiB GPU.
+  - **HumanEval-164 / GSM8K-100 (P=8, `high`, `ctx=16384`, `max_tokens=4096`; a rebuilt harness, not 0.21.2's):**
+    **154/164 (93.9%)** (154/158 finished; 6 cut at `max_tokens`) and **99/100**, 0 errors, `181.1 / 194.3` aggregate
+    tok/s. Agent-Tool-20 not run (its harness is not in this release).
 
 ## [0.23.1]: KFD blocking-sync wait hardening, `dec16` dispatch guard, and MiniCPM5 DSpark seed fallback
 
