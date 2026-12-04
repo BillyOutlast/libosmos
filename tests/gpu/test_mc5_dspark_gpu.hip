@@ -61,7 +61,7 @@ int main() {
   for (int q8 = 0; q8 < 2; q8++) {
     Mc5Options o = {};
   o.max_tokens = T, o.max_ctx = T + 64, o.logit_rows = 8, o.budget = FIT_BUDGET_NOW, o.dspark = df, o.dspark_q8 = q8;
-  o.kv_tokens = 2 * (T + 64 + KV_PAGE_TOKENS);
+  o.kv_tokens = 8 * (T + 64 + KV_PAGE_TOKENS);  // (the lanes' check: five sequences at once)
   Mc5Forward* f = mc5_forward_create(w, &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f);
@@ -115,6 +115,42 @@ int main() {
     CHECK(mc5_dspark_draft(f, s, ids[at], kBlock, 0.0f, 0.0f, d2, c2, err) == n1);
     CHECK(std::memcmp(d1, d2, sizeof d1) == 0 && std::memcmp(c1, c2, sizeof c1) == 0);
     std::printf("  a round after 4 tokens seeded and rolled back: the drafts and confidences the same bits\n");
+  }
+
+  // lanes (mc5_dspark_draft_all): sequences at different positions drafted together, their order mixed - each lane's
+  // count, drafts and confidences the bits of drafting it alone
+  {
+    constexpr uint32_t kLanes = 4;
+    const uint32_t lens[kLanes] = {97, 230, 401, 517};
+    Mc5Seq* ls[kLanes];
+    int32_t y[kLanes], alone[kLanes][kBlock], together[kLanes][kBlock];
+    float ac[kLanes][kBlock], tc[kLanes][kBlock];
+    int an[kLanes], tn[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) {
+      ls[i] = mc5_seq_create(f, err);
+      CHECK(ls[i] && lens[i] + 1 < T);
+      Mc5Seq* const one[1] = {ls[i]};
+      CHECK(mc5_seq_prompt(ls[i], lens[i]) && mc5_step_read(f, one, &lens[i], 1, ids.data(), err));
+      CHECK(mc5_dspark_seed(f, ls[i], 0, (int32_t) lens[i], err));
+      y[i] = ids[lens[i]];
+      std::memset(alone[i], 0, sizeof alone[i]), std::memset(ac[i], 0, sizeof ac[i]);
+      an[i] = mc5_dspark_draft(f, ls[i], y[i], kBlock, 0.0f, 0.0f, alone[i], ac[i], err);
+      CHECK(an[i] > 0);
+    }
+    const uint32_t order[kLanes] = {2, 0, 3, 1};
+    Mc5Seq* os[kLanes];
+    int32_t oy[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) os[i] = ls[order[i]], oy[i] = y[order[i]];
+    std::memset(together, 0, sizeof together), std::memset(tc, 0, sizeof tc);
+    CHECK(mc5_dspark_draft_all(f, os, oy, kLanes, kBlock, 0.0f, 0.0f, &together[0][0], &tc[0][0], kBlock, tn, err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      const uint32_t j = order[i];
+      CHECK(tn[i] == an[j] && std::memcmp(together[i], alone[j], sizeof alone[j]) == 0 &&
+            std::memcmp(tc[i], ac[j], sizeof ac[j]) == 0);
+    }
+    std::printf("  %u lanes drafted together (positions %u .. %u, order mixed): each the bits of drafting it alone\n",
+                kLanes, lens[0], lens[kLanes - 1]);
+    for (uint32_t i = 0; i < kLanes; i++) mc5_seq_destroy(ls[i]);
   }
 
   mc5_seq_destroy(s);

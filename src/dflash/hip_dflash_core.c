@@ -49,14 +49,15 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
       {&d->hn, B * D * F},     {&d->logits, B * V * F}, {&d->hp, B * (uint64_t)g->sel_rank * F},
       {&d->val, B * k * F},    {&d->idx, B * k * 4},    {&d->top_p, B * F},        {&d->top_part, q4x_top_scratch((uint32_t)B)},
       {&d->path, B * 4},       {&d->top_id, B * 4},     {&d->tok, B * 4},          {&d->iota, iota * 4},
-      {&d->mrow, B * R * F},   {&d->mlog, V * F},       {&d->c1, B * F},           {&d->c2, B * F},
-      {&d->amax, ops_argmax_scratch(1)},
+      {&d->mrow, B * R * F},   {&d->mlog, B * V * F},   {&d->c1, B * F},           {&d->c2, B * F},
+      {&d->amax, ops_argmax_scratch((uint32_t)B)},       {&d->lpos, B * 4},        {&d->yl, B * 4},
   };
   bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) && gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * F) && gpu_bufs_host(&d->bufs, l, &d->pin_p, B * F) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_c1, B * F) && gpu_bufs_host(&d->bufs, l, &d->pin_c2, B * F) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_bias, F);
+            gpu_bufs_host(&d->bufs, l, &d->pin_bias, F) && gpu_bufs_host(&d->bufs, l, &d->pin_lpos, B * 4) &&
+            gpu_bufs_host(&d->bufs, l, &d->pin_yl, B * 4);
   int32_t *h = ok ? malloc(iota * 4) : NULL;
   for (uint64_t i = 0; h && i < iota; i++)
     h[i] = (int32_t)i;
@@ -286,4 +287,111 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
     drafts[kept] = d->pin_path[kept], conf[kept] = p;
   }
   return (int)kept;
+}
+
+/* DSpark's layer over several lanes' blocks (lane-major rows, B a lane's): every matrix, norm and rotation on all
+   rows at once (each row its own position: d.lpos), each lane's attention over its own rings */
+static bool plain_layer_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int l, uint32_t lanes,
+                              uint32_t B, const int32_t *pos0, const int32_t *ctx_from)
+{
+  const Q4xDflashGeometry *g = &df->geo;
+  const Q4xDflashLayer *L = &df->layer[l];
+  const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
+  const uint32_t H = (uint32_t)g->n_heads, kv = kv_of(g), N = lanes * B;
+  void *s = h->stream;
+  bool ok = ops_rms(d->h, D, D, f32(h, L->attn_norm), g->eps, N, d->x, D, s) &&
+            h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
+            ops_rms(d->q, Q4X_DF_HEAD, Q4X_DF_HEAD, f32(h, L->q_norm), g->eps, N * H, d->q, Q4X_DF_HEAD, s) &&
+            q4x_df_rope(d->q, N, H, q, d->lpos, g->rope_base, s) && keys(h, df, L, d, d->x, N, d->lpos);
+  for (uint32_t i = 0; ok && i < lanes; i++)
+    ok = attn_core_run(d->attn,
+                       &(AttnStep){.q = d->q + (uint64_t)i * B * q, .n_tok = B, .pos0 = (uint32_t)pos0[i],
+                                   .out = d->att + (uint64_t)i * B * q,
+                                   .keys = {.k = r[i].k[l], .v = r[i].v[l], .key0 = (uint32_t)ctx_from[i],
+                                            .own_k = d->k + (uint64_t)i * B * kv, .own_v = d->v + (uint64_t)i * B * kv}},
+                       s);
+  return ok && h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D) && ops_add(d->h, d->a, (uint64_t)N * D, s) &&
+         ops_rms(d->h, D, D, f32(h, L->ffn_norm), g->eps, N, d->x, D, s) &&
+         mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, N) &&
+         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, d->gate, NULL, s) &&
+         h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D) && ops_add(d->h, d->a, (uint64_t)N * D, s);
+}
+
+bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes, const int32_t *y,
+                    const int32_t *pos0, const int32_t *ctx_from, const uint32_t *n, float conf_min, float cum_min,
+                    int32_t *drafts, float *conf, uint32_t stride, int *counts, char *err)
+{
+  const Q4xDflashGeometry *g = &df->geo;
+  const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab, R = (uint32_t)g->sel_rank;
+  if (!g->confidence || g->conv_group || !lanes)
+    return osmos_fail(err, "df_draft_lanes: DSpark's drafter (no convolutions), one lane or more");
+  uint32_t most = 0;
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    if (!n[i] || n[i] > B)
+      return osmos_fail(err, "df_draft_lanes: a lane's drafts 1 .. the block");
+    most = n[i] > most ? n[i] : most;
+  }
+  const uint32_t N = lanes * B;
+  hipStream_t s = (hipStream_t)h->stream;
+  for (uint32_t i = 0; i < lanes; i++) /* (the pinned rows free: the draft before synchronized at its end) */
+  {
+    d->pin_yl[i] = y[i];
+    for (uint32_t j = 0; j < B; j++)
+      d->pin_tok[i * B + j] = j ? g->mask_token : y[i], d->pin_lpos[i * B + j] = pos0[i] + (int32_t)j;
+  }
+  bool ok = hipMemcpyAsync(d->tok, d->pin_tok, N * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
+            hipMemcpyAsync(d->lpos, d->pin_lpos, N * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
+            hipMemcpyAsync(d->yl, d->pin_yl, lanes * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
+            h->embed(h->ctx, d->tok, N, d->h);
+  for (int l = 0; ok && l < g->n_layers; l++)
+    ok = plain_layer_lanes(h, df, d, r, l, lanes, B, pos0, ctx_from);
+  /* the heads: every row's norm and logits (lane-major), then the chain a place at a time over every lane - place
+     i's prevs the lanes' anchors, then their picks at i - 1 (the picks place-major: d.path[i * lanes + lane]) */
+  const GgufTensor *w1 = df->sel_pred, *w2 = df->sel_succ, *cp = df->conf_proj;
+  const uint64_t cp_value = cp->bytes / (uint64_t)(D + R);
+  ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, N, d->hn, D, s);
+  if (ok && h->seen)
+    h->seen(h->ctx, d->hn, (uint64_t)N * D);
+  ok = ok && h->head(h->ctx, d->hn, D, N, d->logits);
+  for (uint32_t i = 0; ok && i < most; i++)
+  {
+    const int32_t *prev = i ? d->path + (uint64_t)(i - 1) * lanes : d->yl;
+    float *mrow = d->mrow + (uint64_t)i * lanes * R;
+    ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, lanes, 1, mrow, s) &&
+         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mrow, R, lanes, d->mlog, V, s);
+    for (uint32_t j = 0; ok && j < lanes; j++)
+      ok = ops_add(d->logits + ((uint64_t)j * B + i) * V, d->mlog + (uint64_t)j * V, V, s);
+    ok = ok && ops_argmax(d->logits + (uint64_t)i * V, V, lanes, B * V, d->path + (uint64_t)i * lanes, d->amax, s);
+  }
+  const uint8_t *cpw = h->dev(h->ctx, cp);
+  ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, N, d->c1, 1, s) &&
+       mv_strided(cp->type, cpw + cp_value * D, 1, R, d->mrow, R, most * lanes, d->c2, 1, s) &&
+       hipMemcpyAsync(d->pin_path, d->path, (uint64_t)most * lanes * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_c1, d->c1, (uint64_t)N * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_c2, d->c2, (uint64_t)most * lanes * F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       hipMemcpyAsync(d->pin_bias, f32(h, df->conf_bias), F, hipMemcpyDeviceToHost, s) == hipSuccess &&
+       (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
+  if (!ok)
+    return osmos_fail(err, "a GPU call failed (a draft)");
+  if (h->after_sync && !h->after_sync(h->ctx, err))
+    return false;
+  for (uint32_t j = 0; j < lanes; j++) /* each lane's floors as df_draft's */
+  {
+    float cum = 1;
+    uint32_t kept = 0;
+    for (; kept < n[j]; kept++)
+    {
+      const int32_t pick = d->pin_path[(uint64_t)kept * lanes + j];
+      if (pick < 0)
+        break;
+      const float p = 1.0f / (1.0f + expf(-(d->pin_c1[(uint64_t)j * B + kept] +
+                                            d->pin_c2[(uint64_t)kept * lanes + j] + *d->pin_bias)));
+      if (!draft_accept(p, conf_min, cum_min, &cum))
+        break;
+      drafts[(uint64_t)j * stride + kept] = pick, conf[(uint64_t)j * stride + kept] = p;
+    }
+    counts[j] = (int)kept;
+  }
+  return true;
 }

@@ -105,6 +105,7 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, c
     return osmos_fail(err, "the drafter's window below its block or past Q4X_DFLASH_WINDOW_MAX");
   Q4xDflashGeometry gw = *dg; /* (the window the forward's: the core's attention made for it) */
   gw.window = window ? (int)window : dg->window;
+  gw.block = dg->block * MC5_DRAFT_LANES; /* (the buffers' block rows: MC5_DRAFT_LANES lanes' blocks, df_draft_lanes) */
   f->df = df;
   f->df_ring = (uint32_t)gw.window + MC5_MAX_BACK + 1 < f->max_ctx ? (uint32_t)gw.window + MC5_MAX_BACK + 1 : f->max_ctx;
   const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
@@ -139,11 +140,11 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   return true;
 }
 
-int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min,
-                     int32_t *drafts, float *conf, char err[OSMOS_ERR])
+/* a sequence's draft checked: its drafts' count (0: none to make) and its context's start, or -1 with why */
+static int draft_plan(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, int32_t *ctx_from, char err[OSMOS_ERR])
 {
-  if (!f || !s || s->f != f || !f->df || (max && (!drafts || !conf)))
-    return osmos_fail(err, "no forward with a drafter, a sequence of another forward, or no room"), -1;
+  if (!f || !s || s->f != f || !f->df)
+    return osmos_fail(err, "no forward with a drafter, or a sequence of another forward"), -1;
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: load it, or make another"), -1;
   const Q4xDflashGeometry *g = &f->df->geo;
@@ -151,28 +152,61 @@ int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float co
     return osmos_fail(err, "a token not of the vocabulary"), -1;
   if (s->df_pos != s->pos)
     return osmos_fail(err, "the drafter's context not seeded to the sequence's position"), -1;
-  const int32_t pos0 = s->pos;
   /* the block's every place a draft (from the anchor's): block of them, each a verify's row past y - its tokens
      within the sequence's reach */
   const uint32_t most = (uint32_t)g->block < MC5_MAX_BACK ? (uint32_t)g->block : MC5_MAX_BACK - 1;
-  const uint32_t n = df_draft_count(most + 1, f->max_ctx, pos0, max, UINT32_MAX);
-  if (!n)
-    return 0;
-  const int32_t ctx_from = df_ctx_from(pos0, f->df_ring - MC5_MAX_BACK - 1, s->df_lo);
+  *ctx_from = df_ctx_from(s->pos, f->df_ring - MC5_MAX_BACK - 1, s->df_lo);
+  return (int)df_draft_count(most + 1, f->max_ctx, s->pos, max, UINT32_MAX);
+}
+
+int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min,
+                     int32_t *drafts, float *conf, char err[OSMOS_ERR])
+{
+  if (max && (!drafts || !conf))
+    return osmos_fail(err, "no room for the drafts"), -1;
+  int32_t ctx_from;
+  const int n = draft_plan(f, s, y, max, &ctx_from, err);
+  if (n <= 0)
+    return n;
   const DfHost h = host(f);
   const DfRings r = rings(f, s);
-  return df_draft(&h, f->df, &f->d, &r, y, pos0, ctx_from, n, conf_min, cum_min, drafts, conf, err);
+  return df_draft(&h, f->df, &f->d, &r, y, s->pos, ctx_from, (uint32_t)n, conf_min, cum_min, drafts, conf, err);
 }
 
 bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
                           float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                           char err[OSMOS_ERR])
 {
-  if (!s || !y || !counts || lanes > MC5_DRAFT_LANES)
-    return osmos_fail(err, "no sequences, tokens or counts, or past MC5_DRAFT_LANES lanes");
-  for (uint32_t i = 0; i < lanes; i++) /* (a pass a lane: one pass for several blocks is later work) */
-    if ((counts[i] = mc5_dspark_draft(f, s[i], y[i], max, conf_min, cum_min, drafts + (uint64_t)i * stride,
-                                      conf + (uint64_t)i * stride, err)) < 0)
+  if (!s || !y || !counts || lanes > MC5_DRAFT_LANES || (max && (!drafts || !conf || stride < max)))
+    return osmos_fail(err, "no sequences, tokens or counts, past MC5_DRAFT_LANES lanes, or no room");
+  /* each lane checked as alone (a refusal before any work: none drafted); the lanes with drafts one pass */
+  DfRings r[MC5_DRAFT_LANES];
+  int32_t ly[MC5_DRAFT_LANES], pos0[MC5_DRAFT_LANES], from[MC5_DRAFT_LANES];
+  uint32_t ln[MC5_DRAFT_LANES], at[MC5_DRAFT_LANES], k = 0;
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    int32_t ctx_from;
+    const int n = draft_plan(f, s[i], y[i], max, &ctx_from, err);
+    if (n < 0)
       return false;
+    counts[i] = 0;
+    if (n)
+      r[k] = rings(f, s[i]), ly[k] = y[i], pos0[k] = s[i]->pos, from[k] = ctx_from, ln[k] = (uint32_t)n, at[k++] = i;
+  }
+  if (!k)
+    return true;
+  int32_t dr[MC5_DRAFT_LANES][Q4X_DFLASH_BLOCK_MAX];
+  float cf[MC5_DRAFT_LANES][Q4X_DFLASH_BLOCK_MAX];
+  int cn[MC5_DRAFT_LANES];
+  const DfHost h = host(f);
+  if (!df_draft_lanes(&h, f->df, &f->d, r, k, ly, pos0, from, ln, conf_min, cum_min, &dr[0][0], &cf[0][0],
+                      Q4X_DFLASH_BLOCK_MAX, cn, err))
+    return false;
+  for (uint32_t j = 0; j < k; j++)
+  {
+    counts[at[j]] = cn[j];
+    memcpy(drafts + (uint64_t)at[j] * stride, dr[j], (size_t)cn[j] * sizeof *drafts);
+    memcpy(conf + (uint64_t)at[j] * stride, cf[j], (size_t)cn[j] * sizeof *conf);
+  }
   return true;
 }

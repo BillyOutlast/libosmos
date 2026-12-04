@@ -167,19 +167,31 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return !((const Eng *)p)->df || mc5_dspark_seed(fwd(p), s, from, to, err); /* no drafter: nothing to seed */
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
-{
-  return ((const Eng *)p)->df ? mc5_dspark_draft(fwd(p), s, y, e_block(p), conf_min, cum_min, drafts, conf, err) : 0;
-}
-
-/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+/* the round's sequences in passes of MC5_DRAFT_LANES (mc5_dspark_draft_all: the lanes' blocks one drafter pass, each
+   lane's drafts the bits of drafting it alone) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
-                           &((Eng *)p)->draft_passes, err);
+  Eng *e = p;
+  if (!e->df)
+  {
+    for (uint32_t i = 0; i < n; i++)
+      counts[i] = 0;
+    return true;
+  }
+  for (uint32_t at = 0; at < n; at += MC5_DRAFT_LANES)
+  {
+    const uint32_t k = n - at < MC5_DRAFT_LANES ? n - at : MC5_DRAFT_LANES;
+    Mc5Seq *s[MC5_DRAFT_LANES];
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    if (!mc5_dspark_draft_all(e->f, s, y + at, k, e_block(p), conf_min, cum_min, drafts[at], conf[at],
+                              OSMOS_MAX_BLOCK, counts + at, err))
+      return false;
+    e->draft_passes++;
+  }
+  return true;
 }
 
 const OsmosFamily osmos_mc5 = {
