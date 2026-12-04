@@ -106,19 +106,68 @@ int main() {
     return 77;
   }
   for (uint32_t n : {1u, 5u, 16u, 17u, 37u, 64u, 100u, 2048u}) run(4, 2560, 320, n);  // Qwen3.8's mixers
+  for (uint32_t n : {1u, 3u, 16u, 24u, 64u, 65u, 128u, 256u, 2048u}) run(4, 2048, 256, n);  // Qwen4's mixers (short-K Q8_0)
+  for (uint32_t n : {1u, 17u, 128u}) run(4, 128, 512, n);   // Q8_0 cols=512 (W=4)
+  for (uint32_t n : {1u, 17u, 128u}) run(4, 128, 768, n);   // Q8_0 cols=768 (W=6)
+  run(4, 64, 4096, 128);  // Q8_0 gemm-eligible wide K
   for (uint32_t n : {3u, 33u}) run(2, 64, 64, n);
+  {  // short-K Q8_0 gemm eligibility + 0-ULP batch invariance + -0.0f parity with W=8 (+0.0f)
+    CHECK(mm_gemm(kQ8_0, 8192, 256, 128) && !mm_gemm(kQ8_0, 8192, 256, 64));
+    CHECK(mm_gemm(kQ8_0, 2048, 512, 128) && !mm_gemm(kQ8_0, 2048, 512, 64));
+    CHECK(mm_gemm(kQ8_0, 2048, 768, 128) && !mm_gemm(kQ8_0, 2048, 768, 64));
+    for (uint32_t cols : {256u, 512u, 768u}) {
+      const uint32_t rows = 128, n = 130, tiles = (n + MM_TILE - 1) / MM_TILE * MM_TILE;
+      std::vector<uint8_t> wh((size_t) rows * (cols / kQ8Values) * kQ8Bytes);
+      for (size_t b = 0; b < wh.size(); b += kQ8Bytes) {
+        const _Float16 d = (_Float16) (-1.0f);  // negative weight with +0.0f activation: checks +0.0f sign parity
+        std::memcpy(&wh[b], &d, 2);
+        for (uint32_t i = 2; i < kQ8Bytes; i++) wh[b + i] = (uint8_t) (i == 2 ? 1 : (int8_t) ((next() >> 24) - 128));
+      }
+      std::vector<float> xh((size_t) n * cols);
+      for (uint32_t c = 0; c < cols; c++) xh[c] = 0.0f;  // token 0 all +0.0f -> product with negative w would be -0.0f
+      for (size_t i = cols; i < xh.size(); i++) xh[i] = uniform();
+      uint8_t* w = dev(wh);
+      float *dx = dev(xh), *ya = nullptr, *y1 = nullptr;
+      void* x16 = nullptr;
+      int32_t* ov = nullptr;
+      CHECK(hipMalloc(&ya, (size_t) n * rows * 4) == hipSuccess && hipMalloc(&y1, (size_t) rows * 4) == hipSuccess);
+      CHECK(hipMalloc(&x16, (size_t) tiles * cols * 2) == hipSuccess && hipMalloc(&ov, 4) == hipSuccess &&
+            hipMemset(ov, 0, 4) == hipSuccess);
+      CHECK(mm_x16(dx, cols, n, cols, x16, ov, nullptr));
+      CHECK(mm_run(kQ8_0, w, rows, cols, x16, n, ya, rows, nullptr));  // gemm path (n > 64)
+      CHECK(mm_run(kQ8_0, w, rows, cols, x16, 1, y1, rows, nullptr));  // tile CT=1 path (n == 1)
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      const std::vector<uint8_t> ba = host(ya, (size_t) rows * 4), b1 = host(y1, (size_t) rows * 4);
+      CHECK(ba == b1);
+      // verify token 0 is +0.0f (0x00000000), never -0.0f (0x80000000), matching W=8
+      for (uint32_t r = 0; r < rows; r++) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &ba[r * 4], 4);
+        CHECK(bits == 0u);
+      }
+      // also check a non-zero token (token 129, last tile) bit-exact against n=1
+      void* x16_1 = nullptr;
+      CHECK(hipMalloc(&x16_1, (size_t) MM_TILE * cols * 2) == hipSuccess);
+      CHECK(mm_x16(dx + (size_t) (n - 1) * cols, cols, 1, cols, x16_1, ov, nullptr));
+      CHECK(mm_run(kQ8_0, w, rows, cols, x16_1, 1, y1, rows, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(host(ya + (size_t) (n - 1) * rows, (size_t) rows * 4) == host(y1, (size_t) rows * 4));
+      CHECK(hipFree(w) == hipSuccess && hipFree(dx) == hipSuccess && hipFree(ya) == hipSuccess &&
+            hipFree(y1) == hipSuccess && hipFree(x16) == hipSuccess && hipFree(x16_1) == hipSuccess &&
+            hipFree(ov) == hipSuccess);
+    }
+    std::printf("  short-K Q8_0 (256/512/768): gemm enabled, 0-ULP batch invariance and +0.0f parity ok\n");
+  }
   {  // refusals: nothing launched
     void* p = nullptr;
     CHECK(hipMalloc(&p, 1 << 20) == hipSuccess);
     float* f = (float*) p;
     CHECK(!mm_run_gated_mean(kQ8_0, p, 4, 64, 64, p, 8, f, f, p, 0, (int32_t*) p, nullptr));   // out16 = x16
-    CHECK(!mm_run_gated_mean(kQ8_0, p, 4, 64, 4096, p, 128, f, f, nullptr, 0, nullptr, nullptr));  // the gemm's
     CHECK(!mm_run_gated_mean(14, p, 4, 64, 256, p, 8, f, f, nullptr, 0, nullptr, nullptr));    // Q6_K: no epilogue
     CHECK(!mm_run_gated_mean(kQ8_0, p, 4, 40, 64, p, 8, f, f, nullptr, 0, nullptr, nullptr));  // dim not 16s
     CHECK(!mm_run_gated_mean(kQ8_0, p, MM_GATED_MEAN_MAX_HC + 1, 64, 64, p, 8, f, f, nullptr, 0, nullptr, nullptr));
     CHECK(hipDeviceSynchronize() == hipSuccess && hipFree(p) == hipSuccess);
-    std::printf("  refusals: out16 the input, a matrix the gemm takes, Q6_K, dim not 16s, %d streams\n",
-                MM_GATED_MEAN_MAX_HC + 1);
+    std::printf("  refusals: out16 the input, Q6_K, dim not 16s, %d streams\n", MM_GATED_MEAN_MAX_HC + 1);
   }
   std::printf("[test_gated_mean_gpu] ok\n");
   return 0;
