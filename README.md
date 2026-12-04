@@ -2,7 +2,7 @@
 
 **A unified-memory local AI inference engine, currently shipping for AMD Strix Halo.**
 
-Run frontier-class models locally on a single 128 GB machine — from a **768B DeepSeek-V4.1-Flash** and **220B Hy4-flash** to **177B Qwen3.8**, **Inkling-2**, **MiniCPM5-15B**, and **osmos1.7b** — at **256K–1M context**, even with multiple coding agents running at once.
+Run frontier-class models locally on a single 128 GB machine — from a **768B DeepSeek-V4.1-Flash** and **220B Hy4-flash** to **177B Qwen3.8**, **Qwen4-35B-A3B**, **Inkling-2**, **MiniCPM5-15B**, and **osmos1.7b** — at **256K–1M context**, even with multiple coding agents running at once.
 
 C, HIP, and a little C++. **No Python at runtime.**
 
@@ -45,6 +45,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | --- | --- | --- | --- |
 | **Best overall coding agent** | `osmos-evo-inkling` (Inkling-2-Small) | 158 GB · 512K | `python3 tools/install/osmos_install.py osmos-evo-inkling --serve` |
 | **Fastest big all-resident model** | `qwen38-ud-iq3_xxs` (Qwen3.8 177B) | 87 GB · 512K | `python3 tools/install/osmos_install.py qwen38-ud-iq3_xxs --serve` |
+| **1M-context daily driver (35B MoE)** | `qwen4-35b-a3b` (Qwen4-35B-A3B) | 65 GB (24 GB GPU) · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b --serve` |
 | **Top 1M-context coding & math** | `hy4-flash` (Hy4-flash 220B) | 157 GB · 1M | `python3 tools/install/osmos_install.py hy4-flash --serve` |
 | **Biggest brain (768B)** | `osmos-evo-1017` (DeepSeek-V4.1) | 350 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1017 --serve` |
 | **Snappy everyday / 8-agent beast** | `inkling-2-mini` (Inkling-2 26B) | 20 GB · 1M | `python3 tools/install/osmos_install.py inkling-2-mini --serve` |
@@ -52,13 +53,14 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | **Ultra-fast tiny helper** | `osmos1.7b` (LFM3-1.7B) | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
-<summary>All 14 packs, overlays, and installer flags</summary>
+<summary>All 15 packs, overlays, and installer flags</summary>
 
 | Pack | Files | Context | Pick it for |
 | --- | --- | --- | --- |
 | `osmos-evo-1017` | 147 GB (UD-IQ1_M + 34 GB delta + 23 GB patch) + 203 GB Engram | 1M | **default DeepSeek**: halfway from IQ1_M to IQ2_XXS quality, faster than either |
 | `ud-iq1_s` / `ud-iq1_m` / `ud-iq2_xxs` | 122 / 140 / 165 GB + 203 GB Engram | 1M | stock unsloth DeepSeek quants (speed -> closest to BF16) |
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen3.8, 100% resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
+| `qwen4-35b-a3b` | 23.7 GB (`UD-Q4_K_M`, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | Qwen4-35B-A3B (~3B active): lossless BF16 Engram, >1K tok/s prefill through 256K, 39 GiB resident @ 1M |
 | `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 512K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head, Q8 KV) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
 | `osmos-evo-hy4` | 156 GB (AngelSlim Q3_K + 83.9 GB delta) + 1.7 GB DFly2 | 1M | Hy4-flash closer to its release (KL -24%) and faster plain: Q6_K dense/head, IQ4_XS experts |
@@ -106,9 +108,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Benchmarks (`osmos 0.23.0`)
+## Benchmarks (`osmos 0.24.0`)
 
-Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `minicpm5` measured on `v0.23.0`, prior packs on `v0.22.0`). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and prior releases (`v0.22.x` / `v0.21.x` / `v0.18.0`).
+Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b` measured on `v0.24.0`, `minicpm5` on `v0.23.0`, prior packs on `v0.22.0`). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and prior releases (`v0.22.x` / `v0.21.x` / `v0.18.0`).
 
 ### 1. Unified Paged KV Cache (`v0.22.0`): Multi-Agent Speedup at Full 512K–1M Context
 
@@ -142,6 +144,7 @@ Single-stream prompt prefill (`0 → D`) and plain decode throughput across cont
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `osmos1.7b` (256K, LSA) | **6,962** | **4,719** | **4,427** | **4,269** | **4,139** | **3,984** @ 250K (`v0.22.0`) |
 | `minicpm5` (512K, dense) | **3,231** | **2,567** | **1,997** | **1,345** | **813** | **458** @ 256K (`v0.23.0`) |
+| `qwen4-35b-a3b` (1M, DeltaNet+QSA) | **1,386** | **1,301** | **1,272** | **1,218** | **1,149** | **1,042** @ 256K (`v0.24.0`) |
 | `inkling-2-mini` (1M, `q8`) | **1,390** | **1,351** | **1,299** | **1,203** | **1,034** | **776** @ 256K · **523** @ 512K |
 | `qwen38-ud-iq3_xxs` (512K) | **939** | **879** | **856** | **830** | **791** | **639** @ 508K |
 | `hy4-flash` (1M, sparse MLA) | 411\* | **518** | **538** | **545** | **538** | **407** @ 1,014K |
@@ -150,12 +153,13 @@ Single-stream prompt prefill (`0 → D`) and plain decode throughput across cont
 
 \*Cold-start 4K includes initial SSD Engram/expert warmup; steady-state marginal prefill across 16K–64K runs at **629–634 tok/s** on `osmos-evo-1017` and **552–567 tok/s** on `hy4-flash`.
 
-#### Single-stream plain decode throughput across depth (`v0.22.0` / `v0.23.0`, tok/s)
+#### Single-stream plain decode throughput across depth (`v0.22.0`–`v0.24.0`, tok/s)
 
 | Pack | KV / Attention | 4K | 16K | 32K | 64K | 128K | 250K–256K | 4K → 128K |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `osmos1.7b` | Q4\_0 + LSA | **97.9** | **90.5** | **89.9** | **89.0** | **86.0** | **83.1** | −12.1% |
 | `minicpm5` (`0.23.0`) | Dense gated GQA (Q8) | **61.6** | **56.2** | **52.9** | **45.6** | **33.6** | **23.3** | −45.5% |
+| `qwen4-35b-a3b` (`0.24.0`) | DeltaNet + QSA (Q8) | **44.1** | **43.1** | **42.8** | **41.6** | **39.4** | **36.2** | **−10.7%** |
 | `qwen38-ud-iq3_xxs` | DeltaNet + QSA (Q8) | **30.2** | **29.9** | **29.4** | **28.7** | **27.4** | — | **−9.4%** |
 | `inkling-2-mini` | Dense hybrid (Q8) | **28.8** | **27.6** | **26.3** | **23.7** | **19.9** | — | −30.8% |
 | `osmos-evo-inkling` | Dense hybrid (Q8) | **22.6** | **22.1** | **21.2** | **19.7** | **17.2** | — | −23.9% |
@@ -183,6 +187,7 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (no drafter) | 32K | 101.0 / 196.1 / 360.8 / **544.6 tok/s (5.39×)** | — |
 | `minicpm5` (`0.23.0`) | 32K | 62.5 / 97.0 / 137.7 / **178.3 tok/s (2.85×)** | 87.2 / 125.2 / 164.6 / **209.1 tok/s (2.40×)** |
+| `qwen4-35b-a3b` (`0.24.0`) | 32K | 42.0 / 66.3 / 88.8 / **148.0 tok/s (3.53×)** | 61.4 / 93.2 / 114.6 / **170.9 tok/s (2.79×)** |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 29.6 / 51.3 / 61.0 (64.3) / **97.4 tok/s** | 40.1 / 61.9 / 78.1 (**84.1**) / **109.6 tok/s** |
 | `inkling-2-mini` (`0.22.0`) | **1M** | 28.9 / — / 58.1 / **81.9 tok/s (2.84×)** | 35.5 / — / 73.1 / **97.9 tok/s (2.76×)** |
 | `inkling-2-mini-liberated` | 32K | 29.2 / 42.3 / 65.2 / **86.2 tok/s (2.95×)** | 34.4 / 50.0 / 79.6 / **103.3 tok/s (3.00×)** |
@@ -193,11 +198,11 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 98,757 prompt tokens, 32/32 turns answered, 28/28 in-place)
 
-| Metric | `osmos1.7b` | `minicpm5` (`0.23.0`) | `inkling-2-mini` (`0.22.0`) | `qwen38-ud-iq3_xxs` | `hy4-flash` | `osmos-evo-1017` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (all 32 turns) | **75.5 s** | **114.5 s** | **151.2 s** | **181.2 s** | **359.0 s** | **453.7 s** |
-| First token, p50 / p95 | **0.82 / 5.63 s** | **0.91 / 10.59 s** | **1.73 / 18.74 s** | **2.33 / 24.08 s** | **3.91 / 54.08 s** | **7.85 / 53.33 s** |
-| Turn done, p50 / p95 | **6.03 / 10.66 s** | **10.79 / 19.38 s** | **12.37 / 34.09 s** | **11.95 / 42.68 s** | **35.55 / 83.83 s** | **50.10 / 84.03 s** |
+| Metric | `osmos1.7b` | `minicpm5` (`0.23.0`) | `qwen4-35b-a3b` (`0.24.0`) | `inkling-2-mini` (`0.22.0`) | `qwen38-ud-iq3_xxs` | `hy4-flash` | `osmos-evo-1017` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wall time (all 32 turns) | **75.5 s** | **114.5 s** | **146.2 s** | **151.2 s** | **181.2 s** | **359.0 s** | **453.7 s** |
+| First token, p50 / p95 | **0.82 / 5.63 s** | **0.91 / 10.59 s** | **1.42 / 17.19 s** | **1.73 / 18.74 s** | **2.33 / 24.08 s** | **3.91 / 54.08 s** | **7.85 / 53.33 s** |
+| Turn done, p50 / p95 | **6.03 / 10.66 s** | **10.79 / 19.38 s** | **14.32 / 30.69 s** | **12.37 / 34.09 s** | **11.95 / 42.68 s** | **35.55 / 83.83 s** | **50.10 / 84.03 s** |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
@@ -205,6 +210,7 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (`0.22.0`, 256K) | — | 96.5 / 172.1 / 277.6 / **363.9 tok/s** | **45.3 s** |
 | `minicpm5` (`0.23.0`) | **108.0** / 111.3 / 135.3 / **153.2 tok/s** | 61.3 / 84.5 / 101.7 / **122.6 tok/s** | **109.1 s** |
+| `qwen4-35b-a3b` (`0.24.0`) | **62.9** / 80.4 / 82.6 / **103.6 tok/s** | 43.9 / 64.0 / 67.8 / **85.7 tok/s** | **148.2 s** |
 | `qwen38-ud-iq3_xxs` | **76.1** / 64.8 / 72.3 / **75.7 tok/s** | 30.7 / 34.4 / 39.6 / **56.7 tok/s** | **178.8 s** |
 | `inkling-2-mini` | 37.6 / 39.4 / 52.5 / **57.4 tok/s** | 28.9 / 32.4 / 43.8 / **52.4 tok/s** | **166.4 s** |
 | `osmos-evo-1017` | 32.6 / **37.4** / 34.2 / 33.4 tok/s | 17.8 / 24.2 / 30.1 / **34.6 tok/s** | 519.8 s |
@@ -302,7 +308,7 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 
 ## How it works
 
-- **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all seven model families (`ink2`, `q4x`, `lfm3`, `q35`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
+- **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all six model families (`ink2`, `q4x`, `lfm3`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
 - **Shared expert cache (the membrane):** dense weights stay in GPU memory while routed experts share one LRU cache auto-sized to available RAM (leaving 8 GiB free via `--fill`). Calibration preloads hot experts; misses stream via `O_DIRECT` into registered host memory scheduled by [libevt](https://github.com/mrsirg97-rgb/libevt), with separate prompt read pools so prefills never evict decode's hot experts.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, DS4, and MiniCPM5 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
@@ -354,7 +360,7 @@ Generate token files for any pack with `bin/osmos-api --tokenize --model <first 
 | `include/osmos/` | Public C headers, each with its contract in a trailing comment |
 | `src/model/`, `src/mem/` | GGUF, weights, Engram, `moe_route`; `KvPool`, expert membrane cache, and `O_DIRECT` readers |
 | `src/run/`, `src/ds4/`, `src/q4x/` | Unified engine interface and sizing; DeepSeek forward/drafter; Qwen forward/drafters |
-| `src/ink2/`, `src/hy4/`, `src/lfm3/`, `src/q35/`, `src/mc5/`, `src/lsa/` | Inkling-2, Hy4-flash, LFM3 (`osmos1.7b`), Qwen3.5, MiniCPM5, and LSA |
+| `src/ink2/`, `src/hy4/`, `src/lfm3/`, `src/mc5/`, `src/lsa/` | Inkling-2, Hy4-flash, LFM3 (`osmos1.7b`), MiniCPM5, and LSA |
 | `src/serve/`, `src/text/`, `src/cpu/`, `src/npu/` | Conversation slots; tokenizers & chat templates; AVX-512 CPU lane; XRT NPU |
 | `kernels/` | HIP/CUDA-portable kernels (`port.h`) and shared arithmetic contracts (`lane.h`, `quant.h`) |
 | `tests/`, `tests/gpu/`, `tests/api/` | Host tests, GPU/whole-model bit-exactness tests, HTTP API tests |

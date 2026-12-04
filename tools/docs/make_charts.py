@@ -5,7 +5,7 @@ Usage:
     python3 tools/docs/make_charts.py
 
 Outputs light and dark 200-DPI PNGs into docs/charts/ for GitHub <picture> embedding:
-    - multi_stream_scaling-{light,dark}.png   (1 vs 4 vs 8 concurrent streams, all 7 packs)
+    - multi_stream_scaling-{light,dark}.png   (1 vs 4 vs 8 concurrent streams, all 8 packs)
     - depth_scaling-{light,dark}.png          (prompt processing & plain decode vs context depth)
     - session_speed-{light,dark}.png          (single-stream real coding session replay)
     - quality_eval-{light,dark}.png           (HumanEval-164, GSM8K-100, Agent-Tool-20)
@@ -43,6 +43,7 @@ THEMES = {
         "models": {
             "osmos1.7b":  "#7C3AED",  # Violet
             "MiniCPM5":   "#DC2626",  # Crimson Red
+            "Qwen4-35B":  "#B45309",  # Rich Gold/Amber
             "Ink2-Mini":  "#0284C7",  # Sky Blue
             "Qwen3.8":    "#059669",  # Emerald
             "DeepSeek":   "#EA580C",  # Orange
@@ -67,6 +68,7 @@ THEMES = {
         "models": {
             "osmos1.7b":  "#C084FC",  # Soft Violet
             "MiniCPM5":   "#F87171",  # Bright Coral Red
+            "Qwen4-35B":  "#FACC15",  # Bright Gold
             "Ink2-Mini":  "#38BDF8",  # Sky Cyan
             "Qwen3.8":    "#34D399",  # Mint Emerald
             "DeepSeek":   "#FB923C",  # Bright Orange
@@ -112,23 +114,24 @@ def make_multi_stream(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig = plt.figure(figsize=(13.0, 5.2), dpi=200)
-    gs = gridspec.GridSpec(1, 2, width_ratios=[5.5, 1.35], wspace=0.20)
+    fig = plt.figure(figsize=(13.8, 5.2), dpi=200)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[6.4, 1.35], wspace=0.19)
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1])
 
     # MoE models (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
         "MiniCPM5\n15B · 32K",
+        "Qwen4-35B\n35B · 32K",
         "Qwen3.8\n177B · 32K*",
         "Ink2-Mini\n26B · 1M",
         "DeepSeek\n768B · 32K",
         "Hy4-flash\n220B · 1M",
         "Ink2-Small\n512K q8",
     ]
-    s1_f = [87.2, 40.1, 35.5, 26.5, 18.4, 14.7]
-    s4_f = [164.6, 78.1, 73.1, 50.6, 44.2, 26.9]
-    s8_f = [209.1, 109.6, 97.9, 63.5, 52.1, 19.9]
+    s1_f = [87.2, 61.4, 40.1, 35.5, 26.5, 18.4, 14.7]
+    s4_f = [164.6, 114.6, 78.1, 73.1, 50.6, 44.2, 26.9]
+    s8_f = [209.1, 170.9, 109.6, 97.9, 63.5, 52.1, 19.9]
 
     x = np.arange(len(labels_f))
     w = 0.255
@@ -204,12 +207,13 @@ def make_depth_scaling(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    # Uniform v0.22.0 / v0.23.0 depth sweep (4K, 16K, 32K, 64K, 128K; +250K for osmos1.7b)
+    # Uniform v0.22.0 / v0.23.0 / v0.24.0 depth sweep (4K, 16K, 32K, 64K, 128K; +250K for osmos1.7b)
     d_base = [4, 16, 32, 64, 128]  # K tokens
 
     pp_v22 = {
         "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [6962.4, 4719.2, 4426.6, 4268.5, 4138.6, 3983.8]),
         "MiniCPM5":   (d_base, [3231.2, 2566.8, 1996.9, 1344.5, 813.3]),
+        "Qwen4-35B":  (d_base, [1385.5, 1300.8, 1271.7, 1217.9, 1148.8]),
         "Ink2-Mini":  (d_base, [1390.2, 1350.7, 1299.1, 1203.3, 1034.3]),
         "Qwen3.8":    (d_base, [939.1,  878.9,  856.0,  830.4,  791.2]),
         "Hy4-flash":  (d_base, [411.3,  517.9,  537.8,  545.0,  538.1]),
@@ -220,6 +224,7 @@ def make_depth_scaling(mode):
     # Measured full-prompt 0->D endpoints (256K-1M at performance)
     pp_ext = {
         "MiniCPM5":   ([128, 256],      [813.3,  458.0]),
+        "Qwen4-35B":  ([128, 256],      [1148.8, 1041.9]),
         "Ink2-Mini":  ([128, 256, 512], [1034.3, 776.1, 522.9]),
         "Qwen3.8":    ([128, 508],      [791.2,  639.4]),
         "Hy4-flash":  ([128, 1014],     [538.1,  406.6]),
@@ -231,6 +236,7 @@ def make_depth_scaling(mode):
     dec_v22 = {
         "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [97.90, 90.53, 89.85, 89.02, 86.01, 83.11]),
         "MiniCPM5":   (d_base, [61.61, 56.17, 52.87, 45.57, 33.58]),
+        "Qwen4-35B":  (d_base, [44.07, 43.11, 42.83, 41.57, 39.36]),
         "Qwen3.8":    (d_base, [30.20, 29.85, 29.40, 28.66, 27.36]),
         "Ink2-Mini":  (d_base, [28.76, 27.56, 26.25, 23.73, 19.89]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
@@ -239,6 +245,7 @@ def make_depth_scaling(mode):
     }
     dec_ext = {
         "MiniCPM5":   ([128, 256], [33.58, 23.34]),
+        "Qwen4-35B":  ([128, 256], [39.36, 36.17]),
     }
 
     fig = plt.figure(figsize=(13.8, 5.8), dpi=200)
@@ -250,10 +257,10 @@ def make_depth_scaling(mode):
     ax_pp.set_xscale("log", base=2)
     ax_pp.set_yscale("log")
 
-    order = ["osmos1.7b", "MiniCPM5", "Ink2-Mini", "Qwen3.8", "Hy4-flash", "DeepSeek", "Ink2-Small"]
+    order = ["osmos1.7b", "MiniCPM5", "Qwen4-35B", "Ink2-Mini", "Qwen3.8", "Hy4-flash", "DeepSeek", "Ink2-Small"]
     markers = {
-        "osmos1.7b": "o", "MiniCPM5": "X", "Ink2-Mini": "s", "Qwen3.8": "^",
-        "Hy4-flash": "D", "DeepSeek": "v", "Ink2-Small": "P",
+        "osmos1.7b": "o", "MiniCPM5": "X", "Qwen4-35B": "*", "Ink2-Mini": "s",
+        "Qwen3.8": "^", "Hy4-flash": "D", "DeepSeek": "v", "Ink2-Small": "P",
     }
 
     handles = []
@@ -280,6 +287,7 @@ def make_depth_scaling(mode):
     pp_tags = {
         "osmos1.7b":  (250,  3983.8, "3,984", (6, 2)),
         "MiniCPM5":   (256,  458.0,  "458",   (0, -16)),
+        "Qwen4-35B":  (256,  1041.9, "1,042", (6, 3)),
         "Ink2-Mini":  (512,  522.9,  "523",   (6, -2)),
         "Qwen3.8":    (508,  639.4,  "639",   (6, 2)),
         "Hy4-flash":  (1014, 406.6,  "407",   (6, 0)),
@@ -348,8 +356,16 @@ def make_depth_scaling(mode):
         fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="center",
     )
     ax_dec.annotate(
-        "33.6", xy=(128, 33.58), xytext=(5, 7), textcoords="offset points",
-        fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="left",
+        "44.1", xy=(4, 44.07), xytext=(0, 7), textcoords="offset points",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-35B"], ha="center",
+    )
+    ax_dec.annotate(
+        "36.2 @ 256K", xy=(256, 36.17), xytext=(6, 1), textcoords="offset points",
+        fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-35B"], va="center",
+    )
+    ax_dec.annotate(
+        "33.6", xy=(128, 33.58), xytext=(10, 0), textcoords="offset points",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="left", va="center",
     )
     ax_dec.annotate(
         "23.3 @ 256K", xy=(256, 23.34), xytext=(6, 1), textcoords="offset points",
@@ -394,11 +410,11 @@ def make_depth_scaling(mode):
     fig.legend(
         handles=handles, labels=order,
         loc="upper center", bbox_to_anchor=(0.5, 0.918),
-        ncol=7, frameon=False, fontsize=9.1, handlelength=1.8, columnspacing=1.3,
+        ncol=8, frameon=False, fontsize=8.8, handlelength=1.6, columnspacing=1.0,
     )
     fig.text(
         0.5, 0.014,
-        "Solid lines: uniform sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; v0.22.0 / MiniCPM5 v0.23.0)  ·  "
+        "Solid lines: uniform sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; v0.22.0 / MiniCPM5 v0.23.0 / Qwen4-35B v0.24.0)  ·  "
         "Dashed extensions: measured 256K–1M endpoints\n"
         "Plain decode isolates per-architecture KV scaling without draft acceptance variance (see table below for drafted decode)",
         ha="center", va="bottom", fontsize=7.9, color=t["muted"], linespacing=1.4,

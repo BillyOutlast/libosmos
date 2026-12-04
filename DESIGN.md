@@ -8246,3 +8246,70 @@ engine & KV isolation checks (all clean):
   **59%** on 32 decode steps), and a 3-process concurrent HIP stress test (`0.33%-1.00%` CPU across all 3 processes,
   max step within 2 ms of kernel duration, 0 stalls).
 
+### 0.24.0: Qwen4-35B-A3B (`qwen4exp`), external Engram, inline MTP, and pure `q35` removal (2026-12-04)
+
+**architecture & differences from Qwen3.8-Flash-Next (`src/q4x/`):**
+- same `qwen4exp` architecture (`3:1` Gated DeltaNet + QSA block-sparse attention, 4-stream hyper-connections, layer-1
+  PLE Engram, MTP next-token head), sized at 40 backbone layers (`10 x (3 DeltaNet + 1 QSA)`) + 1 inline MTP layer
+  (`blk.40`, `nextn_predict_layers = 1`), `D = 2048`, `hc = 4`, `hc_rank = 256`, `H = 16`, `KV = 2`, `head_dim = 256`,
+  `rope_dim = 64` (`[11, 11, 10, 0]`, `freq_base = 1e7`), QSA `4 x 128` (`compress_ratio = 4`, `top_k = 2048`),
+  DeltaNet `16 x 128` K / `32 x 128` V (`inner = 4096`), `256` routed + `1` shared expert (`ff = 512`, `K = 8`),
+  PLE `(128, 160003584)` (`ngram = 3`, `8` heads/ngram = `16 x 128 = 2048`), native **1M** (`1,048,576`) context.
+- fused Qwen4 matrices (`hc_{attn,ffn}_down_inject`: `[down (r); inject (hc)]`, `attn_qkv_gate`: `[qkv (ch); gate (in)]`,
+  `ssm_beta_alpha`: `[beta (vh); alpha (vh)]`) accepted beside Qwen3.8's split tensors via `Pair` in `src/q4x/weights.c`
+  and row-offset slicing (`dev_at`) in `src/q4x/hip_q4x_layers.c`, matching `llama.cpp`'s `qwen4exp.cpp`.
+- quant & row-decode support: `q4x_rows` extended to `Q5_1`, `Q4_K`, `Q5_K`, `BF16` (`Q4X_ROWS_TYPES`, bit-exact
+  against `quant_dequant` in `test_qtype_gpu`), `Q5_K` added to `QTYPE_EMBED` (`token_embd.weight` in `UD-Q4_K_M`),
+  and `ple_conv1d.weight` (`F16`/`BF16`) widened once at load to F32 (`q4x_ple_conv`).
+- external Engram (`--engram`, `osmos.json` `"engram"`, `q4x_weights_create_with`, `quant_report_with`) falls back to
+  shard 1 alone (`gguf_header`) when shard 2 (`-00002-of-00002`) is absent; inline MTP activates via `--dspark inline`
+  (or model path) without uploading `blk.40` when unused, and standalone Q8_0 MTP files carrying redundant
+  `token_embd`/`output` copies are validated and skipped at upload.
+- `qwen4` tokenizer (`src/text/tokenizer.c`): `pretok_split_qwen35` + `ignore_merges = true` — **10,424 / 10,424**
+  tokens of `DESIGN.md` bit-for-bit identical to `llama_tokenize`. Chat dialect (`src/text/chat_qwen4.c`,
+  `tests/test_chat_qwen4.c`): leading effort system turn (`xhigh` / `high` / `low` / `off`, mapping `none` -> `off`),
+  verbatim user system turns, `<|im_start|>tool` turns reordered by `tool_call_id`, `preserve_thinking` on by default.
+- pure `q35` removed (`src/q35/`, `include/osmos/q35/`, `src/run/hip_engine_q35.c`, `tests/gpu/test_q35_*`,
+  `tools/convert/q35_ref.py`); shared `attn_core_q35.h` / `q35_ops.h` kept for `lfm3`.
+
+**fidelity vs `llama.cpp` (`LLM_ARCH_QWEN4EXP`, `UD-Q4_K_M`, 4,096 tokens of `DESIGN.md`, `KV=q8_0`, step 512):**
+- `llama.cpp` (`llama_ref`, `NGL=99 KV=q8_0`): PPL **7.2694** (mean log-prob `-1.98367`).
+- `osmos` (`q4x_kld`): PPL **7.2423** (`-1.97994`), KL mean **0.025209**, median **0.010124**, p99 **0.190343**,
+  top-1 agreement **92.38%** — flat before and after QSA engages at 2,048 tokens (`[0, 512)` 0.0316 / 93.4%,
+  `[512, 2048)` 0.0242 / 92.7%, `[2048, 3072)` 0.0223 / 90.9%, `[3072, 4095)` 0.0265 / 92.9%).
+- `q4x_kld` with `ENGRAM=BF16 STREAM=1`: PPL **7.2576** (`-1.98205`).
+
+**Engram & MTP ablation (`UD-Q4_K_M`, 1K prompt / 256 decode, Strix Halo `performance`):**
+- active backbone traffic is **3.190 GB/tok** (`1,077.7 MB` Q8_0 DeltaNet, `629.7 MB` 8/256 routed experts, `540.3 MB`
+  Q8_0 `output.weight`, `366.4 MB` Q8_0 HC mixers, `315.9 MB` attention+indexer, `134.0 MB` shared expert) + ~126 MB
+  DeltaNet state R/W (~3.32 GB/tok -> ~64 tok/s theoretical roof at 212 GB/s; plain decode hits 70% of roof).
+
+| config | load | pp1024 | dec256 | acceptance | hash |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `IQ4_NL` plain | 6.5 s | 1,402.1 t/s | 45.1 t/s | — | `8beee394a362888a` |
+| `IQ4_NL` inline MTP (`Q5_K`) | 6.6 s | 1,335.3 t/s | 61.9 t/s | 122/225 (54.2%) | `8beee394a362888a` |
+| `IQ4_NL` standalone MTP (`Q8_0`) | 6.8 s | 1,321.4 t/s | 62.4 t/s | 123/224 (54.9%) | `8beee394a362888a` |
+| `BF16` resident plain | 15.0 s | 1,385.9 t/s | 45.1 t/s | — | `22ca959a5461c5f1` |
+| `BF16` resident inline MTP | 13.4 s | 1,318.1 t/s | 65.5 t/s | 129/207 (62.3%) | `22ca959a5461c5f1` |
+| `BF16` resident standalone `Q8_0` MTP | 13.9 s | 1,307.6 t/s | 65.0 t/s | 129/212 (60.8%) | `22ca959a5461c5f1` |
+| **`BF16` `--stream-ngram` inline MTP** | **4.8 s** | **1,334.8 t/s** | **65.2 t/s** | **129/207 (62.3%)** | `22ca959a5461c5f1` |
+
+why the shipped pack (`qwen4-35b-a3b`) streams `BF16` Engram and uses inline `Q5_K` MTP: lossless `BF16` lifts MTP
+acceptance by +8 pts (`54.2% -> 62.3%`, `61.9 -> 65.5 tok/s`); `--stream-ngram` saves 41 GB of RAM/VRAM and cuts cold
+load from 13.4 s to 4.8 s at identical speed and bit-exact output; inline `Q5_K` MTP beats standalone `Q8_0` MTP with
+no extra 2 GB file. `int8` decode beats `--no-int8` (`44.6 / 60.2` vs `42.8 / 57.1 tok/s`). at 1M native context:
+`39.14 GiB` resident (`70.49 GiB` free; 1M KV pool `13.06 GiB`), `21.88 GiB` minimum streamed (`gpu_gib: 22`).
+
+**shipped pack benchmarks (Strix Halo 128 GB, `performance`, 0 hash diffs across all runs):**
+- **depth sweep (`max_context=1048576`):** `4K / 16K / 32K / 64K / 128K / 256K` prefill **1,385.5 / 1,300.8 / 1,271.7 /
+  1,217.9 / 1,148.8 / 1,041.9 tok/s**, plain decode **44.07 / 43.11 / 42.83 / 41.57 / 39.36 / 36.17 tok/s** (−10.7%
+  4K->128K). drafted sweep (`1K / 16K / 64K / 128K`, fresh `spec=1` prefill): **64.5 / 72.4 / 65.5 / 63.0 tok/s**
+  (53.2–61.2% acc, 100% bit-exact vs plain).
+- **`decode_bench.py` (32K, S=1/2/4/8):** plain **42.0 / 66.3 / 88.8 / 148.0 tok/s** (3.53x), drafted **61.4 / 93.2 /
+  114.6 / 170.9 tok/s** (2.79x, 54.7–81.6% acc).
+- **`throughput_bench.py` (32K, SSD slots, S=1/2/4/8, 32/32 turns bit-exact):** drafted **62.9 / 80.4 / 82.6 / 103.6
+  tok/s** (`S=8` wall 148.2 s, 76% acc, 74.8 GiB free), plain **43.9 / 64.0 / 67.8 / 85.7 tok/s** (`S=8` wall 166.8 s).
+- **`agent_bench.py` (4 agents x 8 turns, 32/32 bit-exact, 28/28 in-place):** **146.2 s** wall drafted (**165.6 s**
+  plain), first token p50 **1.42 s** / p95 **17.19 s**, turn done p50 **14.32 s** / p95 **30.69 s**.
+- Qwen3.8 regression check: `test_engine_q4x_gpu` and all five `test_q4x_*_gpu` component tests pass unchanged.
+
