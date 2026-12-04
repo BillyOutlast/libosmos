@@ -32,7 +32,7 @@ void hy4_forward_destroy(Hy4Forward *f)
   if (!f)
     return;
   if (f->st)
-    hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
+    gpu_stream_drain((void *)f->st), hipStreamDestroy((hipStream_t)f->st);
   gpu_event_destroy(f->wait_ev);
   hy4_dfly_free(f);
   for (int l = 0; l < HY4_MAX_LAYERS; l++)

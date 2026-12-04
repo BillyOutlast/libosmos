@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.23.1]: KFD blocking-sync wait hardening, `dec16` dispatch guard, and MiniCPM5 DSpark seed fallback
+
+A reliability & hardening release after `0.23.0`: no serving-math change on normal inputs; every pack's ids hash the same.
+
+- **Concurrent-HIP wait stall fix (`src/run/hip_gpu.c`, every family's waits):** under concurrent HIP processes on
+  ROCm/KFD, `hipDeviceScheduleBlockingSync`'s sleeping wait (`hipStreamSynchronize` / `hipEventSynchronize`) could lose
+  its interrupt wakeup and stall a prefill chunk for 20+ minutes while the GPU sat idle. The engine no longer sleeps in
+  the runtime: `gpu_event_wait(ev, spin)`, `gpu_stream_wait` and the new `gpu_stream_drain(stream)` (`hipStreamQuery`
+  polled: no event recorded - a record per drain measured 2% of osmos1.7b's decode) poll for 50 µs, then with a bounded
+  `nanosleep` backoff (`50 µs` → `1 ms`): 2-5% of a core on a 300 ms wait (`test_sleep_gpu`, a drain that does not wait
+  caught), **1%** on a 16.1 s DeepSeek prompt (`test_wait_gpu`), and 0.33%–1.00% across 3 concurrent HIP processes with
+  zero stalls. Every stream and event wait in `src/` (all seven families' steps, drafts, LSA closes, state loads,
+  teardown: 45 sites) goes through them; Hy4's step drain spins on a decode step, as DS4's and MiniCPM5's already do.
+  Left on the runtime: `hipDeviceSynchronize` (no event to poll: a failed step's drain, profiling, load-time work) and
+  ROCr's own waits (a lazily loaded code object's copy).
+- **DSpark seed precision & overflow safety (`src/mc5/hip_mc5_draft.c`):** `mc5_dspark_seed` runs decode-sized rounds
+  (`n <= MV_MAX_TOKENS`) in F32 on the matvec, and prompt-sized chunks on matrix cores with f16 overflow detection that
+  transparently falls back to F32 matvec (no unchecked values in the drafter rings, never refused).
+- **Attention dispatch & coverage (`kernels/attn_core.hip`, `tests/gpu/test_attn_dec16_gpu.hip`):** tightened
+  `is_dec16_desc` to explicitly check `dv == 128`, `Q8_0` K/V rows, gated attention, and no term/sink; added
+  `test_attn_dec16_gpu` (85 checks against F64 across 128/4,096/4,608 chunk edges, bit-exact `nt=8 == 8x nt=1`,
+  batched runs, and shuffled pages).
+- **MiniCPM5 long-context audit (`DESIGN.md` "0.23.1"):** multi-needle recall scores **10/10** at 32K (`49.7 tok/s`)
+  and **10/10** at 128K (`37.4 tok/s`), dropping to **5/10** greedy / `0/10` default at 256K (`55.5–60.6 tok/s`, and
+  **5/10** on non-repeating `calibration3.txt`) and **1/10** at 502K (`spec=0` bit-identical to `spec=1`). Verified
+  against `llama-server` (F16 KV, same 264K prompt: `0/10` default & `0/10` greedy, `24.3 min` prefill vs `osmos` ~9 min,
+  `20.7 tok/s` decode) and F64 attention tests up to 501K keys — confirming a model capability boundary past ~128K–180K
+  distance (matching OpenBMB's 128K long-context RL/evals and unscaled `rope_theta = 5e6`), not an engine defect.
+- **Docs:** tightened MiniCPM5 wording in `README.md` (batched drafters list, multi-needle recall row).
+
 ## [0.23.0]: MiniCPM5-15B-A2.5B, day one - OpenBMB's Q8_0 with its DSpark drafter, 512K native
 
 A new family: OpenBMB's MiniCPM5-15B-A2.5B (`minicpm5_moe`, Apache-2.0), public 2026-12-03, served from OpenBMB's own

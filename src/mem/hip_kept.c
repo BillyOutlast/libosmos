@@ -5,6 +5,7 @@
 
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/run/gpu.h"
 
 const float *kept_row(const KeptView *k, uint32_t row)
 {
@@ -22,7 +23,7 @@ const char *kept_greedy(const KeptView *k, uint32_t row0, uint32_t n, int32_t *i
   int32_t *out = k->host_ids ? k->host_ids : ids;
   if (!ops_argmax(k->logits + (uint64_t)k->slot[row0] * k->V, k->V, n, k->V, k->dev_ids, k->argmax, k->stream) ||
       hipMemcpyAsync(out, k->dev_ids, n * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
-      !(k->settle ? k->settle(k->settle_ctx) : hipStreamSynchronize(st) == hipSuccess))
+      !(k->settle ? k->settle(k->settle_ctx) : gpu_stream_drain(st)))
     return "a GPU call failed (the greedy pick)";
   if (out != ids)
     memcpy(ids, out, n * 4);

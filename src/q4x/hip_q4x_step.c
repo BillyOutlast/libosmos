@@ -10,7 +10,7 @@
 /* a step: the tokens' embedding into hc streams, their n-gram rows, the layers, the end mixer, the logits - every
    sequence's tokens at once through the weights, each sequence's own through its own (its runs: Q4xRun) */
 
-bool q4x_pin_wait(Q4xForward *f) { return hipEventSynchronize(f->pin_free) == hipSuccess; }
+bool q4x_pin_wait(Q4xForward *f) { return gpu_event_wait(f->pin_free, false); }
 
 bool q4x_pin_sent(Q4xForward *f) { return hipEventRecord(f->pin_free, NULL) == hipSuccess; }
 

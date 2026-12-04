@@ -11,6 +11,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/gpu.h"
 #include "hy4_impl.h"
 #include "osmos/err.h"
 
@@ -35,11 +36,11 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   double t0 = f->pf.on > 1 ? hy4_now() : 0;
   bool ok = embed(f, n);
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
-    ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess, f->pf.part_s[6] += hy4_now() - t0;
+    ok = gpu_stream_drain((void *)f->st), f->pf.part_s[6] += hy4_now() - t0;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     ok = hy4_layer(f, run, runs, n, l, read);
-    if (ok && f->tap && (ok = hipStreamSynchronize(f->st) == hipSuccess))
+    if (ok && f->tap && (ok = gpu_stream_drain(f->st)))
       f->tap(f->tap_arg, l, f->h, n, hc, D);
   }
   const bool dense_kept = kept == n;
@@ -69,7 +70,7 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   ok = ok && (!kept || (f->head8 ? hy4_mat_raw(f, QTYPE_Q8_0, f->head8, V, D, f->xn, kept, f->logits, read)
                                  : hy4_mat(f, f->w->output, V, D, f->xn, kept, f->logits, read)));
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
-    ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess, f->pf.part_s[7] += hy4_now() - t0;
+    ok = gpu_stream_drain((void *)f->st), f->pf.part_s[7] += hy4_now() - t0;
   return ok;
 }
 
@@ -140,7 +141,9 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   ok = ok && launches(f, run, runs, n, kept, read);
   ok = ok && overflow_read(&f->ovf, f->st);
   /* one sync, whatever failed: the flags read, and the kernels done before membrane_end lets their experts go */
-  const bool drained = hipStreamSynchronize(f->st) == hipSuccess;
+  const bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
+  if (!drained)
+    (void)gpu_stream_drain(f->st);
   ok = ok && drained;
   if (f->pf.on)
     f->pf.steps++, f->pf.dsteps += read == (f->pf.on > 2), f->pf.tokens += n, f->pf.step_s += hy4_now() - pf0;

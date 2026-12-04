@@ -11,6 +11,7 @@
 #include "osmos/err.h"
 #include "osmos/mem/npu_chunk.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/gpu.h"
 
 #define DS4_NPU_MAX_BATCH 192u
 #define DS4_NPU_MAX_TAILS 64u
@@ -208,7 +209,7 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
       return osmos_fail(err, "the NPU: empty chunk");
     if (off > 0 && !pack_chunk(f, kind, off, chunk))
       return osmos_fail(err, "the NPU's chunk packing failed");
-    if (hipEventSynchronize(f->npu_packed) != hipSuccess)
+    if (!gpu_event_wait(f->npu_packed, false))
       return osmos_fail(err, "the NPU's packing failed");
     uint32_t n_tails = 0;
     for (uint32_t p = 0; p < chunk; p++)
@@ -229,7 +230,7 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
     if (off < parts && n_tails)
     {
       /* ensure tail staging buffers are copied before the next chunk overwrites them */
-      if (hipEventRecord(f->npu_packed, NULL) != hipSuccess || hipEventSynchronize(f->npu_packed) != hipSuccess)
+      if (hipEventRecord(f->npu_packed, NULL) != hipSuccess || !gpu_event_wait(f->npu_packed, false))
         return osmos_fail(err, "the NPU's tail sync failed");
     }
   }

@@ -9,6 +9,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/lsa_close.h"
 #include "osmos/lsa.h"
+#include "osmos/run/gpu.h"
 
 #define F sizeof(float)
 
@@ -63,7 +64,7 @@ static void close_range(void *arg, uint64_t r0, uint64_t r1)
 /* a job: its copy waited for, each block bucketed independently (bit-exact in parallel), the buckets to the device */
 static bool run(LsaCloser *c, Slot *s)
 {
-  if (hipEventSynchronize(s->copied) != hipSuccess)
+  if (!gpu_event_wait(s->copied, false))
     return false;
   if (s->k > 1)
   {
@@ -90,13 +91,13 @@ static bool run(LsaCloser *c, Slot *s)
                          (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) != hipSuccess)
         return false;
     }
-    return hipStreamSynchronize(c->st) == hipSuccess;
+    return gpu_stream_drain(c->st);
   }
   return hipMemcpyAsync(s->dev_cent, s->cent, (uint64_t)s->k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) ==
              hipSuccess &&
          hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) ==
              hipSuccess &&
-         hipStreamSynchronize(c->st) == hipSuccess;
+         gpu_stream_drain(c->st);
 }
 
 static void *work(void *arg)
@@ -245,7 +246,7 @@ bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k
   if (!copied || hipEventRecord(s->copied, (hipStream_t)stream) != hipSuccess)
   {
     if (any_copied)
-      (void)hipStreamSynchronize((hipStream_t)stream);
+      (void)gpu_stream_drain((void *)stream);
     pthread_mutex_lock(&c->mu);
     c->free_slot[i] = true;
     pthread_mutex_unlock(&c->mu);

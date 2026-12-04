@@ -10,6 +10,7 @@
 #include "osmos/gpu/hy4_ops.h"
 #include "hy4_impl.h"
 #include "osmos/err.h"
+#include "osmos/run/gpu.h"
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR])
 {
@@ -178,7 +179,7 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
   if (why)
     return refuse(s, err, why);
-  if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return refuse(s, err, "a GPU call failed (the page table upload)");
   for (int j = 0; j < HISTORY && h.pos > j; j++)
     s->tokens[h.pos - 1 - j] = h.last[j];

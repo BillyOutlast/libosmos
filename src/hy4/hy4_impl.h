@@ -18,6 +18,7 @@
 #include "osmos/mem/rowstream.h"
 #include "osmos/model/engram.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/run/gpu.h"
 
 #define F sizeof(float)
 #define HY4_ROW_THREADS 64  /* the Engram rows' readers (rowread's threads): a cold prompt step's ~50,000 random rows SSD-bound - 64 deep (8: 305 ms a 1,024-token step on wiki, 153 on code; 32: 124 / 92; 64: 71 on code) */
@@ -259,7 +260,7 @@ static inline bool hy4_part_done(Hy4Forward *f, int k, double *t)
   if (f->pf.read != (f->pf.on > 2))  /* the steps timed: a decode's (2), a prompt's (3) - never both, so no
                                          unsynced part of the other kind lands in a timed one */
     return true;
-  const bool ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+  const bool ok = gpu_stream_drain((void *)f->st);
   const double now = hy4_now();
   f->pf.part_s[k] += now - *t, *t = now;
   return ok;
@@ -270,7 +271,7 @@ static inline bool hy4_draft_part(Hy4Forward *f, int k, double *t)
 {
   if (f->pf.on < 2)
     return true;
-  const bool ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+  const bool ok = gpu_stream_drain((void *)f->st);
   const double now = hy4_now();
   f->pf.part_s[k] += now - *t, *t = now;
   return ok;

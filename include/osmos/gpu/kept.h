@@ -18,7 +18,7 @@ typedef struct KeptView
   void *stream;         /* the stream the pick is queued on (NULL: the default) */
   int32_t *host_ids;    /* pinned host memory the picks are copied into, or NULL: straight into the caller's ids */
   bool (*settle)(void *ctx); /* the family's wait for the stream's work (DeepSeek's spins on a decode's), */
-  void *settle_ctx;          /* or NULL: hipStreamSynchronize */
+  void *settle_ctx;          /* or NULL: gpu_stream_drain */
 } KeptView;
 
 /* row's logits (device, V floats), NULL for a row past rows or not kept */

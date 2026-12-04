@@ -88,7 +88,7 @@ static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t 
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
   if (hipMemcpyAsync(f->pin_idx, f->idx, (size_t)nk * 4, hipMemcpyDeviceToHost, (hipStream_t)f->st) != hipSuccess ||
       hipMemcpyAsync(f->pin_w, f->wtok, (size_t)nk * F, hipMemcpyDeviceToHost, (hipStream_t)f->st) != hipSuccess ||
-      hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+      !gpu_stream_drain((void *)f->st))
     return false;
   MoeRoute rt = {f->h_by, (uint32_t *)f->h_sidx, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E,
                  f->h_rgidx, f->h_rhidx, f->h_estart, 0, 0};

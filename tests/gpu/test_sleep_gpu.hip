@@ -1,6 +1,7 @@
 // the forward's waits for the GPU sleep (osmos/run/gpu.h): a kernel busy for ~300 ms, waited for as the forward waits
-// (hipStreamSynchronize, hipEventSynchronize), the thread's CPU time against the wall - spinning burns ~all of it, a
-// sleep a few percent; set where a binary sets it - before its first kernel (after one it does not take: measured).
+// (hipStreamSynchronize, hipEventSynchronize, gpu_stream_wait, gpu_stream_drain), the thread's CPU time against the
+// wall - spinning burns ~all of it, a sleep a few percent; set where a binary sets it - before its first kernel (after
+// one it does not take: measured).
 // NO_SLEEP=1: the wait as before it, which must spin (the test's own check that it can tell).
 #include <hip/hip_runtime.h>
 
@@ -31,20 +32,25 @@ static double thread_cpu() {
 }
 
 /* a 300 ms kernel waited for by `how`: the thread's CPU share of the wall */
-static double share(uint32_t* out, uint64_t ticks, bool event) {
+static double share(uint32_t* out, uint64_t ticks, int how) {
+  static const char* const name[] = {"the stream", "an event", "gpu_stream_wait(sleep)", "gpu_stream_wait(spin)",
+                                     "gpu_stream_drain"};
   hipEvent_t ev;
   CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming) == hipSuccess);
   *out = 0;
   const double c0 = thread_cpu();
   const auto t0 = std::chrono::steady_clock::now();
   busy<<<1, 1>>>(out, ticks);
-  CHECK(event ? hipEventRecord(ev, NULL) == hipSuccess && hipEventSynchronize(ev) == hipSuccess
-              : hipStreamSynchronize(NULL) == hipSuccess);
+  CHECK(how == 0   ? hipStreamSynchronize(NULL) == hipSuccess
+        : how == 1 ? hipEventRecord(ev, NULL) == hipSuccess && hipEventSynchronize(ev) == hipSuccess
+        : how == 2 ? gpu_stream_wait(ev, NULL, false)
+        : how == 3 ? gpu_stream_wait(ev, NULL, true)
+                   : gpu_stream_drain(NULL));
   const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), cpu = thread_cpu() - c0;
   CHECK(*out == 7 && wall > 0.25);
   CHECK(hipEventDestroy(ev) == hipSuccess);
-  std::printf("  a %.0f ms kernel, waited on %s: the thread's CPU %.1f ms (%.0f%% of the wall)\n", wall * 1e3,
-              event ? "an event" : "the stream", cpu * 1e3, 100 * cpu / wall);
+  std::printf("  a %.0f ms kernel, waited on %s: the thread's CPU %.1f ms (%.0f%% of the wall)\n", wall * 1e3, name[how],
+              cpu * 1e3, 100 * cpu / wall);
   return cpu / wall;
 }
 
@@ -60,8 +66,12 @@ int main() {
   const uint64_t ticks = (uint64_t) khz * 300;
   busy<<<1, 1>>>(out, 1); /* the first launch's own setup out of the measured ones */
   CHECK(hipDeviceSynchronize() == hipSuccess);
-  CHECK(share(out, ticks, true) < 0.1);
-  CHECK(share(out, ticks, false) < 0.1);
+  CHECK(share(out, ticks, 1) < 0.1);
+  CHECK(share(out, ticks, 0) < 0.1);
+  CHECK(share(out, ticks, 2) < 0.1);
+  CHECK(share(out, ticks, 3) > 0.5);
+  CHECK(share(out, ticks, 4) < 0.1);
+  CHECK(share(out, ticks, 4) < 0.1); /* again: no state kept between drains */
   CHECK(hipFree(d) == hipSuccess && hipHostFree(out) == hipSuccess);
   std::printf("[test_sleep_gpu] ok\n");
   return 0;

@@ -53,6 +53,7 @@ typedef cudaEvent_t hipEvent_t;
 #define hipEventRecord cudaEventRecord
 #define hipEventSynchronize cudaEventSynchronize
 #define hipEventQuery cudaEventQuery
+#define hipStreamQuery cudaStreamQuery
 #define hipEventElapsedTime cudaEventElapsedTime
 #define hipLaunchKernel cudaLaunchKernel
 
