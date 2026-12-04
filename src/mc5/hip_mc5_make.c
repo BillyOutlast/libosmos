@@ -85,8 +85,14 @@ void mc5_forward_destroy(Mc5Forward *f)
 {
   if (!f)
     return;
+  if (f->s2)
+    gpu_stream_drain((void *)f->s2), hipStreamDestroy((hipStream_t)f->s2);
   if (f->st)
     gpu_stream_drain((void *)f->st), hipStreamDestroy((hipStream_t)f->st);
+  if (f->e_sh_in)
+    (void)hipEventDestroy(f->e_sh_in);
+  if (f->e_sh_out)
+    (void)hipEventDestroy(f->e_sh_out);
   if (f->pf.on > 1 && f->pf.steps)
   {
     static const char *const part[MC5_PARTS] = {"attn q, gate, k, v", "qk rope, kv put", "attention", "attn out",
@@ -200,7 +206,11 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
                      o->max_ctx < g->native_ctx ? o->max_ctx : g->native_ctx, Q4X_THETA_HF, &f->rope) ||
             osmos_fail(err, "the rope refused");
   ok = ok && (o->max_ctx <= g->native_ctx || osmos_fail(err, "a context past the model's native one (no YaRN here)"));
-  ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
+  ok = ok && ((hipStreamCreate((hipStream_t *)&f->st) == hipSuccess &&
+               hipStreamCreateWithFlags((hipStream_t *)&f->s2, hipStreamNonBlocking) == hipSuccess &&
+               hipEventCreateWithFlags(&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
+               hipEventCreateWithFlags(&f->e_sh_out, hipEventDisableTiming) == hipSuccess) ||
+              osmos_fail(err, "the step's streams or events not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
   ok = ok && gpu_upload_table(f->ledger, w->model, READ_PIECE, not_resident, f, &f->dev, err);
   ok = ok && (mc5_joints_make(f) || osmos_fail(err, "the joint matrices not made (GPU memory)"));
