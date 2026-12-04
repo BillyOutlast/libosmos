@@ -8187,3 +8187,62 @@ nats - rows inside tool output where both models price the true token at ~12 nat
 the reference itself with K and V through Q8_0 (--kv-q8) sits 0.55 from the plain one on hold1_0 (546 rows past a nat;
 osmos's 0.77, 703), the two per row correlated 0.56 - the Q8_0 cache's rounding moving a confused row's mass, every
 pack's cache, not this forward. the assistant's rows do not see it (0.0063).
+
+### 0.23.1: MiniCPM5 long-context needle audit & KFD blocking-sync wait hardening (2026-12-04)
+
+**MiniCPM5 multi-needle recall across depth** (`needle.py`, 10 planted codes at 5%..95% + 1 unplanted negative control
+`Harbor`, seed 7; filler `calib16k-text.txt` + `wiki10k_text.txt`, ~61K tok cycled, plus non-repeating
+`calibration3.txt` at 256K):
+
+| run | engine / KV | prompt tok | planted | unplanted | decode tok/s | notes |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 32K default (`T=1.0`) | osmos (`Q8_0`) | 34,662 | **10/10** | 1/1 | 49.66 | clean |
+| 128K default (`T=1.0`) | osmos (`Q8_0`) | 131,656 | **10/10** | 1/1 | 37.36 | clean |
+| 256K default (`T=1.0`) | osmos (`Q8_0`) | 264,183 | 0/10 | 0/1 | 60.58 | hit 4,096-tok cap looping on hallucinated "project Harp" (8 codes recalled before loop) |
+| 256K greedy (`T=0`) | osmos (`Q8_0`) | 264,183 | **5/10** | 1/1 | 55.48 | exact at 45%-95% (`Meridian`..`Granite`, <=145K dist); Saffron+Cobalt blended (`8HT9V2SE`) |
+| 256K distinct default (`T=1.0`) | osmos (`Q8_0`) | 256,538 | **5/10** | 1/1 | 62.34 | non-repeating `calibration3.txt` (exact up to 192K dist, formatted `PROJECT: Name \| CODE`); greedy looped |
+| 256K default (`T=1.0`) | `llama-server` (`F16`) | 264,183 | 0/10 | 0/1 | 20.69 | 24.3 min prefill (vs osmos ~9 min); hit 4,096-tok cap looping, same Saffron+Cobalt blend (`8HT75V2SE`) |
+| 256K greedy (`T=0`) | `llama-server` (`F16`) | 264,183 | 0/10 | 0/1 | 20.69 | degenerated into `= = = =` loop at 4,096 tok; only Cobalt/Falcon + `8HT75V2SE` recalled |
+| 502K default / greedy (`spec=1`) | osmos (`Q8_0`) | 501,943 | 1/10 | 1/1 (0/1 greedy) | 37.9 / 42.9 | `Granite` (95%, 25K dist) exact; Willow/Falcon recalled & blended (`H60UVW53`) |
+| 502K greedy (`spec=0`) | osmos (`Q8_0`) | 501,943 | 1/10 | — | 14.7 | 100% character-for-character identical to `spec=1` (256-tok check on saved slot) |
+
+engine & KV isolation checks (all clean):
+- saved 502K KV slot (`slot-34fc54fb3f69fd95`, 28 layers x 501,942 positions): 0 NaNs, 0 Infs, 0 zero scales; 0 byte
+  diffs against the 256K slot on the shared `[0, 14265)` prefix; layer 0 identical tokens at `pos=500` vs `pos=496,471`
+  give `V rel_err = 0.000000` and F64 inverse-RoPE `K rel_err = 0.0088` (Q8_0 quantization floor); all 10 planted
+  needles match the 128K slot (`L0_err = 0`, `L27 cos 0.941-0.997`, final prompt token `L27 cos = 0.9983`).
+- GPU attention against F64: `test_attn_dec16_gpu` (85/85), `test_attn_span16_gpu` (38/38 up to 41K keys, worst
+  `0.000938`), `test_attn_deep16_gpu` (26/26 up to 501K keys, worst `0.000897`, decode vs read `1.66e-5` at 501K).
+- conclusion: the 256K/502K recall dropoff is MiniCPM5-15B-A2.5B itself (independent `llama-server` with F16 KV fails
+  the same 264K prompt worse at 0/10 default & 0/10 greedy, matching OpenBMB's model card: 128K long-context RL &
+  LongBench v2 / GraphWalks 128K evals with plain unscaled RoPE `rope_theta = 5e6`, `rope_scaling = null`, despite
+  `max_position_embeddings = 524288`).
+
+**256K concurrent-HIP hang & KFD blocking-sync wait hardening (`gpu_event_wait` / `gpu_stream_wait`):**
+- incident (`api-nd256.log` + concurrent `api16k-he2.log`): while sharing the GPU with an 8-lane HumanEval run (`he2`),
+  `needle256` stalled for **1,283.1 s** (21m 23s) on chunk `[253,952, 258,048)` (entered at `01:07:47`, both
+  `mc5_step_read` and the first `mc5_dspark_seed` waiting via `gpu_stream_wait(..., false)` -> `hipStreamSynchronize`
+  under `hipDeviceScheduleBlockingSync`). at the exact second `needle256` entered that wait (`01:07:47`, `he2` req
+  71 -> 72), `he2` prompt latency dropped from `2.0-3.8 s` to `0.1-0.2 s` and stayed there until `he2` exited at
+  `01:19:40` - proving `needle256`'s GPU queue was 100% idle immediately, yet `needle256` remained blocked for another
+  9.5 min after `he2` exited before waking at `01:29:10` and completing the remaining chunks cleanly.
+- cause (inferred from the timing, not traced in the driver): ROCm/KFD `hipDeviceScheduleBlockingSync`
+  (`AMDKFD_IOC_WAIT_EVENTS`) losing its wakeup under concurrent HIP processes. a second 256K stall, caught live with
+  `rocgdb`, sat in the same kind of wait inside ROCr itself: `InterruptSignal::WaitRelaxed` under
+  `BlitKernel::SubmitLinearCopyCommand` <- `hsa_executable_freeze` (a lazily loaded code object's copy, at the first
+  DSpark seed's `q4x_df_rope` launch) - a wait no engine change reaches.
+- fix (`include/osmos/run/gpu.h`, `src/run/hip_gpu.c`, `src/ds4/hip_ds4_wait.c`, `src/hy4/hip_hy4_step.c`): added
+  `gpu_event_wait(ev, spin)` and updated `gpu_stream_wait(ev, stream, false)` to record `ev` and poll `hipEventQuery`
+  (userspace HSA signal read, never entering KFD `WAIT_EVENTS`) with bounded `nanosleep` backoff (`50 us` doubling to
+  `1 ms`), the first 50 us polled; `gpu_stream_drain(stream)` the same on `hipStreamQuery` (hipStreamSynchronize's
+  wait, no event: a first version recorded one per drain - `kept_greedy`'s per-step pick - and cost osmos1.7b's
+  decode 2%, 102.5 -> 100.4 tok/s at low-power, gone with the query). every
+  stream and event wait in `src/` goes through them (45 sites: every family's step, draft, LSA close, state load,
+  teardown; DS4's `fwd_wait` / `fwd_settle`; Hy4's step drain, which now spins on a decode step as DS4's and
+  MiniCPM5's do). left on the runtime: `hipDeviceSynchronize` (no event to poll: failed-step drains, profiling,
+  load-time work) and ROCr's internal waits.
+- verified: `test_sleep_gpu` (`gpu_stream_wait(sleep)` **3.5 ms CPU on a 301 ms kernel = 1%**, vs `hipStreamSynchronize`
+  6.7 ms = 2%; `spin` 99%), `test_wait_gpu` on DeepSeek-V4.1-Flash (**1% CPU** on a 16,145 ms 2,048-tok prompt step,
+  **59%** on 32 decode steps), and a 3-process concurrent HIP stress test (`0.33%-1.00%` CPU across all 3 processes,
+  max step within 2 ms of kernel duration, 0 stalls).
+

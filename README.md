@@ -275,9 +275,11 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 | `qwen38-ud-iq3_xxs` | **512K** (508K doc) | **10/10** | **1/1** | 36.45 tok/s | 19.8 GiB |
 | `osmos-evo-inkling` | **512K** (511K doc) | **10/10** | **1/1** | 12.61 tok/s | 8.2 GiB |
 | `osmos1.7b` | **256K** (250K doc) | **9/10**\*\*\* | **1/1** | **83.70 tok/s** | 113.9 GiB |
+| `minicpm5` (`0.23.1`) | **512K** (128K doc; 502K doc: 1/10)\*\*\*\* | **10/10** | **1/1** | 37.36 tok/s | 64.7 GiB |
 
 \*\*Evaluated at `effort=high`; teacher-forced recall at 1.04M is **11/11** (`0.955–0.998` prob, `0.0000` unplanted), and `effort=max` hits 10/10 at 14.6K & 59.8K.
 \*\*\*`osmos1.7b`'s 10th code was recalled verbatim inside its reasoning trace before the `max_tokens=1024` cap.
+\*\*\*\*`minicpm5` scores **10/10** at 32K (`49.66 tok/s`) and 128K (`37.36 tok/s`), dropping past its 128K trained/evaluated horizon to **5/10** greedy (`0/10` default, reasoning loop) at 256K (`55.5–60.6 tok/s`) and **1/10** at 502K (`40.4 tok/s`, 89.4 GiB free RAM; `spec=0` identical). Confirmed as a model limit against `llama-server` (F16 KV, same 264K prompt: `0/10` default and `0/10` greedy at `20.7 tok/s`; see [DESIGN.md](DESIGN.md) "0.23.1").
 
 #### Long-context Inkling-2 prefill (`fa_interior_kernel`, `0.21.2+`, 0-ULP bit-exact)
 
