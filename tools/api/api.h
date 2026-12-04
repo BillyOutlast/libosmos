@@ -164,7 +164,8 @@ typedef struct Api
   QuantReport quant;  /* the served weights as stored (GET /v1/models: quantization, osmos.bpw, osmos.engram) */
   int32_t eos;
   bool fill_orphans; /* the pack's fill_orphans: a request's osmos.fill_orphans unset, this */
-  bool preserve_thinking; /* the pack's preserve_thinking: a request's unset, this (LFM3's reader) */
+  bool preserve_thinking; /* the pack's preserve_thinking, else its template's: a request's unset, this (LFM3's
+                             and Qwen4's readers) */
   double temperature, top_p; /* the pack's sampling: a request's unset, these (temperature 0 greedy) */
   unsigned top_k;            /* likewise (0 every token) */
   const char *allow[API_ORIGINS_MAX]; /* --allow-origin's: browsers' origins taken (CORS), any other refused */
@@ -177,5 +178,5 @@ typedef struct Api
 
 void api_chat(Api *a, Http *h);
 void api_metrics(Api *a, Http *h);
-void api_models_read(Api *a, const char *model, const char *overlay);
+void api_models_read(Api *a, const char *model, const char *engram, const char *overlay);
 void api_models(Api *a, Http *h);

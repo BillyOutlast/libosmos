@@ -326,7 +326,8 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
     const uint64_t t0 = r[i].t0 * (uint64_t)hd;
     cr[i] = (Q4xConvRun){b->nrm + t0, r[i].s->ple_hist, b->conv + t0, r[i].n, r[i].s->cur};
   }
-  return ok && q4x_conv_runs(cr, runs, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram, q4x_fv(f, L->ple_conv),
-                             Q4X_SLOTS, NULL) &&
+  return ok &&
+         q4x_conv_runs(cr, runs, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram,
+                       f->ple_conv_f32 ? f->ple_conv_f32 : q4x_fv(f, L->ple_conv), Q4X_SLOTS, NULL) &&
          q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
 }

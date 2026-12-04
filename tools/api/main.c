@@ -226,7 +226,7 @@ int main(int argc, char **argv)
   Config c;
   if (!config_read(cfg_path, &c, err))
     return die(err);
-  api.fill_orphans = c.fill_orphans, api.preserve_thinking = c.preserve_thinking;
+  api.fill_orphans = c.fill_orphans;
   api.temperature = c.temperature, api.top_p = c.top_p, api.top_k = c.top_k;
   pthread_mutex_init(&api.seen_mu, NULL);
   if (opt(argc, argv, "--ctx", NULL)) /* the pack's max_context, overridden: a shorter context (less memory) or 1M */
@@ -256,14 +256,17 @@ int main(int argc, char **argv)
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   snprintf(api.pack, sizeof api.pack, "%s", c.pack);
-  api_models_read(&api, c.model, c.overlay);
+  api_models_read(&api, c.model, c.engram, c.overlay);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */
   const char *arch = gguf_arch(g);
-  const GgufKv *tmpl = g ? gguf_kv(g, "tokenizer.chat_template") : NULL;
-  api.d = arch ? dialect_of(arch, tmpl && tmpl->type == GGUF_STRING ? tmpl->v.s : NULL) : NULL;
+  const GgufKv *tmpl = g ? gguf_kv(g, "tokenizer.chat_template") : NULL, *pre = g ? gguf_kv(g, "tokenizer.ggml.pre") : NULL;
+  api.d = arch ? dialect_of(arch, pre && pre->type == GGUF_STRING ? pre->v.s : NULL,
+                            tmpl && tmpl->type == GGUF_STRING ? tmpl->v.s : NULL)
+               : NULL;
   api.tok = g && api.d ? tokenizer_create(g, err) : NULL;
+  api.preserve_thinking = c.preserve_set ? c.preserve_thinking : api.d && api.d->preserves;
   if (g && !api.d)
-    snprintf(err, sizeof err, "the model: no chat dialect for its architecture %.64s (deepseek41, qwen4exp, qwen35, inkling2, inkling2_loop, hy_v4_flash)", arch ? arch : "(none)");
+    snprintf(err, sizeof err, "the model: no chat dialect for its architecture %.64s (deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash)", arch ? arch : "(none)");
   gguf_destroy(g);
   if (!api.tok)
     return die(err);

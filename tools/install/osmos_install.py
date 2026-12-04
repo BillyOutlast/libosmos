@@ -97,6 +97,7 @@ def needed(m, pids, abliterated, made=lambda fid: False):
         for fid in p["shards"]:
             ids += inputs(m, fid, made)
         ids += [p["table"]["file"]] if p.get("table") else []
+        ids += [p["engram"]] if p.get("engram") else []
         ids += [p["picks"]] if p.get("picks") else []
         ids += p.get("drafter") or []
         ids += [p["lsa"]] if p.get("lsa") else []

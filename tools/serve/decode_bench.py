@@ -89,6 +89,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default="bin/osmos-serve")
     ap.add_argument("--model", required=True)
+    ap.add_argument("--engram", help="external Engram table GGUF")
+    ap.add_argument("--stream-ngram", action="store_true", help="stream Engram table from SSD")
     ap.add_argument("--dspark", help="drafter path (enables drafted mode)")
     ap.add_argument("--picks")
     ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
@@ -132,6 +134,8 @@ def main():
     for mode in modes:
         for n in counts:
             args = (["--model", a.model]
+                    + (["--engram", a.engram] if a.engram else [])
+                    + (["--stream-ngram"] if a.stream_ngram else [])
                     + (["--dspark", a.dspark] if a.dspark and mode == "drafted" else [])
                     + (["--picks", a.picks] if a.picks else [])
                     + ["--budget", a.budget, "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),

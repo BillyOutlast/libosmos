@@ -89,10 +89,11 @@ uint64_t q4x_identity(const Q4xForward *f)
     memcpy(&share, &f->npu_share, sizeof share);
     h = fnv_u64(0x4e50553200000000ull | share, h);
   }
-  const Gguf *files[2] = {f->w->model, f->w->overlay}; /* with an overlay or without: another model's states */
-  for (int k = 0; k < 2 && files[k]; k++)
-    for (int i = 0; i < files[k]->n_files; i++) /* each file: fnv.h's fnv_file */
-      h = fnv_file(files[k]->paths[i], h);
+  const Gguf *files[3] = {f->w->model, f->w->table, f->w->overlay}; /* external table / overlay: another model's states */
+  for (int k = 0; k < 3; k++)
+    if (files[k])
+      for (int i = 0; i < files[k]->n_files; i++) /* each file: fnv.h's fnv_file */
+        h = fnv_file(files[k]->paths[i], h);
   return h;
 }
 

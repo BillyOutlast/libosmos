@@ -47,10 +47,20 @@ static void part_of(const Tally *t, QuantPart *p)
   }
 }
 
-bool quant_report(const Gguf *model, const Gguf *overlay, QuantReport *out, char err[OSMOS_ERR])
+bool quant_report_with(const Gguf *model, const Gguf *engram_file, const Gguf *overlay, QuantReport *out,
+                       char err[OSMOS_ERR])
 {
   if (!gguf_overlay_fits(model, overlay, err))
     return false;
+  const GgufTensor *et = NULL;
+  if (engram_file)
+  {
+    et = gguf_tensor(engram_file, GGUF_ENGRAM_TABLE);
+    if (engram_file->n_tensors != 1 || !et)
+      return osmos_fail(err, "%s: an Engram table holds %s alone",
+                        engram_file->n_files && engram_file->paths[0] ? engram_file->paths[0] : "engram",
+                        GGUF_ENGRAM_TABLE);
+  }
   QuantReport r = {0};
   const GgufKv *ft = gguf_kv(model, "general.file_type");
   int64_t v = 0;
@@ -60,13 +70,23 @@ bool quant_report(const Gguf *model, const Gguf *overlay, QuantReport *out, char
   Tally weights = {0}, engram = {0};
   for (size_t i = 0; i < model->n_tensors; i++)
   {
-    const GgufTensor *x = &model->tensors[i], *ox = gguf_tensor(overlay, x->name);
+    const GgufTensor *x = &model->tensors[i];
+    if (et && !strcmp(x->name, GGUF_ENGRAM_TABLE))
+      continue; /* shadowed by the external Engram table */
+    const GgufTensor *ox = gguf_tensor(overlay, x->name);
     if (!tally(strcmp(x->name, GGUF_ENGRAM_TABLE) ? &weights : &engram, ox ? ox : x, err))
       return false;
   }
+  if (et && !tally(&engram, et, err))
+    return false;
   part_of(&weights, &r.weights), part_of(&engram, &r.engram);
   *out = r;
   return true;
+}
+
+bool quant_report(const Gguf *model, const Gguf *overlay, QuantReport *out, char err[OSMOS_ERR])
+{
+  return quant_report_with(model, NULL, overlay, out, err);
 }
 
 double quant_bpw(const QuantPart *p) { return p->values ? 8.0 * (double)p->bytes / (double)p->values : 0; }

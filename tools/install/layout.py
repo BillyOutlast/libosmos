@@ -189,11 +189,17 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
     if pack.get("table"):
         src, name = _table(m, pack, models, have, trust_size, fetch, names[0], found)
         _link(src, os.path.join(out, name))
+    if pack.get("engram"):  # external Engram table passed directly via --engram (no split stamping or copy)
+        src, _ = _resolve(m, pack["engram"], have, trust_size, fetch, found)
+        cfg["engram"] = os.path.join(out, os.path.basename(m["files"][pack["engram"]]["path"]))
+        _link(src, cfg["engram"])
     if pack.get("picks"):
         src, _ = _resolve(m, pack["picks"], have, trust_size, fetch, found)
         cfg["picks"] = os.path.join(out, "osmos-picks.bin")
         _link(src, cfg["picks"])
-    if pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
+    if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
+        cfg["drafter"] = "inline"
+    elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
         fid = pack["drafter"][0]
         src, _ = _resolve(m, fid, have, trust_size, fetch, found)
         cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))

@@ -25,6 +25,8 @@ typedef struct QuantReport
 } QuantReport;
 
 bool quant_report(const Gguf *model, const Gguf *overlay, QuantReport *out, char err[OSMOS_ERR]);
+bool quant_report_with(const Gguf *model, const Gguf *engram, const Gguf *overlay, QuantReport *out,
+                       char err[OSMOS_ERR]);
 double quant_bpw(const QuantPart *p);
 
 #endif

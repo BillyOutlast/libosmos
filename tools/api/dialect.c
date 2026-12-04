@@ -7,6 +7,7 @@
 #include "osmos/text/chat_lfm3.h"
 #include "osmos/text/chat_mc5.h"
 #include "osmos/text/chat_qwen.h"
+#include "osmos/text/chat_qwen4.h"
 
 /* each family's chat: DeepSeek's encoding (osmos/text/chat.h), Qwen's template (osmos/text/chat_qwen.h), Inkling's
    (osmos/text/chat_ink2.h) */
@@ -25,6 +26,12 @@ static bool qwen_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
   return qchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode,
                            r->level[0] ? r->level : NULL, r->preserve, out, err);
+}
+
+static bool qwen4_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  return q4chat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode,
+                            r->level[0] ? r->level : NULL, r->preserve, out, err);
 }
 
 static bool qwen_parse(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -130,7 +137,7 @@ static bool hy4_drops(const Request *r)
 }
 
 static Dialect hy4_dialect = {"hy_v4_flash", NULL, NULL, NULL, false, hy4_refused, request_hy4, hy4_render, hy4_parse,
-                              hy4_drops, NULL, NULL, NULL, NULL};
+                              hy4_drops, NULL, NULL, NULL, NULL, false};
 
 /* the hy4 dialect's markers from the model's template, or NULL: not Hy4-flash's template */
 static const Dialect *hy4_of(const char *tmpl)
@@ -146,32 +153,36 @@ static const Dialect *hy4_of(const char *tmpl)
 
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render, ds_parse,
-     ds_drops, CHAT_THINK_END, NULL, NULL, NULL},
+     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false},
     {"qwen4exp", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
-    /* Qwen3.5 / 3.8's dense models (vibes27b): Qwen-Next's turn - their template the same but for several system
-       messages (the first one alone, not merged) and "high" effort (not raised to "xhigh") */
-    {"qwen35", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true},
     /* LFM3's (osmos1.7b): ChatML with <think>, Qwen3.5's calls - its template drops reasoning before the last user
        message unless preserve_thinking (the request's, off unless true: the template's default) */
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false},
     /* MiniCPM5's: ChatML with <think>, its calls <function name=".."> after the content (the parse cuts there) */
     {"minicpm5_moe", MCHAT_EOS, QCHAT_THINK_END, "<function", true, mchat_refused, request_mc5, mc5_render, mc5_parse,
-     mc5_drops, QCHAT_THINK_END, NULL, NULL, NULL},
+     mc5_drops, QCHAT_THINK_END, NULL, NULL, NULL, false},
     /* Inkling's turn: blocks, the thinking optional (none at effort 0) - no answer-after (a block's end is every
        block's: the rule would refuse a text block's end of turn) */
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose},
+     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose, false},
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose},
+     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose, false},
 };
 
-const Dialect *dialect_of(const char *arch, const char *tmpl)
+static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,
+                                      request_qwen4, qwen4_render, qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL,
+                                      NULL, true};
+
+const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl)
 {
   if (arch && !strcmp(arch, "hy_v4_flash"))
     return hy4_of(tmpl);
+  /* Qwen4 and Qwen3.8 one architecture (qwen4exp): Qwen4 by its pre-tokenizer's name (the tokenizer's own choice
+     too), not by its template - a file with no template, or another, is still Qwen4's */
+  if (arch && !strcmp(arch, "qwen4exp") && pre && !strcmp(pre, "qwen4"))
+    return &kQwen4Dialect;
   for (size_t i = 0; arch && i < sizeof kDialects / sizeof *kDialects; i++)
     if (!strcmp(arch, kDialects[i].arch))
     {

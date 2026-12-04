@@ -18,7 +18,8 @@ static bool kinds(GgufMeta *m, Q4xGeometry *g)
     return false;
   int64_t r[GGUF_META_LIST_MAX];
   size_t n = 0;
-  if (!meta_ints(m, ARCH ".attention.compress_ratios", (size_t)g->n_layers, (size_t)g->n_layers, r, &n))
+  const size_t total = (size_t)g->n_layers + (g->has_mtp ? 1u : 0u);
+  if (!meta_ints(m, ARCH ".attention.compress_ratios", total, total, r, &n))
     return false;
   for (int l = 0; l < g->n_layers; l++)
   {
@@ -29,6 +30,8 @@ static bool kinds(GgufMeta *m, Q4xGeometry *g)
     if (!g->recurrent[l])
       g->ix_ratio = (int)r[l];
   }
+  if (g->has_mtp && (!g->ix_ratio || r[g->n_layers] != g->ix_ratio))
+    return meta_fail(m, ARCH ".attention.compress_ratios", "the inline MTP layer's ratio not the attention layers'");
   return g->ix_top_k % g->ix_ratio == 0 ||
          meta_fail(m, ARCH ".attention.indexer.top_k", "not whole blocks of the pooling ratio");
 }
@@ -93,10 +96,16 @@ bool q4x_geometry(const Gguf *model, Q4xGeometry *g, char err[OSMOS_ERR])
 {
   GgufMeta m = {model, err, NULL, 0};
   memset(g, 0, sizeof *g);
-  int ctx = 0;
+  int ctx = 0, blocks = 0, nextn = 0;
   if (!meta_text_is(&m, "general.architecture", ARCH) ||
-      !meta_uint_in(&m, ARCH ".block_count", 1, Q4X_MAX_LAYERS, &g->n_layers))
+      !meta_uint_in(&m, ARCH ".block_count", 1, Q4X_MAX_LAYERS + 1, &blocks))
     return false;
+  if (meta_present(&m, ARCH ".nextn_predict_layers") &&
+      !meta_uint_in(&m, ARCH ".nextn_predict_layers", 0, 1, &nextn))
+    return false;
+  if (blocks <= nextn || blocks - nextn > Q4X_MAX_LAYERS)
+    return meta_fail(&m, ARCH ".block_count", "out of range");
+  g->n_layers = blocks - nextn, g->has_mtp = nextn == 1;
   const bool ok =
       meta_uint_in(&m, ARCH ".embedding_length", 1, DIM_MAX, &g->n_embd) &&
       meta_uint_in(&m, ARCH ".context_length", 1, CTX_MAX, &ctx) &&

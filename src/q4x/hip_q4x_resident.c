@@ -16,6 +16,7 @@
 #include "osmos/mem/moe_stage.h"
 #include "osmos/run/fit.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/model/qtype.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -23,12 +24,14 @@
 #define READ_PIECE (256ull << 20) /* a read's bytes: under a read's ~2 GB, the staging buffer's size */
 #define F sizeof(float)
 
-/* a tensor's device bytes: the model's, the overlay's, the MTP head's or the drafter's (each file's own table) */
+/* a tensor's device bytes: the model's, the external table's, the overlay's, the MTP head's or the drafter's */
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t)
 {
-  const Gguf *m = f->w->model, *o = f->w->overlay;
+  const Gguf *m = f->w->model, *tab = f->w->table, *o = f->w->overlay;
   if (t >= m->tensors && t < m->tensors + m->n_tensors)
     return f->dev[t - m->tensors];
+  if (tab && t >= tab->tensors && t < tab->tensors + tab->n_tensors)
+    return f->tab_dev[t - tab->tensors];
   if (o && t >= o->tensors && t < o->tensors + o->n_tensors)
     return f->ov_dev[t - o->tensors];
   const Gguf *d = f->df ? f->df->model : NULL;
@@ -164,6 +167,34 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   return ok;
 }
 
+/* a tensor of the main model skipped at upload: shadowed by overlay or external Engram table, streamed n-gram table,
+   on the experts' membrane, or an unused inline MTP layer (blk.<n_layers>.*) */
+static bool unused_inline_mtp(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !f->w->geo.has_mtp || (f->mtp && f->mtp->model == f->w->model))
+    return false;
+  char pfx[24];
+  const int n = snprintf(pfx, sizeof pfx, "blk.%d.", f->w->geo.n_layers);
+  return n > 0 && strncmp(t->name, pfx, (size_t)n) == 0;
+}
+
+bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f)
+    return false;
+  if (f->w->overlay && gguf_tensor(f->w->overlay, t->name))
+    return true;
+  if ((f->stream_ngram || f->w->table) && !strcmp(t->name, GGUF_ENGRAM_TABLE))
+    return true;
+  return on_membrane(f, t) || unused_inline_mtp(f, t);
+}
+
+/* a standalone MTP file's redundant copies of token_embd / output (runtime borrows the main model's) */
+bool q4x_skip_mtp(const GgufTensor *t)
+{
+  return !strcmp(t->name, "token_embd.weight") || !strcmp(t->name, "output.weight");
+}
+
 /* a tensor not read: one the overlay stands in for, the one skipped, or one on the experts' membrane */
 typedef struct UploadSkip
 {
@@ -175,15 +206,81 @@ typedef struct UploadSkip
 static bool not_uploaded(const GgufTensor *t, void *arg)
 {
   const UploadSkip *u = arg;
-  return (u->shadow && gguf_tensor(u->shadow, t->name)) || t == u->skip || on_membrane(u->f, t);
+  if (u->f)
+    return q4x_skip_model(u->f, t);
+  return (u->shadow && gguf_tensor(u->shadow, t->name)) || t == u->skip;
+}
+
+static bool not_uploaded_mtp(const GgufTensor *t, void *arg)
+{
+  (void)arg;
+  return q4x_skip_mtp(t);
 }
 
 /* f: whose experts the membrane reads (NULL: a file of none - the overlay's, the heads'); l: the forward's ledger */
 bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip,
-                   void ***dev, char *err)
+                void ***dev, char *err)
 {
   UploadSkip u = {f, shadow, skip};
   return gpu_upload_table(l, g, READ_PIECE, not_uploaded, &u, dev, err);
+}
+
+bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err)
+{
+  return gpu_upload_table(l, g, READ_PIECE, not_uploaded_mtp, NULL, dev, err);
+}
+
+static float f16_to_f32(uint16_t h)
+{
+  const uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+  uint32_t u;
+  if (e == 0)
+  {
+    if (!m)
+      u = s;
+    else
+    {
+      uint32_t exp = 127 - 14, mant = m;
+      while (!(mant & 0x400u))
+        mant <<= 1, exp--;
+      u = s | (exp << 23) | ((mant & 0x3FFu) << 13);
+    }
+  }
+  else if (e == 31)
+    u = s | (0xFFu << 23) | (m << 13);
+  else
+    u = s | ((e + (127 - 15)) << 23) | (m << 13);
+  float v;
+  memcpy(&v, &u, sizeof v);
+  return v;
+}
+
+/* Qwen4 stores ple_conv1d.weight as F16 (or BF16); widen once at load so q4x_conv_runs keeps reading F32 */
+bool q4x_ple_conv(Q4xForward *f, char *err)
+{
+  const GgufTensor *t = f->w->layer[f->w->geo.ple_layer].ple_conv;
+  if (t->type == QTYPE_F32)
+    return true;
+  const uint64_t n = gguf_values(t);
+  uint16_t *raw = malloc((size_t)n * sizeof *raw);
+  float *wid = malloc((size_t)n * sizeof *wid);
+  if (!raw || !wid)
+    return free(raw), free(wid), osmos_fail(err, "out of memory (ple_conv1d)");
+  bool ok = hipMemcpy(raw, q4x_dev(f, t), (size_t)n * sizeof *raw, hipMemcpyDeviceToHost) == hipSuccess;
+  for (uint64_t i = 0; ok && i < n; i++)
+  {
+    if (t->type == QTYPE_F16)
+      wid[i] = f16_to_f32(raw[i]);
+    else
+    {
+      const uint32_t u = (uint32_t)raw[i] << 16;
+      memcpy(&wid[i], &u, sizeof wid[i]);
+    }
+  }
+  ok = ok && alloc(f, &f->ple_conv_f32, n * sizeof(float)) &&
+       hipMemcpy(f->ple_conv_f32, wid, (size_t)n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+  free(raw), free(wid);
+  return ok || osmos_fail(err, "GPU memory refused (ple_conv1d F32)");
 }
 
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev) { gpu_free_table(f->ledger, g, dev, NULL); }
@@ -218,8 +315,14 @@ static uint64_t ple_row_bytes(const Q4xForward *f) { return f->w->ple_table->byt
 bool q4x_ple_stream(Q4xForward *f, char *err)
 {
   const GgufTensor *t = f->w->ple_table;
+  const Gguf *src = (f->w->table && t >= f->w->table->tensors && t < f->w->table->tensors + f->w->table->n_tensors)
+                        ? f->w->table
+                    : (f->w->overlay && t >= f->w->overlay->tensors &&
+                       t < f->w->overlay->tensors + f->w->overlay->n_tensors)
+                        ? f->w->overlay
+                        : f->w->model;
   const uint64_t rows = (uint64_t)f->max_tokens * f->w->geo.ple_heads;
-  f->ple_fd = open(f->w->model->paths[t->file], O_RDONLY);
+  f->ple_fd = open(src->paths[t->file], O_RDONLY);
   if (f->ple_fd < 0 || !(f->ple_read = rowread_create(Q4X_ROW_THREADS)) || !(f->ple_off = malloc(rows * 8)) ||
       !pinned(f, &f->ple_stage, rows * ple_row_bytes(f)) ||
       hipEventCreateWithFlags(&f->ple_copied, hipEventDisableTiming) != hipSuccess)

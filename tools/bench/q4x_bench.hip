@@ -46,16 +46,21 @@ int main(int argc, char** argv) {
   if (f) std::fclose(f);
   if (ids.size() != np || !np || !nd) return std::fprintf(stderr, "q4x_bench: %zu ids, %u asked\n", ids.size(), np), 2;
   char gerr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "", ferr[OSMOS_ERR] = "";
+  const char* ep = getenv("ENGRAM");
+  Gguf* tab = ep ? gguf_create(ep, gerr) : nullptr;
+  if (ep && !tab) return std::fprintf(stderr, "q4x_bench: the engram table: %s\n", gerr), 1;
   Gguf* g = gguf_create(argv[1], gerr);
+  if (!g && tab) g = gguf_header(argv[1], gerr);
   /* OVERLAY: a GGUF whose tensors stand in for the model's of their names (an abliteration: q4x_weights_create) */
   Gguf* ov = getenv("OVERLAY") ? gguf_create(getenv("OVERLAY"), gerr) : nullptr;
   if (getenv("OVERLAY") && !ov) return std::fprintf(stderr, "q4x_bench: the overlay: %s\n", gerr), 1;
-  Q4xWeights* w = g ? q4x_weights_create(g, ov, werr) : nullptr;
+  Q4xWeights* w = g ? q4x_weights_create_with(g, tab, ov, werr) : nullptr;
   if (!w) return std::fprintf(stderr, "q4x_bench: %s%s\n", gerr, werr), 1;
-  Gguf* mg = argc > 5 ? gguf_create(argv[5], gerr) : nullptr;
+  const bool inline_mtp = argc > 5 && w->geo.has_mtp && (!std::strcmp(argv[5], "inline") || !std::strcmp(argv[5], argv[1]));
+  Gguf* mg = argc > 5 && !inline_mtp ? gguf_create(argv[5], gerr) : nullptr;
   const GgufKv* arch = mg ? gguf_kv(mg, "general.architecture") : nullptr;
   const bool is_df = arch && arch->type == GGUF_STRING && !std::strcmp(arch->v.s, "dflash2");
-  Q4xMtp* mtp = mg && !is_df ? q4x_mtp_create(mg, w, werr) : nullptr;
+  Q4xMtp* mtp = inline_mtp ? q4x_mtp_create(g, w, werr) : mg && !is_df ? q4x_mtp_create(mg, w, werr) : nullptr;
   Q4xDflash* df = mg && is_df ? q4x_dflash_create(mg, w, werr) : nullptr;
   const bool drafting = mtp || df;
   if (argc > 5 && !drafting) return std::fprintf(stderr, "q4x_bench: %s%s\n", gerr, werr), 1;
@@ -168,6 +173,8 @@ int main(int argc, char** argv) {
   q4x_dflash_destroy(df);
   gguf_destroy(mg);
   q4x_weights_destroy(w);
+  gguf_destroy(ov);
+  gguf_destroy(tab);
   gguf_destroy(g);
   return 0;
 }

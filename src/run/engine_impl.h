@@ -120,7 +120,7 @@ uint32_t osmos_runs(OsmosSeq *const *seqs, uint32_t n, uint32_t at, uint32_t fir
 bool osmos_gpu_room(uint64_t *bytes);
 uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR]);
 
-extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_q35, osmos_lfm3, osmos_hy4, osmos_mc5;
+extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_lfm3, osmos_hy4, osmos_mc5;
 
 
 /* the engine's handles (hip_engine.c the engine's calls, hip_engine_seq.c a sequence's) */

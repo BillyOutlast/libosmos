@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.24.0]: Qwen4-35B-A3B, day one - UD-Q4_K_M with streamed lossless BF16 Engram and inline MTP, 1M native
+
+`qwen4exp` extended for Qwen4-35B-A3B (35B total, ~3B active; 40 backbone layers in 10 × (3 DeltaNet + 1 QSA) + 1 inline
+MTP layer, 256 routed + 1 shared expert, 4-stream hyper-connections, 20.5B-value PLE Engram at layer 1, 1M native
+context), pure `q35` removed, and external Engram tables wired end-to-end through `osmos.json` and the installer.
+
+- **The pack:** `qwen4-35b-a3b` (rig `qwen4-35b-a3b`, alias `qwen4`): `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` shard 1
+  (23.7 GB, `5.27 BPW`) paired with the lossless `BF16` Engram table (`40.96 GB`, streamed from SSD via `--stream-ngram`
+  + `--engram` with no shard-2 download or split stamping) and the inline `Q5_K` MTP head bundled in shard 1 (`--dspark inline`,
+  zero extra download). Native **1M** (`1,048,576`) context, `39.14 GiB` full resident (`70.49 GiB` free on 128 GB Strix
+  Halo; `21.88 GiB` minimum streamed, `gpu_gib: 22`), **4.8 s** cold load, sampling the card's thinking defaults
+  (`temperature: 1.0`, `top_p: 0.95`, `top_k: 20`, `preserve_thinking: true`, efforts `none` / `low` / `high` / `xhigh`).
+  `python3 tools/install/osmos_install.py qwen4-35b-a3b --serve`.
+- **Engine & kernel support (`src/q4x/`, `kernels/q4x_{ple,ssm}.hip`, `include/osmos/model/qtype.h`):**
+  - Fused Qwen4 projection tensors (`hc_{attn,ffn}_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) handled alongside
+    Qwen3.8's split tensors via row-offset slicing (zero Qwen3.8 regressions; `test_engine_q4x_gpu` bit-exact).
+  - External Engram (`--engram`, shard-2-absent fallback) and inline MTP (`--dspark inline` or model path, plus
+    standalone `Q8_0` MTP files carrying redundant `token_embd`/`output`). A standalone head may leave out
+    `nextn_shared_target_tensors` only for a Qwen4 model (its head shares the model's embedding and output by design);
+    a Qwen3.8 head must still say it shares.
+  - `q4x_rows` extended to `Q5_1`, `Q4_K`, `Q5_K`, and `BF16` (covering both `BF16` Engram and `Q5_K` `token_embd`),
+    `Q5_K` enabled on `QTYPE_EMBED`, and `ple_conv1d.weight` `F16`/`BF16` widened once at load to F32.
+  - `q4x_identity` hashes external Engram tables and MTP paths so saved conversation slots stay isolated.
+- **Tokenizer & chat dialect (`src/text/tokenizer.c`, `src/text/chat_qwen4.c`, `tools/api/`):**
+  - `qwen4` pre-tokenizer (`pretok_split_qwen35` + `ignore_merges = true`): **10,424 / 10,424** tokens of `DESIGN.md`
+    bit-for-bit identical to `llama_tokenize`.
+  - Dedicated `qwen4` chat dialect (`include/osmos/text/chat_qwen4.h`, `tests/test_chat_qwen4.c`, `Qwen4Api`): leading
+    effort system turn (`xhigh` / `high` / `low` / `off`; OpenAI's `none` -> `off`, `medium` -> `high`, `minimal` ->
+    `low`, which clients send by default), verbatim user system turns, `<|im_start|>tool` turns reordered by
+    `tool_call_id`, and `preserve_thinking` default on (`osmos.json`'s `preserve_thinking` the pack's default when
+    set, `Qwen4PackPreserve`). Chosen by the pre-tokenizer (`tokenizer.ggml.pre` `qwen4`), not the chat template: a
+    Qwen4 GGUF with no or another template still gets Qwen4's dialect, not Qwen3.8's (same `qwen4exp` architecture;
+    `Qwen4NoTemplate`).
+  - `"engram"` added to `osmos.json` (`tools/api/config.c`, `quant_report_with`, `tools/api/models.c`): forwarded as
+    `--engram` and reported in `GET /v1/models` (`osmos.engram: {"quantization": "BF16", "bpw": 16.00}`) even when
+    shard 2 is absent. Installer supports `"engram"` (direct symlink, no copy/stamp) and `"drafter_kind": "inline"`.
+- **Pure `q35` removed:** dropped `src/q35/`, `include/osmos/q35/`, `src/run/hip_engine_q35.c`, `tests/gpu/test_q35_*`,
+  and `tools/convert/q35_ref.py` (shared `attn_core_q35.h` / `q35_ops.h` retained for `lfm3`).
+- **Fidelity against `llama.cpp` (`LLM_ARCH_QWEN4EXP`, 4,096 tokens, `KV=q8_0`, step 512):** `osmos` PPL **7.2423** vs
+  `llama.cpp` **7.2694**, mean KL **0.025209** (median **0.010124**, top-1 **92.38%**), flat before and after QSA
+  block-sparse indexing engages at 2,048 tokens. Streamed `BF16` Engram matches resident `BF16` Engram bit-for-bit
+  (4.8 s vs 13.4 s load, 41 GB saved, **65.2 vs 65.5 tok/s**); inline `Q5_K` MTP matches plain bit-for-bit and edges
+  out standalone `Q8_0` MTP (`62.3%` vs `60.8%` acceptance, `65.5` vs `65.0 tok/s`).
+- **Speed (performance, Strix Halo 128 GB, shipped 1M pack):**
+  - **Depth sweep (`4K / 16K / 32K / 64K / 128K / 256K`):** prefill **1,386 / 1,301 / 1,272 / 1,218 / 1,149 / 1,042 tok/s**;
+    single-stream plain decode **44.1 / 43.1 / 42.8 / 41.6 / 39.4 / 36.2 tok/s** (−10.7% from 4K to 128K). Drafted
+    decode holds **63.0–72.4 tok/s** across 1K–128K (53–61% acceptance).
+  - **Multi-stream (`decode_bench`, 32K, 1/2/4/8 streams, 0 hash diffs):** plain **42.0 / 66.3 / 88.8 / 148.0 tok/s**
+    (3.53×), drafted **61.4 / 93.2 / 114.6 / 170.9 tok/s** (2.79×, 76.3% acc at S=8).
+  - **Multi-conversation (`throughput_bench`, SSD slots, 1/2/4/8 streams, 32/32 bit-exact):** drafted **62.9 / 80.4 /
+    82.6 / 103.6 tok/s** (148.2 s wall at S=8), plain **43.9 / 64.0 / 67.8 / 85.7 tok/s** (166.8 s wall).
+  - **Concurrent agents (`agent_bench`, 4 agents × 8 turns, 32/32 bit-exact):** **146.2 s** wall drafted (**165.6 s**
+    plain), 28/28 in-place, first token p50 **1.42 s** / p95 **17.19 s**, turn done p50 **14.32 s** / p95 **30.69 s**.
+- **Long context & quality (shipped 1M pack, `performance`):**
+  - **Multi-needle (10 planted + 1 unplanted, `T=1.0`, `effort=high`):** **10/10 + 1/1** at 1M (1,036,095-token prompt,
+    read in 1,552 s at step 4,096: ~1,230 tok/s over its first 64K, ~530 tok/s by 850K; `37.81 tok/s` decode, 66.5 GiB
+    free) and at 512K (525,357 tokens, `48.02 tok/s`, 73.2 GiB free).
+  - **Coding-session replay (`session_bench.py --fast --sampled --plain`):** **63.4** drafted / 44.3 plain tok/s median,
+    19.3 s wall, 8/8 steps `drafted == plain`, 25.9 GiB GPU.
+  - **HumanEval-164 / GSM8K-100 (P=8, `high`, `ctx=16384`, `max_tokens=4096`; a rebuilt harness, not 0.21.2's):**
+    **154/164 (93.9%)** (154/158 finished; 6 cut at `max_tokens`) and **99/100**, 0 errors, `181.1 / 194.3` aggregate
+    tok/s. Agent-Tool-20 not run (its harness is not in this release).
+
 ## [0.23.1]: KFD blocking-sync wait hardening, `dec16` dispatch guard, and MiniCPM5 DSpark seed fallback
 
 A reliability & hardening release after `0.23.0`: no serving-math change on normal inputs; every pack's ids hash the same.

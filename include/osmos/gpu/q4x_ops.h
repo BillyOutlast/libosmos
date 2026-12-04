@@ -68,8 +68,6 @@ bool q4x_delta_runs(const Q4xDeltaRun *runs, uint32_t n_runs, uint32_t k_heads, 
                     float eps, uint32_t slots, void *stream);
 bool q4x_gated_norm(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
                     float eps, float *y, const Q4xX16 *side, void *stream);
-bool q4x_gated_norm_silu(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
-                         float eps, float *y, const Q4xX16 *side, void *stream); /* Qwen3.5's gate: z sigmoid(z) */
 
 bool q4x_top(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, int32_t *id, float *p, void *stream);
 uint64_t q4x_top_scratch(uint32_t rows);
@@ -156,8 +154,9 @@ typedef struct Q4xPick
 #define Q4X_IX_HEADS_MAX 4  /* indexer heads at most: q4x_qsa's score tile (attention.indexer.head_count) */
 #define Q4X_CONV_TAPS_MAX 8 /* a conv's taps (and dilation) at most: q4x_ssm's (ssm.conv_kernel, ple.conv_kernel) */
 #define Q4X_FF_TILE 16      /* an expert's width in whole tiles of: q4x_moe's (mm's MM_TILE) */
-/* the types q4x_rows decodes a row of (the n-gram table's) */
-#define Q4X_ROWS_TYPES ((1u << 8) | (1u << 14) | (1u << 20)) /* Q8_0, Q6_K, IQ4_NL (ggml's ids) */
+/* the types q4x_rows decodes a row of (the n-gram table's and token_embd's) */
+#define Q4X_ROWS_TYPES \
+  ((1u << 7) | (1u << 8) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 20) | (1u << 30)) /* Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 */
 #define Q4X_IX_RUNS_MAX 16 /* q4x_ix_*_runs' most runs in one launch (chunked past it) */
 
 typedef struct Q4xIxQRun
@@ -449,7 +448,8 @@ the n-gram table (PLE):
 
 q4x_rows
   out[i][] = row rows[i] of the table, decoded (row_values of the type's values, row_bytes apart): a token's heads'
-  rows, one after another (its embedding: heads x row_values) - or a token's row of token_embd. IQ4_NL, Q8_0, Q6_K.
+  rows, one after another (its embedding: heads x row_values) - or a token's row of token_embd. Q5_1, Q8_0, Q4_K,
+  Q5_K, Q6_K, IQ4_NL, BF16.
 
 q4x_ple_gate
   key, query: [t][s][dim], each normed a stream already. s_ts = (sum over d, in order, of key[t][s][d] query[t][s][d])

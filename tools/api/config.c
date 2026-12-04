@@ -96,6 +96,8 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return v->type == JSON_STRING || fail(err, "a string", k);
   if (!strcmp(k, "model"))
     return str(v, c->model, sizeof c->model, k, err);
+  if (!strcmp(k, "engram"))
+    return str(v, c->engram, sizeof c->engram, k, err);
   if (!strcmp(k, "picks"))
     return str(v, c->picks, sizeof c->picks, k, err);
   if (!strcmp(k, "drafter"))
@@ -116,7 +118,7 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return c->fill_gib >= 0 || fail(err, "a number of GiB, 0 or more", k);
   }
   if (!strcmp(k, "preserve_thinking"))
-    return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->preserve_thinking = v->type == JSON_TRUE, true
+    return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->preserve_thinking = v->type == JSON_TRUE, c->preserve_set = true, true
                                                          : fail(err, "true or false", k);
   if (!strcmp(k, "fill_orphans"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->fill_orphans = v->type == JSON_TRUE, true
@@ -225,6 +227,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
   snprintf(c->num[2], sizeof c->num[2], "%d", eos);
   snprintf(c->num[3], sizeof c->num[3], "%u", c->parallel);
   argv[n++] = c->eng, argv[n++] = "--model", argv[n++] = c->model;
+  if (c->engram[0])
+    argv[n++] = "--engram", argv[n++] = c->engram;
   if (c->picks[0])
     argv[n++] = "--picks", argv[n++] = c->picks;
   if (c->drafter[0])

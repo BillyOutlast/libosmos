@@ -79,9 +79,13 @@ extern "C" bool q4x_rows(uint32_t type, const void* table, uint64_t row_bytes, u
                          const int32_t* rows, uint32_t n, float* out, void* stream) {
   if (!table || !rows || !out || !n || !row_values) return false;
   switch (type) {
-    case quant::kIQ4_NL: return rows_launch<quant::kIQ4_NL>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kQ5_1: return rows_launch<quant::kQ5_1>(table, row_bytes, row_values, rows, n, out, st(stream));
     case quant::kQ8_0: return rows_launch<quant::kQ8_0>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kQ4_K: return rows_launch<quant::kQ4_K>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kQ5_K: return rows_launch<quant::kQ5_K>(table, row_bytes, row_values, rows, n, out, st(stream));
     case quant::kQ6_K: return rows_launch<quant::kQ6_K>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kIQ4_NL: return rows_launch<quant::kIQ4_NL>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kBF16: return rows_launch<quant::kBF16>(table, row_bytes, row_values, rows, n, out, st(stream));
     default: return false;
   }
 }

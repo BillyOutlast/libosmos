@@ -6,8 +6,8 @@
 //                  reference may be another engine's (tools/bench/llama_ref.cpp: llama.cpp's, the same file)
 //   DUMP=path      either run: kld's record a row (kl, nll, top, ref_top) - tools/bench/kld_compare.py's
 //   MASK=mask.txt  0 / 1 a token: row r scored only when token r + 1 is 1 (an agent trace's assistant tokens)
-// environment: MODEL (a first shard), OVERLAY (q4x_weights_create's: an abliteration), CTX (the forward's context:
-// past the native 262,144 YaRN, q4x_rope - the 262K / 512K question), STREAM (the n-gram table from its file).
+// environment: MODEL (a first shard), ENGRAM (optional external Engram table), OVERLAY (q4x_weights_create's: an
+// abliteration), CTX (the forward's context: past the native YaRN, q4x_rope), STREAM (the n-gram table from its file).
 // build: hipcc -O2 -Iinclude --offload-arch=gfx1151 tools/bench/q4x_kld.hip -Llib -losmos_hip -losmos
 //        -lhsa-runtime64 -o bin/q4x_kld
 #include <hip/hip_runtime.h>
@@ -63,13 +63,17 @@ int main(int argc, char** argv) {
   const char* mp = std::getenv("MODEL");
   CHECK(mp);
   char gerr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "", ferr[OSMOS_ERR] = "";
+  const char* ep = std::getenv("ENGRAM");
+  Gguf* tab = ep ? gguf_create(ep, gerr) : nullptr;
+  if (ep && !tab) std::fprintf(stderr, "%s: %s\n", ep, gerr), std::_Exit(1);
   Gguf* g = gguf_create(mp, gerr);
+  if (!g && tab) g = gguf_header(mp, gerr);
   if (!g) std::fprintf(stderr, "gguf_create: %s\n", gerr), std::_Exit(1);
   const char* op = std::getenv("OVERLAY");
   Gguf* ov = op ? gguf_create(op, gerr) : nullptr;
   if (op && !ov) std::fprintf(stderr, "%s: %s\n", op, gerr), std::_Exit(1);
-  Q4xWeights* w = q4x_weights_create(g, ov, werr);
-  if (!w) std::fprintf(stderr, "q4x_weights_create: %s\n", werr), std::_Exit(1);
+  Q4xWeights* w = q4x_weights_create_with(g, tab, ov, werr);
+  if (!w) std::fprintf(stderr, "q4x_weights_create_with: %s\n", werr), std::_Exit(1);
   const uint32_t V = (uint32_t) w->geo.n_vocab;
   const uint32_t ctx = std::getenv("CTX") ? (uint32_t) std::atoi(std::getenv("CTX")) : n;
   CHECK(ctx >= n);
@@ -139,6 +143,8 @@ int main(int argc, char** argv) {
   q4x_seq_destroy(s);
   q4x_forward_destroy(fw);
   q4x_weights_destroy(w);
+  gguf_destroy(ov);
+  gguf_destroy(tab);
   gguf_destroy(g);
   return 0;
 }
