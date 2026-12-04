@@ -101,7 +101,7 @@ static bool ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, 
         hipEventRecord(f->npu_packed, f->npu_st) != hipSuccess ||
         !mm_tokens_x16(QTYPE_Q8_0, wg + w_npu_bytes, gpu_r, ga + nc, ff, wu + w_npu_bytes, gpu_r, up + nc, ff, D,
                        f->x16, n, f->st) ||
-        hipEventSynchronize(f->npu_packed) != hipSuccess)
+        !gpu_event_wait(f->npu_packed, false))
       return false;
     for (uint32_t s = 0; s < slices; s++)
     {
@@ -197,7 +197,7 @@ static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint3
                          f->ik_pool[l] + (uint64_t)(uint32_t)pg[i] * LSA_WINDOW * LSA_DIM,
                          (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, f->st) != hipSuccess)
         return false;
-    if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+    if (!gpu_stream_drain((void *)f->st))
       return false;
     if (k > 1)
     {
@@ -223,7 +223,7 @@ static bool close_blocks(Lfm3Forward *f, Lfm3Seq *s, int l, uint32_t want, uint3
                          (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, f->st) != hipSuccess)
         return false;
     }
-    if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+    if (!gpu_stream_drain((void *)f->st))
       return false;
   }
   return true;
@@ -577,7 +577,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     if (ok && f->df && f->tap_of[l] >= 0) /* the drafter's feature: the layer's output, every row of the step */
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
-    if (ok && f->tap && (ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess))
+    if (ok && f->tap && (ok = gpu_stream_drain((void *)f->st)))
       f->tap(f->tap_arg, l, "residual", f->h, n, D);
   }
   /* the kept rows' residuals gathered (skipped when every row is kept in place), then final norm and tied head */
@@ -597,7 +597,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (!ok || over)
   {
     (void)lsa_closer_join(f->closer);
-    (void)hipStreamSynchronize((hipStream_t)f->st);
+    (void)gpu_stream_drain((void *)f->st);
     for (uint32_t r = 0; r < runs; r++)
     {
       kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);

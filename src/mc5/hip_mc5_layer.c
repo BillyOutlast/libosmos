@@ -12,6 +12,7 @@
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "mc5_impl.h"
+#include "osmos/run/gpu.h"
 
 bool mc5_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
@@ -60,7 +61,7 @@ bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n,
 {
   if (!f->probe)
     return true;
-  if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)f->st))
     return false;
   f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
   return true;

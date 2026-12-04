@@ -25,6 +25,7 @@
 #include "hy4_impl.h"
 #include "osmos/err.h"
 #include "osmos/err_hip.h"
+#include "osmos/run/gpu.h"
 
 
 #define READ_PIECE (64ull << 20)
@@ -39,7 +40,7 @@ bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n,
 {
   if (!f->probe)
     return true;
-  if (hipStreamSynchronize((hipStream_t)f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)f->st))
     return false;
   f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
   return true;

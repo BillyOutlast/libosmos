@@ -11,6 +11,7 @@
 #include "lfm3_impl.h"
 #include "osmos/err.h"
 #include "osmos/err_hip.h"
+#include "osmos/run/gpu.h"
 
 static uint64_t conv_bytes(const Lfm3Geometry *g) { return (uint64_t)(g->conv_taps - 1) * (uint64_t)g->n_embd * F; }
 static uint64_t kv_row(const Lfm3Geometry *g) { return q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim)); }
@@ -229,7 +230,7 @@ bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, 
   const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
   if (why)
     return refuse(s, err, why);
-  if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return refuse(s, err, "a GPU call failed (the page table upload)");
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->cur = 0, s->closed = h.closed, s->broken = false;
   s->stage = h.stage, s->turned = 0;

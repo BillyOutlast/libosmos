@@ -127,7 +127,7 @@ static bool to_q8(Mc5Forward *f, const Q4xDflash *df)
          ledger_malloc(f->ledger, &q, rows * q4x_kv_row_bytes((uint32_t)cols)) == hipSuccess &&
          quant_dequant(QTYPE_BF16, f->df_dev[i], rows * cols, x, f->st) &&
          q4x_kv_put(x, NULL, (uint32_t)rows, (uint32_t)cols, q, NULL, f->st) &&
-         hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+         gpu_stream_drain((void *)f->st);
     if (x)
       ledger_free(f->ledger, x);
     if (ok)

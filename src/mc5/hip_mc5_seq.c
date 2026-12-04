@@ -9,6 +9,7 @@
 #include "osmos/model/fnv.h"
 #include "mc5_impl.h"
 #include "osmos/err.h"
+#include "osmos/run/gpu.h"
 
 #define STATE_MAGIC 0x53354d43u /* "CM5S" */
 #define MARK_MAGIC 0x4b354d43u  /* "CM5K" */
@@ -150,7 +151,7 @@ bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)mc5_seq_reset(s, NULL), false;
-  if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return refuse(s, err, "a GPU call failed (the page table upload)");
   const int m = parts(s, h.pos, p); /* (the pages now reserved: their addresses the parts') */
   const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx);
@@ -193,7 +194,7 @@ bool mc5_seq_mark_load(Mc5Seq *s, const void *in, uint64_t bytes, char err[OSMOS
     return osmos_fail(err, "%s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (hipStreamSynchronize((hipStream_t)s->f->st) != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->step_n = 0;

@@ -24,6 +24,7 @@
 #include "osmos/q35/forward.h"
 #include "q35_impl.h"
 #include "osmos/err.h"
+#include "osmos/run/gpu.h"
 
 
 
@@ -118,7 +119,7 @@ static bool close_blocks(Q35Forward *f, Q35Seq *s, int l, uint32_t want, bool de
                          f->ik_pool[l] + (uint64_t)(uint32_t)pg[i] * LSA_WINDOW * LSA_DIM,
                          (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, NULL) != hipSuccess)
         return false;
-    if (hipStreamSynchronize(NULL) != hipSuccess)
+    if (!gpu_stream_drain(NULL))
       return false;
     for (uint32_t i = 0; i < k; i++)
       if (!lsa_block(f->h_ik + (uint64_t)i * LSA_WINDOW * LSA_DIM, b0 + i,
@@ -134,7 +135,7 @@ static bool close_blocks(Q35Forward *f, Q35Seq *s, int l, uint32_t want, bool de
                          (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, NULL) != hipSuccess)
         return false;
     }
-    if (hipStreamSynchronize(NULL) != hipSuccess)
+    if (!gpu_stream_drain(NULL))
       return false;
     s->closed[l] = b0 + k;
   }
@@ -289,7 +290,7 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
          ops_add(f->h, f->out, (uint64_t)n * D, NULL) &&
          ops_rms(f->h, D, D, fv(f, L->post_norm), g->rms_eps, n, f->xn, D, NULL) && mlp(f, l, n, read) &&
          ops_add(f->h, f->out, (uint64_t)n * D, NULL);
-    if (ok && f->tap && (ok = hipStreamSynchronize(NULL) == hipSuccess))
+    if (ok && f->tap && (ok = gpu_stream_drain(NULL)))
       f->tap(f->tap_arg, l, f->h, n, D);
   }
   /* the kept rows' residuals gathered (a run's kept rows its last ones), then the norm and the head on them alone */
@@ -311,13 +312,13 @@ static bool step(Q35Forward *f, Q35Seq *const *seqs, const uint32_t *lens, uint3
   if (ok && kept)
     ok = ops_rms(f->hx, D, D, fv(f, f->w->out_norm), g->rms_eps, kept, f->xn, D, NULL) &&
          mat_typed(f, f->head_type, dev(f, f->w->output), f->w->s_output, V, D, f->xn, kept, f->logits, read, false);
-  ok = ok && overflow_read(&f->ovf, NULL) && hipStreamSynchronize(NULL) == hipSuccess;
+  ok = ok && overflow_read(&f->ovf, NULL) && gpu_stream_drain(NULL);
   const int32_t over = ok ? *f->pin_overflow : 0;
   f->rows = ok && !over ? n : 0;
   if (!ok || over)
   {
     (void)lsa_closer_join(f->closer);
-    (void)hipStreamSynchronize(NULL);
+    (void)gpu_stream_drain(NULL);
     for (uint32_t r = 0; r < runs; r++) /* their rings part written: never read on */
     {
       kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);

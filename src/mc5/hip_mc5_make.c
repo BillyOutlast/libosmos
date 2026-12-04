@@ -86,7 +86,7 @@ void mc5_forward_destroy(Mc5Forward *f)
   if (!f)
     return;
   if (f->st)
-    hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
+    gpu_stream_drain((void *)f->st), hipStreamDestroy((hipStream_t)f->st);
   if (f->pf.on > 1 && f->pf.steps)
   {
     static const char *const part[MC5_PARTS] = {"attn q, gate, k, v", "qk rope, kv put", "attention", "attn out",

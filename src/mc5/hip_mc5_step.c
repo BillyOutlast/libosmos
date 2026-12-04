@@ -35,7 +35,7 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
     if (ok && f->df && f->tap_of[l] >= 0) /* the drafter's feature: the layer's output, every row of the step */
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
-    if (ok && f->tap && (ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess))
+    if (ok && f->tap && (ok = gpu_stream_drain((void *)f->st)))
       f->tap(f->tap_arg, l, f->h, n, D);
   }
   const float *hk = kept == n ? f->h : f->hk;
@@ -132,7 +132,7 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
   if (!ok || over || fault)
   {
     if (!drained)
-      (void)hipStreamSynchronize((hipStream_t)f->st);
+      (void)gpu_stream_drain((void *)f->st);
     for (uint32_t r = 0; r < runs; r++)
       kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos), run[r].s->broken = true;
     char rerr[OSMOS_ERR] = "";

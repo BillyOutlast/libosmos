@@ -233,7 +233,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
     return;
   npu_close(f->npu), f->npu = NULL;
   if (f->npu_st)
-    (void)hipStreamSynchronize(f->npu_st), (void)hipStreamDestroy(f->npu_st), f->npu_st = NULL;
+    (void)gpu_stream_drain(f->npu_st), (void)hipStreamDestroy(f->npu_st), f->npu_st = NULL;
   if (f->npu_ready)
     (void)hipEventDestroy(f->npu_ready), f->npu_ready = NULL;
   if (f->npu_packed)
@@ -247,7 +247,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
   if (f->wait_ev)
     gpu_event_destroy(f->wait_ev);
   if (f->st)
-    hipStreamSynchronize((hipStream_t)f->st), hipStreamDestroy((hipStream_t)f->st);
+    gpu_stream_drain((void *)f->st), hipStreamDestroy((hipStream_t)f->st);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   free(f->in_joint);
   lfm3_free(f, f->head_q8); /* (gpu_q8_rows': not the record's) */

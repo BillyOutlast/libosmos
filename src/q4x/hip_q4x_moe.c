@@ -277,7 +277,7 @@ bool q4x_ple_issue(Q4xForward *f, uint32_t n)
   const GgufTensor *tab = f->w->ple_table;
   const uint64_t rb = tab->bytes / tab->dims[1];
   const uint32_t rows = n * (uint32_t)f->w->geo.ple_heads;
-  if (!rowstream_wait(&f->ple_rs) || hipEventSynchronize(f->ple_copied) != hipSuccess) /* (a failed step's batch first) */
+  if (!rowstream_wait(&f->ple_rs) || !gpu_event_wait(f->ple_copied, false)) /* (a failed step's batch first) */
     return false;
   for (uint32_t i = 0; i < rows; i++)
     f->ple_off[i] = tab->offset + (uint64_t)f->b.pin_rows[i] * rb;

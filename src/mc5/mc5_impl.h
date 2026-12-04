@@ -16,6 +16,7 @@
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/run/gpu.h"
 
 #define F sizeof(float)
 #define MC5_EXPERT_READERS 12
@@ -187,7 +188,7 @@ static inline bool mc5_part(Mc5Forward *f, int k, double *t)
 {
   if (f->pf.on < 2 || f->pf.read)
     return true;
-  const bool ok = hipStreamSynchronize((hipStream_t)f->st) == hipSuccess;
+  const bool ok = gpu_stream_drain((void *)f->st);
   const double now = mc5_now();
   f->pf.part_s[k] += now - *t, *t = now;
   return ok;

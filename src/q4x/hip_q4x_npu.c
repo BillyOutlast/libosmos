@@ -13,6 +13,7 @@
 #include "osmos/mem/npu_chunk.h"
 #include "osmos/model/qtype.h"
 #include "q4x_impl.h"
+#include "osmos/run/gpu.h"
 
 /* the NPU's part is the tables' 128-token run (npu_pack.h, q4x_ops.h's runs, q4x_moe.hip's kPart) */
 _Static_assert(NPU_TOKENS == (unsigned)MM_TILE << (Q4X_TILE_RUNS - 1), "the NPU's part not the tables' last run");
@@ -165,7 +166,7 @@ static uint32_t q4x_chunk_len(const Q4xForward *f, uint32_t off, uint32_t parts,
 static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint32_t ff)
 {
   char nerr[OSMOS_ERR] = "";
-  if (hipEventSynchronize(f->npu_packed) != hipSuccess)
+  if (!gpu_event_wait(f->npu_packed, false))
     return fprintf(stderr, "q4x: the NPU's packing failed\n"), false;
   const uint32_t parts = *f->npu_nsel;
   if (parts > NPU_SELECT_MAX)
@@ -196,7 +197,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
                              : npu_pack_a_x16(b->xe16, ff, f->npu_slot + (uint64_t)off * NPU_TOKENS, chunk, true,
                                               npu_a(f->npu), f->s2);
       if (!packed || hipEventRecord(f->npu_packed, f->s2) != hipSuccess ||
-          hipEventSynchronize(f->npu_packed) != hipSuccess)
+          !gpu_event_wait(f->npu_packed, false))
         return fprintf(stderr, "q4x: the NPU's chunk packing failed\n"), false;
     }
     uint32_t n_tails = 0;
@@ -220,7 +221,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
       if (!npu_copy_tail(f->npu_tails, n_tails, cols, st))
         return fprintf(stderr, "q4x: the NPU's tail copy failed\n"), false;
       if (multi &&
-          (hipEventRecord(f->npu_packed, f->s2) != hipSuccess || hipEventSynchronize(f->npu_packed) != hipSuccess))
+          (hipEventRecord(f->npu_packed, f->s2) != hipSuccess || !gpu_event_wait(f->npu_packed, false)))
         return fprintf(stderr, "q4x: the NPU's tail sync failed\n"), false;
     }
     off += chunk;
