@@ -291,12 +291,28 @@ bool q4x_mtp_buffers(Q4xForward *f, char *err)
   const uint64_t n = f->max_tokens, D = (uint64_t)g->n_embd, hd = (uint64_t)g->hc * D;
   /* a draft step's rows: a sequence each (q4x_mtp_draft_all), over the shortlist */
   const uint64_t rows = n < Q4X_MAX_RUNS ? n : Q4X_MAX_RUNS, dv = Q4X_MTP_VOCAB < g->n_vocab ? Q4X_MTP_VOCAB : g->n_vocab;
+  const uint32_t E = (uint32_t)g->n_experts;
+  const GgufTensor *mt[Q4X_GROUP_TENSORS] = {f->mtp->layer.exp_gate, f->mtp->layer.exp_up, f->mtp->layer.exp_down};
+  const uint64_t tab_bytes = (uint64_t)Q4X_GROUP_TENSORS * E * sizeof(void *);
+  const void **htab = malloc(tab_bytes);
+  if (!htab)
+    return osmos_fail(err, "out of memory (the MTP head's expert table)");
+  for (int i = 0; i < Q4X_GROUP_TENSORS; i++)
+  {
+    const uint8_t *base = q4x_dev(f, mt[i]);
+    const uint64_t stride = mt[i]->bytes / E;
+    for (uint32_t e = 0; e < E; e++)
+      htab[(uint64_t)i * E + e] = base + (uint64_t)e * stride;
+  }
   Q4xMtpBuf *m = &f->m;
-  const bool ok = alloc(f, &m->hid, n * hd * F) && alloc(f, &m->hin, n * hd * F) && alloc(f, &m->emb, n * D * F) &&
+  const bool ok = alloc(f, &f->mtp_exp_tab, tab_bytes) &&
+                  hipMemcpy(f->mtp_exp_tab, htab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess &&
+                  alloc(f, &m->hid, n * hd * F) && alloc(f, &m->hin, n * hd * F) && alloc(f, &m->emb, n * D * F) &&
                   alloc(f, &m->hn, n * hd * F) && alloc(f, &m->join, 2 * n * hd * F) &&
                   alloc(f, &m->logits, (uint64_t)rows * dv * F) && alloc(f, &m->top_id, rows * 4) &&
                   alloc(f, &m->top_p, rows * 4) && alloc(f, &m->top_part, q4x_top_scratch((uint32_t)rows)) &&
                   pinned(f, &m->pin_id, rows * 4) && pinned(f, &m->pin_p, rows * 4);
+  free(htab);
   return ok || osmos_fail(err, "GPU memory refused (the MTP head's buffers)");
 }
 

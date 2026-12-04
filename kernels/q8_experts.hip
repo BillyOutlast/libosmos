@@ -10,7 +10,7 @@ extern "C" {
 
 extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   const hipStream_t s = (hipStream_t) stream;
-  if (!e || !e->n || !e->max_cnt || e->max_cnt > MV_MAX_TOKENS) return false;
+  if (!e || !e->n || !e->max_cnt || e->max_cnt > Q8_MAX_TOKENS) return false;
   const bool fused = e->gate_type == e->up_type;
   const int act = e->act == Q8_ACT_INK2 ? q8::kActInk2 : q8::kActLane;
   if (!q8_takes(e->gate_type) || !q8_takes(e->up_type) || !q8_takes(e->down_type) || !e->h || !e->hq || !e->hqd ||
@@ -33,15 +33,16 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
     ok = ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
            const q8::GateUp g = {e->wg + a, e->wu + a, e->cnt + a, e->xrow + a, e->xin, n, e->ff, e->d,
                                  e->xq,     e->xqd,    act,         args,         e->h,   e->ff};
-           return q8::gate_up(e->gate_type, g, c, exact, e->by_count, s);
+           return q8::gate_up(e->gate_type, g, c, exact, e->by_count, exact ? e->max_entries : 0u, s);
          });
   else
     ok = ok &&
          each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
+           const uint32_t cap = exact ? e->max_entries : 0u;
            return q8::group(e->gate_type, e->wg + a, e->cnt + a, e->xrow + a, e->xin, n, c, e->ff, e->d, e->xq,
-                            e->xqd, e->ga, e->ff, exact, e->by_count, s) &&
+                            e->xqd, e->ga, e->ff, exact, e->by_count, cap, s) &&
                   q8::group(e->up_type, e->wu + a, e->cnt + a, e->xrow + a, e->xin, n, c, e->ff, e->d, e->xq,
-                            e->xqd, e->up, e->ff, exact, e->by_count, s);
+                            e->xqd, e->up, e->ff, exact, e->by_count, cap, s);
          }) &&
          ops_swiglu_lane(e->ga, e->up, e->ff, e->lim, e->scale, e->h_rows, e->h, stream);
   ok = ok && (fused && e->h_cnt
@@ -49,6 +50,6 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
                   : q8_round(e->h, e->h_rows, e->ff, e->ff, e->hq, e->hqd, stream));
   return ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
            return q8::group(e->down_type, e->wd + a, e->cnt + a, e->xrow + a, NULL, n, c, e->d, e->ff, e->hq, e->hqd,
-                            e->y, e->d, exact, e->by_count, s);
+                            e->y, e->d, exact, e->by_count, exact ? e->max_entries : 0u, s);
          });
 }

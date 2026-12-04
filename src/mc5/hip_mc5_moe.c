@@ -84,7 +84,9 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t D = (uint32_t)g->n_embd, ffe = (uint32_t)g->ff_exp;
-  const uint32_t chunk = q8_decode_chunk(n);
+  const bool use_q8 = f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) &&
+                      q8_takes(L->exp_down->type);
+  const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
   const void **wg = (const void **)f->wptr, **wu = wg + nk, **wd = wg + 2 * nk;
   int32_t *gidx = f->gidx, *cnt = f->cnt, *xrow = f->xrow; /* the tables (the membrane's: carved, the staging's) */
   float *wsel = f->wsel;
@@ -127,11 +129,12 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
     if (hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)f->st) != hipSuccess)
       return false;
   }
-  if (f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) && q8_takes(L->exp_down->type))
+  if (use_q8)
   {
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = wg, .wu = wu, .wd = wd, .cnt = cnt, .xrow = xrow, .xin = gidx, .n = ne,
-                         .max_cnt = chunk, .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt, .d = D,
+                         .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
+                         .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt, .d = D,
                          .ff = ffe, .x = f->xn, .x_rows = n, .xq = f->xq, .xqd = f->xqd, .scale = wsel,
                          .lim = INFINITY, .ga = f->eg_g, .up = f->eg_u, .h = f->eg_h, .h_rows = nk, .hq = f->hq,
                          .hqd = f->hqd, .y = f->eg_y};

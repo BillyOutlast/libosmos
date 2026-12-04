@@ -136,6 +136,7 @@ struct Q4xForward
   struct HostSlots *exp_slots, *exp_stream;
   int *exp_fds;
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
+  const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
   bool exp_units;               /* the experts the membrane's (q4x_weights_experts: none an overlay's) */
   const void *(*h_ex)[POOL_PARTS]; /* streamed: a step's runs' experts' addresses (the membrane's) */
   uint32_t *h_by, *h_row, *h_run, *h_est; /* their routing (moe_route): picks, rows, runs, the sort's scratch */

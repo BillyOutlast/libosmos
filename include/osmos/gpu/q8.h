@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "osmos/gpu/mv.h"
 
+#define Q8_MAX_TOKENS 16 /* an int8 expert entry's most rows (matches ROUTE_MAX_CHUNK) */
+
 bool q8_round(const float *x, uint32_t rows, uint32_t cols, uint32_t xs, int8_t *q, float *d, void *stream);
 bool q8_group_tok(uint32_t type, const void *const *w, const int32_t *cnt, const int32_t *xrow, const int32_t *xin,
                   uint32_t n, uint32_t max_cnt, uint32_t rows, uint32_t cols, const int8_t *q, const float *d, float *y,
@@ -14,9 +16,9 @@ bool q8_gate_up(uint32_t type, const void *const *wg, const void *const *wu, con
                 const float *scale, float lim, float *h, uint32_t hs, void *stream);
 bool q8_takes(uint32_t type);
 bool q8_enabled(void);
-/* an int8 decode's part: an expert's picks at most MV_MAX_TOKENS rows an entry - a step of any size int8 (its
+/* an int8 decode's part: an expert's picks at most Q8_MAX_TOKENS rows an entry - a step of any size int8 (its
    numerics never its token count's: a multi-lane round's lanes each their own bits) */
-static inline uint32_t q8_decode_chunk(uint32_t n) { return n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS; }
+static inline uint32_t q8_decode_chunk(uint32_t n) { return n < Q8_MAX_TOKENS ? n : Q8_MAX_TOKENS; }
 /* a step on a family's int8 decode path: a decode's (not a prompt's read) at any size - its int8 scratch the forward's
    whole step (max_rows: its max_tokens), int8 on; never its size (the family adds its types' checks) */
 static inline bool q8_decode_takes(uint32_t n, uint32_t max_rows, bool reading)
@@ -35,6 +37,7 @@ typedef struct Q8Experts
   const int32_t *cnt, *xrow;                     /* entry m's rows: cnt[m] (0 .. max_cnt) from row xrow[m] */
   const int32_t *xin;                            /* an entry row's input row (NULL: its own) */
   uint32_t n, max_cnt;                           /* the entries, the most rows an entry */
+  uint32_t max_entries; /* by_count: upper bound on non-zero entries (0: n); grid.y capped at min(max_entries, n / lo) */
   const int32_t *h_cnt; /* the counts on the host in runs of one count (a launch a run), or NULL: exact */
   bool by_count;        /* exact's table by count, the most first, its counts' sum at most n (route_tok's): a launch a
                            range of counts, each over the entries that can hold it (0.18.1) */
@@ -74,13 +77,13 @@ q8_round
 
 q8_group_tok
   mv_group_tok (osmos/gpu/mv.h) over q8_round's rows: matrix m (w[m], `type` one q8_takes takes; `rows` rows of
-  `cols`) on its cnt[m] (1 .. max_cnt <= MV_MAX_TOKENS) rows of q / d from row xrow[m], into y's rows from xrow[m] (ys
+  `cols`) on its cnt[m] (1 .. max_cnt <= Q8_MAX_TOKENS) rows of q / d from row xrow[m], into y's rows from xrow[m] (ys
   floats apart). a row's sum: its blocks to LANE_Q8_LANES(cols) lanes in turn, each block's two halves' lane_q8_part
   added, times the block's scale fmaf'd onto the lane's sum, then the lanes' xor tree - so a token's bits are its own
   alone, whatever max_cnt, the matrices beside it or the run. output row r's input: q / d row r (xin NULL), else row
   xin[r] - the lane's rows by token, each token's row rounded once for all its experts, not a copy a pair. the rows past
   cnt[m] are summed on the count's last input (not stored): no row nor xin entry past it is read. false, nothing queued,
-  for a type it does not take, cols not whole blocks, n 0 or past MV_MAX_GROUP, max_cnt 0 or past MV_MAX_TOKENS, or a
+  for a type it does not take, cols not whole blocks, n 0 or past MV_MAX_GROUP, max_cnt 0 or past Q8_MAX_TOKENS, or a
   launch refused.
 
 q8_gate_up
@@ -106,8 +109,9 @@ q8_experts
   rows), h_rows rows of h rounded, then down into y. each role over the table either by h_cnt's runs (a launch a run of
   one count, at it: the caller's table in runs) or exact - a launch a count 1 .. max_cnt, each its entries of exactly
   that count, a table in any order with counts of 0 (nothing read for them); with by_count (route_tok's tables: by
-  count, the most first) a launch each of the counts 1, 2, 3 .. 4 and 5 .. max_cnt at that range's most, over the first
-  n / (its least) entries alone. a token's sums its own any of these ways: the same bits. a decode's or a verify's experts (max_cnt <= MV_MAX_TOKENS): a family's prompt its own path (its
+  count, the most first) a launch each of the counts 1, 2, 3 .. 4, 5 .. 8, 9 .. 12 and 13 .. max_cnt at that range's
+  most, over the first min(max_entries ? max_entries : n, n / (its least)) entries alone. a token's sums its own any of
+  these ways: the same bits. a decode's or a verify's experts (max_cnt <= Q8_MAX_TOKENS): a family's prompt its own path (its
   matrix cores, f16) - the two computed apart, as Hy4's and DeepSeek's. false, perhaps part queued, for max_cnt past
-  MV_MAX_TOKENS, a type q8_takes refuses, an argument missing, or a launch refused.
+  Q8_MAX_TOKENS, a type q8_takes refuses, an argument missing, or a launch refused.
 */

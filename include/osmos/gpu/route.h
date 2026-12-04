@@ -7,7 +7,14 @@
 /* a decode's expert tables on the GPU, any family's (route_tok below) */
 #define ROUTE_MAX_EXPERTS 1024
 #define ROUTE_MAX_K 64
-#define ROUTE_MAX_CHUNK 16 /* an entry's most rows (MV_MAX_TOKENS a decode's) */
+#define ROUTE_MAX_CHUNK 16 /* an entry's most rows (Q8_MAX_TOKENS an int8 decode's) */
+/* exact upper bound on route_tok's non-zero entries: at most nk, and each entry past one per expert needs `chunk` picks */
+static inline uint32_t route_tok_max_entries(uint32_t nk, uint32_t n_exp, uint32_t chunk)
+{
+  if (!n_exp || !chunk || nk <= n_exp)
+    return nk;
+  return n_exp + (nk - n_exp) / chunk;
+}
 bool route_tok(const int32_t *idx, const float *wtok, uint32_t n_tok, uint32_t k, uint32_t n_exp, uint32_t chunk,
                const void *const *tab, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
                const void **wptr, int32_t *fault, void *stream);

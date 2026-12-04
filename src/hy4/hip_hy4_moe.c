@@ -202,7 +202,9 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
   if (!read)
   {
-    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
+    const bool use_q8 = f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) &&
+                        q8_takes(L->exp_down->type);
+    const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
     const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E; /* (every expert resident) */
     double t = f->pf.on > 1 ? hy4_now() : 0;
     Hy4DecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,
@@ -211,11 +213,12 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *rin
                                              f->xrow, dt.wg, f->fault, f->st)
                                  : decode_tables(f, l, n, chunk, &dt);
     *sidx_out = dt.sidx;
-    if (f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) && q8_takes(L->exp_down->type))
+    if (use_q8)
     { /* each token's row rounded once (rin), its picks' rows by gidx; whole: route_tok by_count, streamed: host h_cnt */
       const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                            .wg = dt.wg, .wu = dt.wu, .wd = dt.wd, .cnt = dt.cnt, .xrow = dt.xrow, .xin = dt.gidx,
-                           .n = dt.ne, .max_cnt = chunk, .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt,
+                           .n = dt.ne, .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
+                           .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt,
                            .d = lat, .ff = ffe, .x = rin, .x_rows = n, .xq = f->xq, .xqd = f->xqd, .scale = dt.wsel,
                            .lim = g->clamp[l], .ga = f->eg_g, .up = f->eg_u, .h = f->eg_h, .h_rows = nk, .hq = f->hq,
                            .hqd = f->hqd, .y = f->eg_y};
