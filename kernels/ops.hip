@@ -1365,7 +1365,8 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
     if (i >= n) continue;
     const float o = w_post ? (v[j] * r) * w_post[i] : v[j];
     hv[j] += o;
-    yr[i] = o, hr[i] = hv[j];
+    if (w_post) yr[i] = o;
+    hr[i] = hv[j];
     ss2 += hv[j] * hv[j];
   }
   if (!w_next) return;

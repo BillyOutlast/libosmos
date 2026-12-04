@@ -101,7 +101,6 @@ void mc5_forward_destroy(Mc5Forward *f)
   }
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn);
-  attn_core_destroy(f->decode);
   df_buffers_free(&f->d);
   if (f->df)
     gpu_free_table(f->ledger, f->df->model, f->df_dev, NULL);
@@ -167,6 +166,18 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   const uint64_t nk = n * K, ecap = mc5_read_entries(n, g), scap = mc5_read_slots(n, g);
   uint64_t wide = ff > q ? ff : q;
   wide = wide > D ? wide : D;
+  if (o->dspark)
+  {
+    const Q4xDflashGeometry *dg = &o->dspark->geo;
+    const uint64_t dt = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd,
+                   dq = (uint64_t)dg->n_heads * (uint64_t)dg->head_dim, df = (uint64_t)dg->ff;
+    if (dt > wide)
+      wide = dt;
+    if (dq > wide)
+      wide = dq;
+    if (df > wide)
+      wide = df;
+  }
   f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
   const AttnCoreDesc ad = attn_desc(f);
   const uint64_t scratch = attn_core_scratch(&ad);
@@ -177,7 +188,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
       {&f->att, n * q * F}, {&f->ga, n * ff * F}, {&f->up, n * ff * F}, {&f->act, n * ff * F},
       {&f->logit_r, n * E * F}, {&f->wtok, nk * F}, {&f->xg, (nk + MV_MAX_TOKENS) * D * F},
       {&f->eg_g, nk * ffe * F}, {&f->eg_u, nk * ffe * F}, {&f->eg_h, (nk + MV_MAX_TOKENS) * ffe * F},
-      {&f->eg_y, nk * D * F}, {&f->wsel, nk * F}, {&f->rsum, n * D * F}, {&f->sh, n * D * F},
+      {&f->eg_y, nk * D * F}, {&f->wsel, nk * F}, {&f->sh, n * D * F},
       {&f->xq, n * D}, {&f->xqd, n * (D / 32) * F}, {&f->hq, (nk + MV_MAX_TOKENS) * ffe},
       {&f->hqd, (nk + MV_MAX_TOKENS) * (ffe / 32) * F}, {&f->idx, nk * 4}, {&f->gidx, nk * 4}, {&f->sidx, nk * 4},
       {&f->cnt, nk * 4}, {&f->xrow, nk * 4}, {&f->wptr, 3 * nk * sizeof(void *)}, {&f->hk, lr * D * F},
@@ -206,16 +217,9 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
        (f->h_estart = malloc((E + 1) * 4)) && (f->h_run = malloc(E * 16)) &&
        (f->h_ent = malloc(ecap * sizeof *f->h_ent)) && hipDeviceSynchronize() == hipSuccess;
   ok = ok && (f->attn = attn_core_create(&ad, f->attn_scratch, scratch, err)) != NULL;
-  {
-    AttnCoreDesc dd = ad; /* (a window the whole context: the chunk path's fa_kernel, a block a 128-key chunk) */
-    dd.window = o->max_ctx;
-    ok = ok && (attn_core_scratch(&dd) <= scratch || osmos_fail(err, "the decode core's scratch past the core's")) &&
-         (f->decode = attn_core_create(&dd, f->attn_scratch, scratch, err)) != NULL;
-  }
   ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, o->dspark_q8, err); /* (before the experts: its bytes the fixed part's) */
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes +
-                     (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) : 0);
+    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   if (!ok)
     return mc5_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;

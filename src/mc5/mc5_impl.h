@@ -34,7 +34,7 @@ typedef struct Mc5Joint
     uint8_t mem[MC5_JOINT_MAX];
     uint32_t rows[MC5_JOINT_MAX];
   } run[MC5_JOINT_MAX];
-} Mc5Joint; /* the membrane's readers past the budget (Hy4's, Inkling's) */
+} Mc5Joint;
 
 struct Mc5Forward
 {
@@ -49,8 +49,7 @@ struct Mc5Forward
   Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
   void *st;       /* the step's stream */
   void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
-  AttnCore *attn;   /* a prompt's (a read's): GQA over the paged Q8_0 rows, the value gate - the spans */
-  AttnCore *decode; /* a decode's: the same on the matrix cores' chunks (a window the whole context: none excluded) */
+  AttnCore *attn; /* GQA over the paged Q8_0 rows, the value gate: spans on reads, dec16 chunks on decodes */
   float *attn_scratch;
   /* the paged KV: every layer's K and V slabs over one pool's pages */
   KvPool *kv_pool;
@@ -82,7 +81,7 @@ struct Mc5Forward
   /* a step's buffers (max_tokens rows) */
   int32_t *tok, *pin_tok;
   float *h, *xn, *y, *q, *gate, *k, *v, *qr, *kr, *att;
-  float *ga, *up, *act, *logit_r, *wtok, *xg, *eg_g, *eg_u, *eg_h, *eg_y, *wsel, *rsum, *sh;
+  float *ga, *up, *act, *logit_r, *wtok, *xg, *eg_g, *eg_u, *eg_h, *eg_y, *wsel, *sh;
   int8_t *xq, *hq; /* a decode's int8 experts: rows rounded, codes and block scales */
   float *xqd, *hqd;
   int32_t *idx, *gidx, *sidx, *cnt, *xrow;
@@ -101,6 +100,9 @@ struct Mc5Forward
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
   uint32_t df_ring;
+  uint64_t df_bytes; /* actual device bytes of the drafter's tensors (BF16 or Q8_0) */
+  int32_t *df_overflow, *df_pin_overflow;
+  OverflowFlag df_ovf;
   uint64_t steps; /* the steps run: a sequence's taps its last step's (Mc5Seq.step_id) */
   DfBuf d;
   OsmosProbe probe;
@@ -146,6 +148,10 @@ bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes);
 /* y = W x for n tokens: a decode's the matvec, a read's the matrix cores where mm takes the type and shape */
 bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
              bool read);
+bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
+                   float *y, bool read, bool ready);
+bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
+                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
 /* a named step to the probe, the stream waited for: true without one */
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 /* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the

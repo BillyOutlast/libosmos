@@ -37,6 +37,7 @@ typedef struct DfBuf
   int32_t *pin_tok, *pin_path, *pin_idx; /* pinned: the block's anchor in; its path, the top-k's ids, values, p out */
   float *pin_val, *pin_p;
   GpuBufs bufs;        /* the device buffers' record (osmos/gpu/bufs.h: its ledger the pinned ones' too) */
+  float *attn_scratch; /* split-K scratch for DSpark's GQA-16 attention, or NULL (DFlash2 uses LDS) */
   AttnCore *attn;      /* the layers' attention (the core's draft block: the rings' ring rows, the window) */
   void *wait_ev;       /* spin-wait event for low-latency draft completion (osmos/run/gpu.h) */
 } DfBuf;

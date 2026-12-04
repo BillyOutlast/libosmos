@@ -84,8 +84,7 @@ typedef void (*mc5_tap_fn)(void *arg, int layer, const float *dev_h, uint32_t n,
 void mc5_forward_tap(Mc5Forward *f, mc5_tap_fn fn, void *arg);
 /* the forward's named steps (OsmosProbe): "attn_x" (q, gate, k, v's input), "attn_out_x" (the output's: the gated
    attention), "ffn_x" (a dense layer's gate and up; a MoE layer's router, shared gate and up), "ffn_down_x",
-   "sh_down_x", "rin" (the routed experts' gate and up, a token's row); a read's MoE layer "route_idx", "route_rows",
-   "exp_h"; "head_x" (layer -1). NULL stops it */
+   "sh_down_x", "head_x" (layer -1). NULL stops it */
 void mc5_forward_probe(Mc5Forward *f, OsmosProbe fn, void *arg);
 
 bool mc5_seq_prompt(Mc5Seq *s, uint32_t end);

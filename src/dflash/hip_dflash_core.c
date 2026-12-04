@@ -72,9 +72,12 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
                            .term = ATTN_TERM_NONE, .sink = ATTN_SINK_NONE, .gate = ATTN_GATE_NONE,
                            .block = ATTN_BLOCK_DRAFT, .slots = ring, .max_tokens = (uint32_t)B,
                            .max_keys = ring + (uint32_t)B};
+  const uint64_t sb = attn_core_scratch(&ad);
+  if (ok && sb)
+    ok = gpu_bufs_one(&d->bufs, l, &d->attn_scratch, sb);
   char err[OSMOS_ERR];
-  return ok && (d->attn = attn_core_create(&ad, NULL, 0, err)) != NULL &&
-         (d->wait_ev = gpu_event_create()) != NULL; /* (its scores in the LDS: no scratch) */
+  return ok && (d->attn = attn_core_create(&ad, d->attn_scratch, sb, err)) != NULL &&
+         (d->wait_ev = gpu_event_create()) != NULL;
 }
 
 void df_buffers_free(DfBuf *d)
@@ -303,13 +306,20 @@ static bool plain_layer_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, co
             h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
             ops_rms(d->q, Q4X_DF_HEAD, Q4X_DF_HEAD, f32(h, L->q_norm), g->eps, N * H, d->q, Q4X_DF_HEAD, s) &&
             q4x_df_rope(d->q, N, H, q, d->lpos, g->rope_base, s) && keys(h, df, L, d, d->x, N, d->lpos);
-  for (uint32_t i = 0; ok && i < lanes; i++)
-    ok = attn_core_run(d->attn,
-                       &(AttnStep){.q = d->q + (uint64_t)i * B * q, .n_tok = B, .pos0 = (uint32_t)pos0[i],
-                                   .out = d->att + (uint64_t)i * B * q,
-                                   .keys = {.k = r[i].k[l], .v = r[i].v[l], .key0 = (uint32_t)ctx_from[i],
-                                            .own_k = d->k + (uint64_t)i * B * kv, .own_v = d->v + (uint64_t)i * B * kv}},
-                       s);
+  for (uint32_t i0 = 0; ok && i0 < lanes; i0 += 16)
+  {
+    AttnStep st[16];
+    const uint32_t m = lanes - i0 < 16 ? lanes - i0 : 16;
+    for (uint32_t j = 0; j < m; j++)
+    {
+      const uint32_t i = i0 + j;
+      st[j] = (AttnStep){.q = d->q + (uint64_t)i * B * q, .n_tok = B, .pos0 = (uint32_t)pos0[i],
+                         .out = d->att + (uint64_t)i * B * q,
+                         .keys = {.k = r[i].k[l], .v = r[i].v[l], .key0 = (uint32_t)ctx_from[i],
+                                  .own_k = d->k + (uint64_t)i * B * kv, .own_v = d->v + (uint64_t)i * B * kv}};
+    }
+    ok = attn_core_run_many(d->attn, st, m, s);
+  }
   return ok && h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D) && ops_add(d->h, d->a, (uint64_t)N * D, s) &&
          ops_rms(d->h, D, D, f32(h, L->ffn_norm), g->eps, N, d->x, D, s) &&
          mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, N) &&
@@ -359,10 +369,9 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
     const int32_t *prev = i ? d->path + (uint64_t)(i - 1) * lanes : d->yl;
     float *mrow = d->mrow + (uint64_t)i * lanes * R;
     ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, lanes, 1, mrow, s) &&
-         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mrow, R, lanes, d->mlog, V, s);
-    for (uint32_t j = 0; ok && j < lanes; j++)
-      ok = ops_add(d->logits + ((uint64_t)j * B + i) * V, d->mlog + (uint64_t)j * V, V, s);
-    ok = ok && ops_argmax(d->logits + (uint64_t)i * V, V, lanes, B * V, d->path + (uint64_t)i * lanes, d->amax, s);
+         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mrow, R, lanes, d->mlog, V, s) &&
+         ops_add_strided(d->logits + (uint64_t)i * V, B * V, d->mlog, V, V, lanes, s) &&
+         ops_argmax(d->logits + (uint64_t)i * V, V, lanes, B * V, d->path + (uint64_t)i * lanes, d->amax, s);
   }
   const uint8_t *cpw = h->dev(h->ctx, cp);
   ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, N, d->c1, 1, s) &&

@@ -6,6 +6,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/gpu/kept.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/run/gpu.h"
@@ -22,7 +23,10 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
-            ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st) &&
+            (read && n <= MM_MAX_TOKENS
+                 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
+                               f->overflow, f->st)
+                 : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
             mc5_part(f, 11, &t);
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
@@ -36,10 +40,33 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   }
   const float *hk = kept == n ? f->h : f->hk;
   if (kept && kept < n)
-    for (uint32_t row = 0; ok && row < n; row++)
+  {
+    uint32_t first = n, last = 0;
+    for (uint32_t row = 0; row < n; row++)
       if (f->slot[row] >= 0)
-        ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D, (uint64_t)D * F,
-                            hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
+      {
+        if (first == n)
+          first = row;
+        last = row;
+      }
+    if (last - first + 1 == kept)
+      hk = f->h + (uint64_t)first * D;
+    else
+      for (uint32_t row = 0; ok && row < n;)
+      {
+        if (f->slot[row] < 0)
+        {
+          row++;
+          continue;
+        }
+        uint32_t end = row + 1;
+        while (end < n && f->slot[end] == f->slot[row] + (int32_t)(end - row))
+          end++;
+        ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D,
+                            (uint64_t)(end - row) * D * F, hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
+        row = end;
+      }
+  }
   t = f->pf.on > 1 ? mc5_now() : 0;
   return ok && (!kept || (ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st) &&
                           mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false) &&
