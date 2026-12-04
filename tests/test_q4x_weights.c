@@ -11,9 +11,13 @@
 #include "osmos/q4x/weights.h"
 
 #define T_Q8_0 8
+#define T_IQ1_S 19
 #define T_BF16 30
 #define QWEN "%s/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf"
 #define QWEN_MTP "%s/Models/qwen38/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+#define QWEN4 "%s/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+#define QWEN4_MTP "%s/Models/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+#define QWEN4_ENGRAM "%s/Models/qwen4-35b-a3b/engram/Qwen4-35B-A3B-engram-BF16.gguf_file"
 
 static Gguf *model;
 
@@ -179,7 +183,7 @@ static void test_tensors(void)
   t = tensor("per_layer_token_embd.weight");
   {
     const uint32_t was = t->type;
-    t->type = T_BF16; /* the decode path's, not q4x_rows' (IQ4_NL, Q8_0, Q6_K) */
+    t->type = T_IQ1_S; /* the decode path's, not q4x_rows' (Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16) */
     refused("the n-gram table in a type its rows' kernel does not decode", "per_layer_token_embd.weight: a type its reader");
     t->type = was;
   }
@@ -387,6 +391,122 @@ static void test_overlay(const char *path)
   gguf_destroy(ov);
 }
 
+/* Qwen4-35B-A3B (UD-Q4_K_M): fused hc_*_down_inject / attn_qkv_gate / ssm_beta_alpha, F16 ple_conv1d, Q5_K embed,
+   inline MTP (block_count=41, nextn_predict_layers=1), standalone Q8_0 MTP (with redundant token_embd/output),
+   and external BF16 Engram table (both overriding shard 2 and with header-only shard 1) */
+static void test_qwen4(void)
+{
+  const char *home = getenv("HOME") ? getenv("HOME") : "";
+  char path[512], mpath[512], epath[512], err[OSMOS_ERR] = "", gerr[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, QWEN4, home);
+  Gguf *q4 = gguf_create(path, gerr);
+  if (!q4)
+  {
+    printf("  Qwen4-35B-A3B UD-Q4_K_M: not on this machine, skipped (%s)\n", gerr);
+    return;
+  }
+  osmos_clear(err);
+  Q4xWeights *w = q4x_weights_create(q4, NULL, err);
+  if (!w)
+    printf("  Qwen4 refused: %s\n", err), exit(1);
+  const Q4xGeometry *g = &w->geo;
+  assert(g->n_layers == 40 && g->has_mtp && g->n_embd == 2048 && g->n_vocab == 248320 && g->native_ctx == 1048576);
+  assert(g->hc == 4 && g->hc_rank == 256 && g->attn_interval == 4);
+  assert(g->n_heads == 16 && g->n_kv_heads == 2 && g->head_dim == 256 && g->rope_dim == 64);
+  assert(g->ix_heads == 4 && g->ix_dim == 128 && g->ix_top_k == 2048 && g->ix_ratio == 4);
+  assert(g->ssm_conv == 4 && g->ssm_state == 128 && g->ssm_groups == 16 && g->ssm_v_heads == 32 &&
+         g->ssm_inner == 4096);
+  assert(g->n_experts == 256 && g->n_used == 8 && g->ff_exp == 512 && g->ff_shexp == 512);
+  assert(g->ple_layer == 1 && g->ple_ngram == 3 && g->ple_heads_per_ngram == 8 && g->ple_heads == 16 &&
+         g->ple_dim == 128 && g->ple_conv == 4);
+  assert(w->embed->type == 13); /* Q5_K */
+  assert(w->layer[1].ple_conv->type == 1); /* F16 */
+  /* fused tensors aliased on their layer pointers */
+  const Q4xLayer *d = &w->layer[0], *a = &w->layer[3];
+  assert(d->hc_attn_down == d->hc_attn_inject && d->hc_attn_down->dims[1] == 260);
+  assert(d->hc_ffn_down == d->hc_ffn_inject && d->hc_ffn_down->dims[1] == 260);
+  assert(d->qkv == d->gate && d->qkv->dims[1] == 12288);
+  assert(d->alpha == d->beta && d->alpha->dims[1] == 64);
+  assert(a->hc_attn_down == a->hc_attn_inject && a->q && a->ix_q && !a->qkv);
+  assert(q4x_weights_experts(w, NULL, NULL, 0) == 40u * 256u);
+
+  /* inline MTP from the main model itself */
+  osmos_clear(err);
+  Q4xMtp *im = q4x_mtp_create(q4, w, err);
+  if (!im)
+    printf("  Qwen4 inline MTP refused: %s\n", err), exit(1);
+  assert(im->model == q4 && im->layer.hc_attn_down == im->layer.hc_attn_inject && im->layer.q && im->eh_proj);
+  q4x_mtp_destroy(im);
+
+  /* standalone Q8_0 MTP (carries redundant token_embd & output, omits nextn_shared_target_tensors) */
+  snprintf(mpath, sizeof mpath, QWEN4_MTP, home);
+  Gguf *mtp = gguf_header(mpath, gerr);
+  if (mtp)
+  {
+    osmos_clear(err);
+    Q4xMtp *m = q4x_mtp_create(mtp, w, err);
+    if (!m)
+      printf("  Qwen4 standalone MTP refused: %s\n", err), exit(1);
+    assert(m->model == mtp && m->layer.hc_attn_down == m->layer.hc_attn_inject && m->eh_proj->type == T_Q8_0);
+    q4x_mtp_destroy(m);
+    /* missing eh_proj refused */
+    GgufTensor *eh = (GgufTensor *)gguf_tensor(mtp, "blk.40.nextn.eh_proj.weight");
+    assert(eh);
+    eh->name[0] = 'X';
+    osmos_clear(err);
+    assert(!q4x_mtp_create(mtp, w, err) && strstr(err, "eh_proj"));
+    eh->name[0] = 'b';
+    gguf_destroy(mtp);
+  }
+
+  /* external BF16 Engram table: both overriding shard 2 and with header-only shard 1 */
+  snprintf(epath, sizeof epath, QWEN4_ENGRAM, home);
+  Gguf *tab = gguf_create(epath, gerr);
+  if (tab)
+  {
+    osmos_clear(err);
+    Q4xWeights *wt = q4x_weights_create_with(q4, tab, NULL, err);
+    if (!wt)
+      printf("  Qwen4 + BF16 Engram refused: %s\n", err), exit(1);
+    assert(wt->table == tab && wt->ple_table == &tab->tensors[0] && wt->ple_table->type == T_BF16);
+    q4x_weights_destroy(wt);
+
+    /* header-only shard 1 (no shard 2 present) + external BF16 table */
+    Gguf *s1 = gguf_header(path, gerr);
+    assert(s1 && !gguf_tensor(s1, GGUF_ENGRAM_TABLE));
+    osmos_clear(err);
+    wt = q4x_weights_create_with(s1, tab, NULL, err);
+    if (!wt)
+      printf("  Qwen4 shard1 + BF16 Engram refused: %s\n", err), exit(1);
+    assert(wt->table == tab && wt->ple_table->type == T_BF16);
+    q4x_weights_destroy(wt);
+    gguf_destroy(s1);
+
+    /* non-table file passed as external table refused */
+    osmos_clear(err);
+    assert(!q4x_weights_create_with(q4, q4, NULL, err) && strstr(err, GGUF_ENGRAM_TABLE));
+    gguf_destroy(tab);
+  }
+
+  /* Qwen4 negative checks: missing fused tensor and bad inline MTP compress_ratio */
+  GgufTensor *f = (GgufTensor *)gguf_tensor(q4, "blk.0.attn_qkv_gate.weight");
+  assert(f);
+  f->name[0] = 'X';
+  osmos_clear(err);
+  assert(!q4x_weights_create(q4, NULL, err) && strstr(err, "blk.0.attn_qkv"));
+  f->name[0] = 'b';
+  GgufKv *cr = (GgufKv *)gguf_kv(q4, "qwen4exp.attention.compress_ratios");
+  assert(cr && cr->n == 41);
+  const int64_t was = set_item(cr, 40, 0);
+  osmos_clear(err);
+  assert(!q4x_weights_create(q4, NULL, err) && strstr(err, "compress_ratios"));
+  set_item(cr, 40, was);
+
+  q4x_weights_destroy(w);
+  gguf_destroy(q4);
+  printf("  Qwen4-35B-A3B: 40 layers + inline/standalone MTP + fused weights + F16 ple_conv1d + BF16 Engram ok\n");
+}
+
 int main(void)
 {
   printf("[test_q4x_weights] start\n");
@@ -414,6 +534,7 @@ int main(void)
            getenv("HOME") ? getenv("HOME") : "");
   test_overlay(path);
   gguf_destroy(model);
+  test_qwen4();
   printf("[test_q4x_weights] ok\n");
   return 0;
 }

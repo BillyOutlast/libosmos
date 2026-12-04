@@ -18,6 +18,7 @@
 typedef struct Q4xGeometry
 {
   int n_layers, n_embd, n_vocab;
+  bool has_mtp; /* the model file itself carries one inline MTP layer (blk.<n_layers>.*) */
   uint32_t native_ctx;
   float rms_eps;
   /* the hyper-connections: hc streams of n_embd, mixed through a rank of hc_rank */
@@ -60,6 +61,7 @@ typedef struct Q4xWeights
 {
   Q4xGeometry geo;
   const Gguf *model;
+  const Gguf *table;   /* external Engram table (per_layer_token_embd.weight) overriding the model's, or NULL */
   const Gguf *overlay; /* tensors standing in for the model's of their names (an abliteration's), or NULL */
   const GgufTensor *embed, *output, *out_hc_norm, *out_hc_down, *out_hc_up, *ple_table;
   Q4xLayer layer[Q4X_MAX_LAYERS];
@@ -75,6 +77,7 @@ typedef struct Q4xMtp
 } Q4xMtp;
 
 Q4xWeights *q4x_weights_create(const Gguf *model, const Gguf *overlay, char err[OSMOS_ERR]);
+Q4xWeights *q4x_weights_create_with(const Gguf *model, const Gguf *table, const Gguf *overlay, char err[OSMOS_ERR]);
 void q4x_weights_destroy(Q4xWeights *w);
 Q4xMtp *q4x_mtp_create(const Gguf *mtp, const Q4xWeights *w, char err[OSMOS_ERR]);
 void q4x_mtp_destroy(Q4xMtp *m);

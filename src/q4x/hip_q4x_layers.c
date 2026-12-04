@@ -36,24 +36,44 @@ static bool to_side(Q4xForward *f)
   return !f->side_spin || q4x_spin(f->side_spin, f->s2);
 }
 
+/* a matrix's device bytes, sliced at row `row0` for concatenated weights (Qwen4's down+inject, qkv+gate, beta+alpha) */
+static const void *dev_at(const Q4xForward *f, const GgufTensor *t, uint64_t row0)
+{
+  const uint8_t *p = q4x_dev(f, t);
+  return row0 ? p + row0 * (t->bytes / t->dims[1]) : p;
+}
+
+static bool mat_at(Q4xForward *f, const GgufTensor *t, uint64_t row0, uint32_t rows, uint32_t cols, const float *x,
+                   uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready)
+{
+  const void *w = dev_at(f, t, row0);
+  if (!mm_takes(t, rows, cols, xs, ys))
+    return mv_strided(TY(t), w, rows, cols, x, xs, n, y, ys, f->st);
+  return mm_tokens(TY(t), w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->b.overflow, ready, f->st);
+}
+
+static bool mat2_at(Q4xForward *f, const GgufTensor *t0, uint64_t row0, uint32_t rows0, float *y0, uint32_t ys0,
+                    const GgufTensor *t1, uint64_t row1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
+                    const float *x, uint32_t xs, uint32_t n, bool ready)
+{
+  if (!mm_takes(t0, rows0, cols, xs, ys0) || !mm_takes(t1, rows1, cols, xs, ys1) || TY(t0) != TY(t1))
+    return mat_at(f, t0, row0, rows0, cols, x, xs, n, y0, ys0, ready) &&
+           mat_at(f, t1, row1, rows1, cols, x, xs, n, y1, ys1, ready || mm_takes(t0, rows0, cols, xs, ys0));
+  return mm_tokens(TY(t0), dev_at(f, t0, row0), rows0, y0, ys0, dev_at(f, t1, row1), rows1, y1, ys1, cols, x, xs, n,
+                   f->b.x16, f->b.overflow, ready, f->st);
+}
+
 bool q4x_mat(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t xs,
              uint32_t n, float *y, uint32_t ys, bool ready)
 {
-  if (!mm_takes(t, rows, cols, xs, ys))
-    return mv_strided(TY(t), q4x_dev(f, t), rows, cols, x, xs, n, y, ys, f->st);
-  return mm_tokens(TY(t), q4x_dev(f, t), rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->b.overflow, ready,
-                   f->st);
+  return mat_at(f, t, 0, rows, cols, x, xs, n, y, ys, ready);
 }
 
 bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
               uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
               bool ready)
 {
-  if (!mm_takes(t0, rows0, cols, xs, ys0) || !mm_takes(t1, rows1, cols, xs, ys1) || TY(t0) != TY(t1))
-    return q4x_mat(f, t0, rows0, cols, x, xs, n, y0, ys0, ready) &&
-           q4x_mat(f, t1, rows1, cols, x, xs, n, y1, ys1, ready || mm_takes(t0, rows0, cols, xs, ys0));
-  return mm_tokens(TY(t0), q4x_dev(f, t0), rows0, y0, ys0, q4x_dev(f, t1), rows1, y1, ys1, cols, x, xs, n, f->b.x16,
-                   f->b.overflow, ready, f->st);
+  return mat2_at(f, t0, 0, rows0, y0, ys0, t1, 0, rows1, y1, ys1, cols, x, xs, n, ready);
 }
 
 /* an op's output also as mm's f16 (b.x16), for the matmul after it - a step within one x16's tokens; else NULL (the
@@ -95,12 +115,12 @@ bool q4x_inj_wait(Q4xForward *f)
 
 /* the inject (b.inj = inject . b.xn): a small step's on s2, from the norm's output, beside the down, silu, up and
    gated mean - the same kernel on the same inputs, the same bits (the shared expert's way, q4x_moe_shared) */
-static bool inject_of(Q4xForward *f, const GgufTensor *inject, uint32_t n, uint32_t hc, uint32_t hd)
+static bool inject_of(Q4xForward *f, const GgufTensor *inject, uint64_t row0, uint32_t n, uint32_t hc, uint32_t hd)
 {
   Q4xBuf *b = &f->b;
   if (!beside(&inject, &hc, &hd, 1, n))
-    return mat(f, inject, hc, hd, b->xn, hd, n, b->inj, hc);
-  const bool ok = to_side(f) && mat(f, inject, hc, hd, b->xn, hd, n, b->inj, hc);
+    return mat_at(f, inject, row0, hc, hd, b->xn, hd, n, b->inj, hc, false);
+  const bool ok = to_side(f) && mat_at(f, inject, row0, hc, hd, b->xn, hd, n, b->inj, hc, false);
   f->st = NULL;
   return ok && hipEventRecord(f->e_inj, f->s2) == hipSuccess && (f->inj_side = true);
 }
@@ -157,14 +177,15 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
   /* a prompt's step: the norm and its inject one launch (q4x_hc_norm_inject: xn not read back, mv's bits) where the
      inject is F32. a small step keeps the two, the inject beside on s2 (fused, a block a token would be the one
      block: slower) */
-  if (n > MM_TILE && inject && TY(inject) == QTYPE_F32 && inject->dims[0] == hd && inject->dims[1] == hc &&
+  const uint64_t inj_row0 = inject && inject == down ? r : 0; /* fused hc_*_down_inject: [down (r); inject (hc)] */
+  if (n > MM_TILE && inject && TY(inject) == QTYPE_F32 && inject->dims[0] == hd && inject->dims[1] >= inj_row0 + hc &&
       q4x_hc_norm_inject(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
-                         q4x_side(f, n, hd, &sd), q4x_fv(f, inject), b->inj, combine, NULL))
+                         q4x_side(f, n, hd, &sd), (const float *)dev_at(f, inject, inj_row0), b->inj, combine, NULL))
     return down_up(f, down, up, n, hc, D, r, ready);
   return (combine ? q4x_hc_combine_norm(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps,
                                         b->xn, q4x_side(f, n, hd, &sd), NULL)
                   : q4x_hc_norm(b->h, q4x_fv(f, norm), n, hc, D, g->rms_eps, b->xn, q4x_side(f, n, hd, &sd), NULL)) &&
-         (!inject || inject_of(f, inject, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready);
+         (!inject || inject_of(f, inject, inj_row0, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready);
 }
 
 bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
@@ -176,17 +197,21 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
   const uint32_t ch = 2u * (uint32_t)g->ssm_groups * (uint32_t)g->ssm_state + in;
   Q4xX16 sd;
   const bool ready = n <= MM_MAX_TOKENS; /* b.x16 the mixer's mixed (q4x_mix), then the gated norm's */
-  /* the gates (alpha, beta: hc rows, latency-bound) read b.mixed alone and only the delta reads them: a small step's
+  /* the gates (alpha, beta: vh rows, latency-bound) read b.mixed alone and only the delta reads them: a small step's
      on s2 beside the qkv / gate matmul and the conv, waited for before the delta - the same kernels, the same bits */
+  const uint64_t alpha_row0 = L->alpha == L->beta ? vh : 0; /* fused ssm_beta_alpha: [beta (vh); alpha (vh)] */
+  const uint64_t gate_row0 = L->gate == L->qkv ? ch : 0;    /* fused attn_qkv_gate: [qkv (ch); gate (in)] */
   const GgufTensor *gt[2] = {L->alpha, L->beta};
   const uint32_t gr[2] = {vh, vh}, gc[2] = {D, D};
   const bool side_gates = beside(gt, gr, gc, 2, n);
   bool ok = !side_gates || to_side(f);
-  ok = ok && mat(f, L->alpha, vh, D, b->mixed, D, n, b->al, vh) && mat(f, L->beta, vh, D, b->mixed, D, n, b->be, vh) &&
+  ok = ok &&
+       mat2_at(f, L->alpha, alpha_row0, vh, b->al, vh, L->beta, 0, vh, b->be, vh, D, b->mixed, D, n,
+               !side_gates && ready) &&
        q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, f->st);
   f->st = NULL;
   ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
-       q4x_mat2(f, L->qkv, ch, b->qkv, ch, L->gate, in, b->z, in, D, b->mixed, D, n, ready);
+       mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready);
   const uint32_t kh = (uint32_t)g->ssm_groups, dim = (uint32_t)g->ssm_state;
   Q4xConvRun cr[Q4X_MAX_RUNS];
   Q4xDeltaRun dr[Q4X_MAX_RUNS];

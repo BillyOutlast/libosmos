@@ -91,8 +91,10 @@ struct Q4xForward
   void **df_dev;       /* its tensors' bytes on the device (its file's table) */
   uint32_t df_ring;    /* a sequence's drafter rings' rows: the drafter's window and Q4X_SLOTS (max_ctx at most) */
   Q4xDfBuf d;
-  void **dev, **mtp_dev, **ov_dev; /* a tensor's bytes on the device, by its index in its file's table (the model's -
-                                      none where the overlay stands in for it -, the MTP head's, the overlay's) */
+  void **dev, **tab_dev, **mtp_dev, **ov_dev; /* a tensor's bytes on the device, by its index in its file's table (the
+                                                 model's - none where the overlay or external table stands in for it -,
+                                                 the external Engram table's, the MTP head's, the overlay's) */
+  float *ple_conv_f32; /* ple_conv1d.weight widened from F16/BF16 to F32 on device (NULL when stored as F32) */
   uint32_t max_ctx, max_tokens;
   Q4xRope rope; /* every rotation's: plain to the native context, YaRN past it (q4x_rope) */
   Q4xBuf b;
@@ -293,11 +295,15 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err);
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev);
 bool q4x_mtp_buffers(Q4xForward *f, char *err);
 bool q4x_ple_stream(Q4xForward *f, char *err);
+bool q4x_ple_conv(Q4xForward *f, char *err);
 bool q4x_df_buffers(Q4xForward *f, char *err);
 bool q4x_room_left(Q4xForward *f, const char *after, char *err);
 bool q4x_room_left_past(Q4xForward *f, uint64_t more, const char *after, char *err);
 bool q4x_seq_alloc(Q4xSeq *s, void *p, uint64_t bytes);
+bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t);
+bool q4x_skip_mtp(const GgufTensor *t);
 bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev, char *err);
+bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);

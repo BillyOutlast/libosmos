@@ -14,6 +14,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
+#include "osmos/model/qtype.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -35,9 +36,11 @@ void q4x_forward_destroy(Q4xForward *f)
   free(f->h_ex), free(f->h_by), free(f->h_row), free(f->h_run), free(f->h_est), free(f->h_gidx);
   free(f->h_hidx), free(f->h_cnt), free(f->h_ent), free(f->moe_build);
   q4x_free_table(f, f->w->model, f->dev);
+  if (f->w->table && f->tab_dev)
+    q4x_free_table(f, f->w->table, f->tab_dev);
   if (f->w->overlay)
     q4x_free_table(f, f->w->overlay, f->ov_dev);
-  if (f->mtp)
+  if (f->mtp && f->mtp_dev)
     q4x_free_table(f, f->mtp->model, f->mtp_dev);
   if (f->df)
     q4x_free_table(f, f->df->model, f->df_dev);
@@ -133,36 +136,49 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (!q4x_rope((uint32_t)w->geo.rope_dim, (uint32_t)w->geo.rope_dim / 2, w->geo.rope_base, w->geo.native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope))
     return osmos_fail(err, "no rotation for this context (q4x_rope: past 64 times the native)"), q4x_forward_destroy(f),
            NULL;
-  const GgufTensor *skip = f->stream_ngram ? w->ple_table : NULL;
-  /* the weights' bytes - every file's tensors (but an overlay's stand-ins' and a streamed table) - against the
-     memory left, before any is read: a forward that cannot fit takes nothing */
+  /* the weights' bytes - every file's tensors (but skipped/shadowed/membrane/unused inline MTP) - against the memory
+     left, before any is read: a forward that cannot fit takes nothing */
   f->exp_units = q4x_weights_experts(w, NULL, NULL, 0) > 0;
-  uint64_t weights = 0, experts_bytes = 0; /* (the experts the membrane's, sized after: by the budget, or by the room
-                                               the build leaves - not counted here, or a machine short of the whole
-                                               model is refused rather than streamed) */
-  for (int l = 0; f->exp_units && l < w->geo.n_layers; l++)
-    experts_bytes += w->layer[l].exp_gate->bytes + w->layer[l].exp_up->bytes + w->layer[l].exp_down->bytes;
+  uint64_t weights = 0;
   for (size_t i = 0; i < w->model->n_tensors; i++)
-    if (&w->model->tensors[i] != skip && !(w->overlay && gguf_tensor(w->overlay, w->model->tensors[i].name)))
+    if (!q4x_skip_model(f, &w->model->tensors[i]))
       weights += w->model->tensors[i].bytes;
-  const Gguf *more[] = {w->overlay, mtp ? mtp->model : NULL, f->df ? f->df->model : NULL};
-  for (size_t k = 0; k < sizeof more / sizeof *more; k++)
-    for (size_t i = 0; more[k] && i < more[k]->n_tensors; i++)
-      weights += more[k]->tensors[i].bytes;
+  if (w->table && !f->stream_ngram)
+    for (size_t i = 0; i < w->table->n_tensors; i++)
+      weights += w->table->tensors[i].bytes;
+  if (w->overlay)
+    for (size_t i = 0; i < w->overlay->n_tensors; i++)
+      if (!f->stream_ngram || &w->overlay->tensors[i] != w->ple_table)
+        weights += w->overlay->tensors[i].bytes;
+  if (mtp && mtp->model != w->model)
+    for (size_t i = 0; i < mtp->model->n_tensors; i++)
+      if (!q4x_skip_mtp(&mtp->model->tensors[i]))
+        weights += mtp->model->tensors[i].bytes;
+  if (f->df)
+    for (size_t i = 0; i < f->df->model->n_tensors; i++)
+      weights += f->df->model->tensors[i].bytes;
+  if (w->layer[w->geo.ple_layer].ple_conv->type != QTYPE_F32)
+    weights += gguf_values(w->layer[w->geo.ple_layer].ple_conv) * F;
   const uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
   const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, kv_tokens);
-  if (!q4x_room_left_past(f, (f->exp_units ? weights - experts_bytes : weights) + kv_est, "the forward", err))
+  if (!q4x_room_left_past(f, weights + kv_est, "the forward", err))
     return q4x_forward_destroy(f), NULL;
-  if (!q4x_upload(f->ledger, f, w->model, w->overlay, skip, &f->dev, err) ||
-      (w->overlay && !q4x_upload(f->ledger, NULL, w->overlay, NULL, NULL, &f->ov_dev, err)) || !q4x_buffers(f, err) ||
-      !q4x_kv_pool_make(f, kv_tokens, err) || (f->stream_ngram && !q4x_ple_stream(f, err)) ||
-      (mtp && (!q4x_upload(f->ledger, NULL, mtp->model, NULL, NULL, &f->mtp_dev, err) || !q4x_mtp_buffers(f, err))) ||
+  const GgufTensor *ov_skip = f->stream_ngram ? w->ple_table : NULL;
+  if (!q4x_upload(f->ledger, f, w->model, w->overlay, NULL, &f->dev, err) ||
+      (w->table && !f->stream_ngram && !q4x_upload(f->ledger, NULL, w->table, NULL, NULL, &f->tab_dev, err)) ||
+      (w->overlay && !q4x_upload(f->ledger, NULL, w->overlay, NULL, ov_skip, &f->ov_dev, err)) ||
+      !q4x_ple_conv(f, err) || !q4x_buffers(f, err) || !q4x_kv_pool_make(f, kv_tokens, err) ||
+      (f->stream_ngram && !q4x_ple_stream(f, err)) ||
+      (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
+               !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))))
     return q4x_forward_destroy(f), NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) - not the GPU's
      free memory before and after, which anything else moves */
-  f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) + gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
-                   (mtp ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
+  f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) +
+                   (w->table && f->tab_dev ? gpu_table_bytes(w->table, f->tab_dev, NULL) : 0) +
+                   gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
+                   (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) + f->bufs.bytes;
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!q4x_experts(f, budget, o->npu != NULL, err) ||

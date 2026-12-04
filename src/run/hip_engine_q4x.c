@@ -25,7 +25,7 @@ _Static_assert(Q4X_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within
 
 typedef struct Model
 {
-  Gguf *g, *ov; /* the model's files; an overlay's (an abliteration's), or NULL */
+  Gguf *g, *table, *ov; /* the model's files; an external Engram table (--engram), an overlay's, or NULL */
   Q4xWeights *w;
 } Model;
 
@@ -45,7 +45,7 @@ static void m_close(void *p)
   if (!m)
     return;
   q4x_weights_destroy(m->w);
-  gguf_destroy(m->g), gguf_destroy(m->ov);
+  gguf_destroy(m->g), gguf_destroy(m->table), gguf_destroy(m->ov);
   free(m);
 }
 
@@ -53,13 +53,17 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
 {
   if (files->lsa)
     return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
-  if (files->table)
-    return osmos_fail(err, "qwen4exp: no Engram table is read for this family"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
-  if (!(m->g = gguf_create(files->model, err)) || (files->overlay && !(m->ov = gguf_create(files->overlay, err))) ||
-      !(m->w = q4x_weights_create(m->g, m->ov, err)))
+  if (files->table && !(m->table = gguf_create(files->table, err)))
+    return m_close(m), NULL;
+  /* with an external Engram table (--engram), the quant's own table shard (-00002-of-00002) may be absent: fall back
+     to opening the first shard alone if sibling loading failed, and let q4x_weights_create_with verify every tensor */
+  if (!(m->g = gguf_create(files->model, err)) && (!m->table || !(m->g = gguf_header(files->model, err))))
+    return m_close(m), NULL;
+  if ((files->overlay && !(m->ov = gguf_create(files->overlay, err))) ||
+      !(m->w = q4x_weights_create_with(m->g, m->table, m->ov, err)))
     return m_close(m), NULL;
   const Q4xGeometry *geo = &m->w->geo;
   const GgufKv *ctx = gguf_kv(m->g, "qwen4exp.context_length");
@@ -91,11 +95,21 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   Eng *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
-  if (o->drafter && !(e->mg = gguf_create(o->drafter, err)))
-    return e_destroy(e), NULL;
-  const bool dflash = e->mg && gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2"); /* (else its MTP head) */
-  if (e->mg && (dflash ? !(e->df = q4x_dflash_create(e->mg, m->w, err)) : !(e->mtp = q4x_mtp_create(e->mg, m->w, err))))
-    return e_destroy(e), NULL;
+  const bool inline_mtp = o->drafter && m->w->geo.has_mtp &&
+                          (!strcmp(o->drafter, "inline") || !strcmp(o->drafter, m->g->paths[0]));
+  if (inline_mtp)
+  {
+    if (!(e->mtp = q4x_mtp_create(m->g, m->w, err)))
+      return e_destroy(e), NULL;
+  }
+  else
+  {
+    if (o->drafter && !(e->mg = gguf_create(o->drafter, err)))
+      return e_destroy(e), NULL;
+    const bool dflash = e->mg && gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2"); /* (else its MTP head) */
+    if (e->mg && (dflash ? !(e->df = q4x_dflash_create(e->mg, m->w, err)) : !(e->mtp = q4x_mtp_create(e->mg, m->w, err))))
+      return e_destroy(e), NULL;
+  }
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
   uint32_t kv_tokens = o->kv_tokens;
