@@ -1860,10 +1860,10 @@ class Lfm3Preserve(Lfm3Api):
     test_0_high_is_thinking_on = test_1_other_levels_refused = None
 
 
-MC5 = os.environ.get("OSMOS_TEST_MC5") or os.path.expanduser("~/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf")
+MC5 = os.environ.get("OSMOS_TEST_MC5") or os.path.expanduser("~/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf")
 
 
-@unittest.skipUnless(os.path.exists(MC5), "no MiniCPM5 Q4_K_M (the tokenizer's)")
+@unittest.skipUnless(os.path.exists(MC5), "no MiniCPM5 Q8_0 (the tokenizer's)")
 class Minicpm5Api(Served, unittest.TestCase):
     """0.23.0: MiniCPM5's dialect - its turn's end <|im_end|>; thinking on or off (rig's "high" / "none", any other
     level refused); its calls <function name=".."><param name="..">..</param></function> after the content, CDATA

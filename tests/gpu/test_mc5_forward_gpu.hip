@@ -2,7 +2,7 @@
 // in F32 on the GGUF's own values, K and V through Q8_0 as osmos's cache): its ids through one step - every layer's
 // output at the reference's kept rows, the last rows' logits (KL against the reference's, its top-1) - then the same
 // ids in uneven read steps (the last rows' logits the same bits), a decode's math within the bounds, two sequences in
-// one step each its own bits, a rollback and a state's save and load the same bits, a mark. OpenBMB's Q4_K_M
+// one step each its own bits, a rollback and a state's save and load the same bits, a mark. OpenBMB's Q8_0
 // (OSMOS_TEST_MC5) and ~/osmos-oracle/mc5_forward_2048_kvq8.bin (OSMOS_TEST_MC5_REF; else the 64-id one); skipped (77)
 // without.
 extern "C" {
@@ -14,7 +14,9 @@ extern "C" {
 
 #include "oracle_fixture.h"
 
-// the bounds, measured (2026-12-03, Q4_K_M, the reference's K and V Q8_0 as the cache's): a read 64 ids KL mean
+// the bounds, measured (2026-12-03, the shipped Q8_0 on its own values' reference, K and V Q8_0 as the cache's: 2,048
+// ids read 1.9e-3, max 0.018, top-1 63 of 64, a decode's 2.0e-3, max 0.017, 62 of 64, a layer's streams 0.0066 of the
+// largest; first on Q4_K_M, not shipped): a read 64 ids KL mean
 // 2.2e-3, max 0.019, top-1 63 of 64; 2,048 ids 4.1e-3, 0.030, 62 of 64 - a decode's 2.8e-3 / 4.3e-3, max 0.015 /
 // 0.049, 62 / 63 of 64; a layer's streams 0.031 / 0.019 of the largest at the last layer. what that spread is: each
 // layer run by the reference on osmos's own input (oracle/mc5_forward.py --check-layer, layers 0, 1, 2, 5, 13, 27) is
@@ -93,7 +95,7 @@ int main() {
   char model_path[512], ref_path[512], err[OSMOS_ERR] = "", gerr[OSMOS_ERR] = "";
   std::snprintf(model_path, sizeof model_path, "%s", getenv("OSMOS_TEST_MC5") ? getenv("OSMOS_TEST_MC5") : "");
   if (!model_path[0])
-    std::snprintf(model_path, sizeof model_path, "%s/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", home);
+    std::snprintf(model_path, sizeof model_path, "%s/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf", home);
   std::snprintf(ref_path, sizeof ref_path, "%s", getenv("OSMOS_TEST_MC5_REF") ? getenv("OSMOS_TEST_MC5_REF") : "");
   if (!ref_path[0]) {
     std::snprintf(ref_path, sizeof ref_path, "%s/osmos-oracle/mc5_forward_2048_kvq8.bin", home);

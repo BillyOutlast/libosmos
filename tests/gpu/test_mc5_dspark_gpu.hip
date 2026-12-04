@@ -3,7 +3,7 @@
 // states): the model's own answer (the fixture's ids) stepped to each of the reference's anchors, the drafter seeded
 // with the step's rows, a round drafted at the anchor - its picks against the reference's whole-vocabulary chain, its
 // confidences where the picks agree, and each round's drafts accepted by the text's next tokens against the
-// reference's. OpenBMB's Q4_K_M and DSpark GGUFs (OSMOS_TEST_MC5, OSMOS_TEST_MC5_DSPARK) and
+// reference's. OpenBMB's Q8_0 and DSpark GGUFs (OSMOS_TEST_MC5, OSMOS_TEST_MC5_DSPARK) and
 // ~/osmos-oracle/mc5_dspark_chat.bin (OSMOS_TEST_MC5_DSPARK_REF); skipped (77) without.
 extern "C" {
 #include "osmos/err.h"
@@ -15,7 +15,9 @@ extern "C" {
 
 #include "oracle_fixture.h"
 
-// the bounds, measured (2026-12-03, Q4_K_M, 114 rounds of the model's own answer; the drafter's own BF16, then its
+// the bounds, measured (2026-12-03, the shipped Q8_0: the picks the reference's 762 / 766 of 798, 3.97 a round
+// against the reference's 3.94, the confidences within 0.060; first on Q4_K_M, not shipped: 114 rounds of the model's
+// own answer; the drafter's own BF16, then its
 // Q8_0 copy - the engine's: 758 of 798, 3.96 a round, 0.042): the picks the reference's 752 of 798 (0.942) - the target's taps osmos's (its KL 4e-3 against the reference's) and a near-tie
 // moving a chain from there; accepted a round 3.94 against the reference's 3.85; the confidences within 0.040 where
 // the chains agree. the bounds with room; a wrong term far past them (DESIGN.md "0.23.0 step 3": the markov term
@@ -30,7 +32,7 @@ static std::string env_or(const char* var, const char* home, const char* rel) {
 
 int main() {
   const char* home = getenv("HOME") ? getenv("HOME") : "";
-  const std::string model = env_or("OSMOS_TEST_MC5", home, "/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf");
+  const std::string model = env_or("OSMOS_TEST_MC5", home, "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf");
   const std::string draft = env_or("OSMOS_TEST_MC5_DSPARK", home, "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf");
   const std::string ref = env_or("OSMOS_TEST_MC5_DSPARK_REF", home, "/osmos-oracle/mc5_dspark_chat.bin");
   char err[OSMOS_ERR] = "", gerr[OSMOS_ERR] = "";

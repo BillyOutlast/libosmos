@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.23.0]: MiniCPM5-15B-A2.5B, day one - OpenBMB's Q8_0 with its DSpark drafter, 512K native
+
+A new family: OpenBMB's MiniCPM5-15B-A2.5B (`minicpm5_moe`, Apache-2.0), public 2026-12-03, served from OpenBMB's own
+GGUFs with OpenBMB's DSpark drafter. 15B parameters, 2.5B active; 28 layers of gated attention (32 query heads, 2 key
+heads of 128) over a mixture of 160 experts (16 a token) and a shared one; 512K context, native.
+
+- **The pack:** `minicpm5` (rig `minicpm5`, alias `minicpm5-q8`): OpenBMB's Q8_0 (16.0 GB, ~14 GiB GPU) pinned,
+  drafted by OpenBMB's DSpark GGUF. 512K context by default (the model's native length: no YaRN), every expert in
+  memory; sampling the card's thinking settings (temperature 1.0, top_p 0.95).
+  `python3 tools/install/osmos_install.py minicpm5 --serve`.
+- **Why Q8_0 alone:** OpenBMB's Q4_K_M was measured and not shipped - 17-28% faster decode, but 8x the distance from
+  the release (KL 0.040 against 0.0047, top-1 90.7% against 96.9%) and slower prompts (Q8_0's dequant cheaper on the
+  matrix cores), for 7 GB this machine does not miss.
+- **Against the release** (its BF16, teacher-forced, every row's KL over the vocabulary): Wikipedia KL **0.0047**
+  (top-1 96.9%), held-out agentic sessions' assistant rows **0.0063** (96.7%) - osmos's own arithmetic (f16
+  activations, the Q8_0 cache) included. DESIGN.md "0.23.0 step 7".
+- **Speed (low-power):** TODO(Q8_0 depth table + README run: prefill / plain decode by depth, session bench, agent
+  bench, multi-stream, DSpark tok/s). MiniCPM5's attention is dense in every layer, so prefill falls with depth (the
+  other packs bound theirs: windows, indexers, linear layers); a sparse read for it is later work.
+- **DSpark** on the shared DFlash core: plain Qwen3 layers, a block of 7 drafted from the anchor, the Markov term over
+  the whole vocabulary and the confidence head on the GPU; its matrices held Q8_0 (acceptance the same, 7.0 ms a draft
+  against BF16's 11.1). 3.94 tokens accepted a round on the model's own text (OpenBMB's reference 3.85); drafted ==
+  plain, bit for bit.
+- **Shared changes (every family's ids hash the same unless named):**
+  - the prompt's attention: row reductions by DPP (`port.h`, not `ds_bpermute` - the same bits); for 16 query heads a
+    key head a transposed span kernel (S^T = K Q^T, O^T = V^T P^T), native exp2, 8,192-key spans, a page looked up
+    once a step: MiniCPM5's 64K prefill 354 -> 631 tok/s (Q4_K_M, where it was tuned; DESIGN.md "0.23.0 step 6").
+    LFM3's kernel the same bits.
+  - decode at depth on the matrix cores' chunk path for MiniCPM5 (64K 17 -> 31 tok/s).
+  - `q4x_qk` without q/k norms; `ops_rms_add_rms` without a post-norm; the tokenizer's `minicpm5` pre-split (digits
+    1-3, then cl100k a piece; tokens to 1,024 bytes); the installer's `drafter_kind: dflash` (one GGUF a drafter).
+- **API:** the `minicpm5_moe` dialect - ChatML with `<think>`, tool calls as `<function name=...><param name=...>`
+  (CDATA where needed), OpenBMB's template byte for byte.
+- **Tooling:** `oracle/mc5_forward.py` (transformers' own layers, one at a time; `--check-layer`, `--logp-out`),
+  `oracle/mc5_dspark.py`, `tools/bench/ekld` DUMP.
+
 ## [0.22.3]: `osmos-evo-hy4` - Hy4-flash closer to its release and faster plain, on AngelSlim's Q3_K
 
 A new pack, `osmos-evo-hy4`: AngelSlim's Q3_K of Tencent's Hy4-flash with osmos's delta in - the 0.7.6 / 0.8.0

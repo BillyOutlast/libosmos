@@ -3,7 +3,7 @@
    dense, 160 experts of 512, 16 a token, one shared, scale 3.66), each layer's kind its tensors, then the file edited
    in memory - a key out of range or another router, a tensor missing, of another shape or type, a tensor no role
    takes - each refused, its cause named. OSMOS_TEST_MC5: the GGUF, else
-   ~/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf. the tensors' data is never read: a sparse file of the header
+   ~/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf. the tensors' data is never read: a sparse file of the header
    alone is enough (`head -c 8000000 FILE > H; truncate -s SIZE H`). skipped without */
 #include <assert.h>
 #include <stdio.h>
@@ -17,7 +17,7 @@
 
 #define T_Q8_0 8
 #define T_BF16 30
-#define MODEL "%s/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+#define MODEL "%s/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf"
 #define ARCH "minicpm5_moe."
 
 static Gguf *model;

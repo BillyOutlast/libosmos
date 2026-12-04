@@ -72,8 +72,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
-                                           "inkling-2-mini-liberated-s", "minicpm5-q8_0",
-                                           "minicpm5-q4_k_m"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "inkling-2-mini-liberated-s", "minicpm5"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
         self.assertEqual((v["shards"], v["lsa"], v["npu"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa", "npu-lfm3"))
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
@@ -107,13 +106,12 @@ class Manifest(unittest.TestCase):
                    "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
                    "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
-                   "minicpm5-q8_0": (1.0, 0.95, None), "minicpm5-q4_k_m": (1.0, 0.95, None)}  # (0.23.0: its card's
-                   # thinking mode - the packs think by default)
+                   "minicpm5": (1.0, 0.95, None)}  # (0.23.0: its card's thinking mode - the pack thinks by default)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
         self.assertEqual(set(release), set(m["packs"]))  # (a new pack: its release's sampling named here)
-        for pid, quant in (("minicpm5-q8_0", "Q8_0"), ("minicpm5-q4_k_m", "Q4_K_M")):  # 0.23.0: OpenBMB's own GGUFs
+        for pid, quant in (("minicpm5", "Q8_0"),):  # 0.23.0: OpenBMB's own GGUF (Q8_0 alone: its Q4_K_M not shipped)
             c = m["packs"][pid]
             self.assertEqual({(m["files"][f]["repo"], m["files"][f]["path"]) for f in c["shards"]},
                              {("openbmb/MiniCPM5-15B-A2.5B-GGUF", f"MiniCPM5-15B-A2.5B-{quant}.gguf")}, pid)
@@ -207,7 +205,7 @@ class Manifest(unittest.TestCase):
         self.refused(lambda m: m["packs"][q].update(drafter_kind="eagle"), "drafter_kind")
         self.refused(lambda m: m["packs"][q]["drafter"].append(m["packs"][q]["drafter"][0]), "one")  # mtp: one file
         self.refused(lambda m: m["packs"]["hy4-flash"]["drafter"].append("hy4-q3k-1"), "one")  # dfly: one file
-        self.refused(lambda m: m["packs"]["minicpm5-q8_0"]["drafter"].append("minicpm5-q8_0"), "one")  # dflash: one
+        self.refused(lambda m: m["packs"]["minicpm5"]["drafter"].append("minicpm5-q8_0"), "one")  # dflash: one
         self.refused(lambda m: m["packs"][q].pop("rig"), "rig")              # every pack its rig row's settings
         self.refused(lambda m: m["packs"][q]["rig"].update(effort="max"), "effort")  # not among its efforts
         self.refused(lambda m: m["packs"][q]["rig"].update(reserve=0), "reserve")
@@ -1385,7 +1383,7 @@ class Rig(unittest.TestCase):
                        "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
-                       "minicpm5-q4_k_m": "minicpm5", "minicpm5-q8_0": "minicpm5-l"})  # (0.23.0: Q8_0 the larger)
+                       "minicpm5": "minicpm5"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

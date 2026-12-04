@@ -263,9 +263,9 @@ int main(void)
   }
   else
     printf("  Hy4 skipped: no Hy4-flash Q3_K first shard\n");
-  /* MiniCPM5 (pre minicpm5): OpenBMB's Q4_K_M GGUF against the release's tokenizer.json - <think> and </think> one
+  /* MiniCPM5 (pre minicpm5): OpenBMB's Q8_0 GGUF against the release's tokenizer.json - <think> and </think> one
      token each though not special, <|im_end|> the turn's end beside </s> */
-  t = of("minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf");
+  t = of("minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf");
   if (t)
   {
     const int32_t im_end = tokenizer_find(t, "<|im_end|>");
@@ -281,7 +281,7 @@ int main(void)
     printf("  MiniCPM5's: %d cases, every id its tokenizer.json's, every case's pieces its bytes\n", n);
   }
   else
-    printf("  MiniCPM5 skipped: no MiniCPM5 Q4_K_M file\n");
+    printf("  MiniCPM5 skipped: no MiniCPM5 Q8_0 file\n");
   printf("[test_tokenizer] ok\n");
   return 0;
 }

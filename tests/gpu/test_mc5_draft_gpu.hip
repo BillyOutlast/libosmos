@@ -2,7 +2,7 @@
 // refused; then a drafted decode the bits of the plain one - the server's rounds (drafts after y, [y, drafts] one
 // step, the agreeing prefix kept, the rest rolled back, the kept positions seeded) - at the engine's floors and at
 // none (every draft verified: the most rollbacks), on the model's own answer (oracle/mc5_dspark.py's fixture ids: a
-// prompt of real text, drafts that land). OpenBMB's Q4_K_M and DSpark (OSMOS_TEST_MC5, OSMOS_TEST_MC5_DSPARK) and
+// prompt of real text, drafts that land). OpenBMB's Q8_0 and DSpark (OSMOS_TEST_MC5, OSMOS_TEST_MC5_DSPARK) and
 // ~/osmos-oracle/mc5_dspark_chat.bin; skipped (77) without.
 #include <hip/hip_runtime.h>
 #include <unistd.h>
@@ -71,7 +71,7 @@ int main() {
   std::printf("[test_mc5_draft_gpu] start\n");
   const char* home = std::getenv("HOME") ? std::getenv("HOME") : "";
   const std::string model = std::getenv("OSMOS_TEST_MC5") ? std::getenv("OSMOS_TEST_MC5")
-                                                           : std::string(home) + "/Models/minicpm5/q4km/MiniCPM5-15B-A2.5B-Q4_K_M.gguf";
+                                                           : std::string(home) + "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf";
   const std::string draft = std::getenv("OSMOS_TEST_MC5_DSPARK")
                                 ? std::getenv("OSMOS_TEST_MC5_DSPARK")
                                 : std::string(home) + "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf";
