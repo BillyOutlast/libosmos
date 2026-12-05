@@ -96,21 +96,22 @@ static void test_mv_joint() {
   const uint32_t slice_rows[4] = {256, 64, 64, 16};
   const uint32_t total_rows = 256 + 64 + 64 + 16;
   const uint32_t types[] = {QTYPE_Q8_0, QTYPE_BF16, QTYPE_F32};
-  const uint32_t nts[] = {1, 2, 4, 5, 8, 17};
+  const uint32_t nts[] = {1, 2, 4, 5, 8, 12, 16, 17, 20, 24, 32, 37, 48, 56, 60};
+  constexpr uint32_t kMaxNt = 60;
 
   for (uint32_t type : types) {
     std::vector<uint8_t> w = make_weights(type, total_rows, cols);
     const QTypeInfo* qi = qtype_info(type);
     const size_t rb = (size_t) (cols / qi->values) * qi->bytes;
     uint8_t* dw = dev_up(w);
-    std::vector<float> x(17 * cols);
+    std::vector<float> x(kMaxNt * cols);
     for (auto& v : x) v = urnd(1.0f);
     float* dx = dev_up(x);
 
-    float *ref[4], *got[4];
+    float *ref[4], *got[4], *one = dev_zero<float>(total_rows);
     for (int k = 0; k < 4; k++) {
-      ref[k] = dev_zero<float>(17 * (slice_rows[k] + 8));
-      got[k] = dev_zero<float>(17 * (slice_rows[k] + 8));
+      ref[k] = dev_zero<float>(kMaxNt * (slice_rows[k] + 8));
+      got[k] = dev_zero<float>(kMaxNt * (slice_rows[k] + 8));
     }
 
     for (uint32_t nt : nts) {
@@ -131,6 +132,14 @@ static void test_mv_joint() {
         const auto b = dev_down(got[k], (size_t) nt * ys);
         CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0);
       }
+      // also verify last token matches n=1 bit-for-bit across wide tiles (3x12, 3x16)
+      if (nt > 8) {
+        CHECK(mv_strided(type, dw, slice_rows[0], cols, dx + (size_t) (nt - 1) * cols, cols, 1, one, slice_rows[0],
+                         nullptr));
+        const auto s1 = dev_down(one, slice_rows[0]);
+        const auto sn = dev_down(got[0] + (size_t) (nt - 1) * outs[0].ys, slice_rows[0]);
+        CHECK(std::memcmp(s1.data(), sn.data(), (size_t) slice_rows[0] * 4) == 0);
+      }
     }
     // refusals
     MvOut bad = {got[0], 0, 16};
@@ -141,9 +150,9 @@ static void test_mv_joint() {
     CHECK(!mv_joint(type, dw, cols, dx, cols, 4, &bad_ys, 1, nullptr));
 
     for (int k = 0; k < 4; k++) (void) hipFree(ref[k]), (void) hipFree(got[k]);
-    (void) hipFree(dw), (void) hipFree(dx);
+    (void) hipFree(one), (void) hipFree(dw), (void) hipFree(dx);
   }
-  std::printf("  mv_joint: Q8_0, BF16, F32 across NT={1,2,4,5,8,17} bit-exact + refusals ok\n");
+  std::printf("  mv_joint: Q8_0, BF16, F32 across NT={1..60} bit-exact (incl. 3x12/3x16 vs n=1) + refusals ok\n");
 }
 
 static void test_lfm3_shortconv_runs() {
@@ -2737,12 +2746,49 @@ static void test_drafter_runs() {
   std::printf("  drafter batched ops (ops_rms_ptrs, ops_add_strided, attn_mtp_many, ink2_mtp_*_many, hy4_dfly_*): 8 seqs bit-exact\n");
 }
 
+// the matvec's tails: a width not a whole number of steps (Q8_0's prefetched wide tile, its last chunks absent) and
+// matrices of 1..4 rows past 8 tokens (Q8_0/BF16's narrow kernel) - every token of an n-token call the bits of n = 1
+static void test_mv_tails() {
+  const uint32_t types[] = {QTYPE_Q8_0, QTYPE_BF16};
+  const uint32_t widths[] = {320, 352, 512};
+  const uint32_t row_counts[] = {1, 2, 3, 4, 16, 192};
+  const uint32_t nts[] = {9, 12, 13, 16, 17, 33, 64};
+  constexpr uint32_t kMaxNt = 64;
+  for (uint32_t ty : types)
+    for (uint32_t cols : widths)
+      for (uint32_t rows : row_counts) {
+        auto hw = make_weights(ty, rows, cols);
+        uint8_t* dw = dev_up(hw);
+        std::vector<float> hx((size_t) kMaxNt * cols);
+        for (auto& v : hx) v = urnd(1.0f);
+        float *dx = dev_up(hx), *dy1 = dev_zero<float>(rows), *dy = dev_zero<float>((size_t) kMaxNt * rows);
+        std::vector<float> want((size_t) kMaxNt * rows);
+        for (uint32_t t = 0; t < kMaxNt; t++) {
+          CHECK(mv_strided(ty, dw, rows, cols, dx + (size_t) t * cols, cols, 1, dy1, rows, nullptr));
+          const auto row = dev_down(dy1, rows);
+          std::memcpy(want.data() + (size_t) t * rows, row.data(), rows * 4);
+        }
+        for (uint32_t nt : nts) {
+          CHECK(hipMemset(dy, 0x5a, (size_t) nt * rows * 4) == hipSuccess);
+          CHECK(mv_strided(ty, dw, rows, cols, dx, cols, nt, dy, rows, nullptr));
+          const auto got = dev_down(dy, (size_t) nt * rows);
+          if (std::memcmp(want.data(), got.data(), got.size() * 4) != 0)
+            std::fprintf(stderr, "  %s %u x %u, %u tokens: not the bits of one token\n", qtype_info(ty)->name, rows,
+                         cols, nt);
+          CHECK(std::memcmp(want.data(), got.data(), got.size() * 4) == 0);
+        }
+        (void) hipFree(dw), (void) hipFree(dx), (void) hipFree(dy1), (void) hipFree(dy);
+      }
+  std::printf("  mv_strided tails (Q8_0/BF16, widths 320/352/512, 1..4/16/192 rows, n=9..64): each token n=1's bits\n");
+}
+
 int main() {
   std::printf("[test_multi_runs_gpu] start\n");
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_multi_runs_gpu] skipped: no GPU\n"), 77;
   test_mv_joint();
   test_mv_wide_multi();
+  test_mv_tails();
   test_lfm3_shortconv_runs();
   test_lfm3_kv_turn_paged();
   test_q4x_qk_and_kv_put_runs();

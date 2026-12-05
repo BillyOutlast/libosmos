@@ -100,6 +100,8 @@ uint64_t mc5_identity(const Mc5Forward *f);
    drafts the bits of drafting it alone */
 #define MC5_DRAFT_LANES 8
 bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                         char err[OSMOS_ERR]);
 int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min,
                      int32_t *drafts, float *conf, char err[OSMOS_ERR]);
 bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,

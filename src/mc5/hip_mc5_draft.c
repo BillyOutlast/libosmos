@@ -225,6 +225,78 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   return true;
 }
 
+bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                         char err[OSMOS_ERR])
+{
+  if (!f || !f->df || !s || !from || !to || !lanes || lanes > MC5_MAX_RUNS)
+    return osmos_fail(err, "no forward with a drafter, no sequences or bounds, or past MC5_MAX_RUNS");
+  uint64_t total = 0;
+  bool any_large = false;
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    if (!s[i] || s[i]->f != f)
+      return osmos_fail(err, "no sequence, or a sequence of another forward");
+    if (s[i]->broken)
+      return osmos_fail(err, "a sequence after a failed step: load it, or make another");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "a sequence twice");
+    if (s[i]->step_n && s[i]->step_id != f->steps)
+      return osmos_fail(err, "the drafter's taps another step's: seed right after the sequence's step");
+    if (from[i] >= to[i] || !s[i]->step_n || from[i] < s[i]->step_pos0 ||
+        to[i] > s[i]->step_pos0 + (int32_t)s[i]->step_n || to[i] > s[i]->pos)
+      return osmos_fail(err, "positions not of the sequence's last step, or past its position");
+    const uint32_t ni = (uint32_t)(to[i] - from[i]);
+    if (ni > MV_MAX_TOKENS)
+      any_large = true;
+    total += ni;
+  }
+  const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd;
+  if (lanes == 1 || any_large || total > f->d.seed_cap || total * (uint64_t)T > f->d.mlog_floats)
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+      if (!mc5_dspark_seed(f, s[i], from[i], to[i], err))
+        return false;
+    return true;
+  }
+  if (!overflow_settle(&f->df_ovf, err))
+    return false;
+  DfRings r[MC5_MAX_RUNS];
+  uint32_t ns[MC5_MAX_RUNS];
+  const float *src0 = f->taps + (uint64_t)(s[0]->step_t0 + (uint32_t)(from[0] - s[0]->step_pos0)) * T;
+  bool contig = true;
+  for (uint32_t i = 0, off = 0; i < lanes; i++)
+  {
+    r[i] = rings(f, s[i]);
+    ns[i] = (uint32_t)(to[i] - from[i]);
+    const float *srci = f->taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(from[i] - s[i]->step_pos0)) * T;
+    if (srci != src0 + (uint64_t)off * T)
+      contig = false;
+    off += ns[i];
+  }
+  const float *taps = src0;
+  if (!contig)
+  {
+    for (uint32_t i = 0, off = 0; i < lanes; off += ns[i], i++)
+    {
+      const float *srci = f->taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(from[i] - s[i]->step_pos0)) * T;
+      if (hipMemcpyAsync(f->d.mlog + (uint64_t)off * T, srci, (uint64_t)ns[i] * T * F, hipMemcpyDeviceToDevice,
+                         (hipStream_t)f->st) != hipSuccess)
+        return osmos_fail(err, "a GPU call failed (the drafter's taps)");
+    }
+    taps = f->d.mlog;
+  }
+  /* every lane has <= MV_MAX_TOKENS rows: keep matvec math (ctx.mm = false) so rings are 0-ULP identical to
+     mc5_dspark_seed per lane, reading fc and layer k/v weights once across all lanes */
+  Mc5DfCtx ctx = {f, false, false};
+  const DfHost h = host(&ctx);
+  if (!df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns))
+    return osmos_fail(err, "a GPU call failed (the drafter's context)");
+  for (uint32_t i = 0; i < lanes; i++)
+    df_cursor_advance(&s[i]->df_lo, &s[i]->df_pos, from[i], to[i]);
+  return true;
+}
+
 /* a sequence's draft checked: its drafts' count (0: none to make) and its context's start, or -1 with why */
 static int draft_plan(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, int32_t *ctx_from, char err[OSMOS_ERR])
 {

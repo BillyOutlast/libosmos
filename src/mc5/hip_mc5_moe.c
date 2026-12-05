@@ -84,7 +84,9 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t D = (uint32_t)g->n_embd, ffe = (uint32_t)g->ff_exp;
-  const uint32_t chunk = q8_decode_chunk(n);
+  const bool use_q8 = f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) &&
+                      q8_takes(L->exp_down->type);
+  const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
   const void **wg = (const void **)f->wptr, **wu = wg + nk, **wd = wg + 2 * nk;
   int32_t *gidx = f->gidx, *cnt = f->cnt, *xrow = f->xrow; /* the tables (the membrane's: carved, the staging's) */
   float *wsel = f->wsel;
@@ -127,11 +129,12 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
     if (hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)f->st) != hipSuccess)
       return false;
   }
-  if (f->q8 && q8_enabled() && q8_takes(L->exp_gate->type) && q8_takes(L->exp_up->type) && q8_takes(L->exp_down->type))
+  if (use_q8)
   {
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = wg, .wu = wu, .wd = wd, .cnt = cnt, .xrow = xrow, .xin = gidx, .n = ne,
-                         .max_cnt = chunk, .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt, .d = D,
+                         .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
+                         .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt, .d = D,
                          .ff = ffe, .x = f->xn, .x_rows = n, .xq = f->xq, .xqd = f->xqd, .scale = wsel,
                          .lim = INFINITY, .ga = f->eg_g, .up = f->eg_u, .h = f->eg_h, .h_rows = nk, .hq = f->hq,
                          .hqd = f->hqd, .y = f->eg_y};
@@ -241,6 +244,26 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read)
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ready = read && n <= MM_MAX_TOKENS;
   const bool sw_x16 = read && n <= MM_MAX_TOKENS && mm_known(L->sh_down->type) && mm_fits(L->sh_down->type, D, sh);
+  /* on decode (no probe/part-profiling): run the shared expert on s2 beside the router and routed experts - same
+     kernels, same read-only xn, disjoint buffers (ga/up/act/sh), so 0-ULP identical bits */
+  const bool side = !read && !f->probe && f->pf.on < 2;
+  if (side)
+  {
+    const bool ok =
+        hipEventRecord(f->e_sh_in, (hipStream_t)f->st) == hipSuccess &&
+        hipStreamWaitEvent((hipStream_t)f->s2, f->e_sh_in, 0) == hipSuccess &&
+        mc5_joint_on(&f->j_ffn[l], D, f->xn, n, (float *const[]){f->ga, f->up}, f->s2) &&
+        ops_swiglu(f->ga, f->up, sh, INFINITY, NULL, n, f->act, f->s2) &&
+        mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act, sh, n, f->sh, D, f->s2) &&
+        hipEventRecord(f->e_sh_out, (hipStream_t)f->s2) == hipSuccess &&
+        mc5_mat(f, L->router, E, D, f->xn, n, f->logit_r, false) &&
+        ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
+                          f->wtok, f->st) &&
+        decode_experts(f, l, n, &sidx) &&
+        hipStreamWaitEvent((hipStream_t)f->st, f->e_sh_out, 0) == hipSuccess &&
+        ops_gather_sum_add(f->y, f->eg_y, sidx, K, n, D, f->sh, f->st);
+    return ok;
+  }
   /* the router F32 on the matvec in both maths (its sigmoid's picks: f16's rounding would move near-ties) */
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mc5_mat(f, L->router, E, D, f->xn, n, f->logit_r, false) &&

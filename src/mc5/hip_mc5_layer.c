@@ -132,7 +132,7 @@ bool mc5_joints_make(Mc5Forward *f)
   return true;
 }
 
-bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts)
+bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st)
 {
   bool ok = true;
   for (uint32_t r = 0; ok && r < j->n_runs; r++)
@@ -141,10 +141,15 @@ bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, 
     for (uint32_t k = 0; k < j->run[r].n_mem; k++)
       out[k] = (MvOut){dsts[j->run[r].mem[k]], j->run[r].rows[k], j->run[r].rows[k]};
     ok = j->run[r].n_mem == 1 ? mv_strided(j->run[r].type, j->run[r].w, out[0].rows, cols, x, cols, n, out[0].y,
-                                           out[0].rows, f->st)
-                              : mv_joint(j->run[r].type, j->run[r].w, cols, x, cols, n, out, j->run[r].n_mem, f->st);
+                                           out[0].rows, st)
+                              : mv_joint(j->run[r].type, j->run[r].w, cols, x, cols, n, out, j->run[r].n_mem, st);
   }
   return ok;
+}
+
+bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts)
+{
+  return mc5_joint_on(j, cols, x, n, dsts, f->st);
 }
 
 /* every run's q and k roped (no norms) and its K and V rows into its pages, then the attention over each run's

@@ -221,4 +221,5 @@ const OsmosFamily osmos_lfm3 = {
     NULL, NULL,
     e_kv_full,
     s_pages,
+    NULL,
 };

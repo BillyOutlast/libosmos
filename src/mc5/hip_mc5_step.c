@@ -133,6 +133,7 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
   {
     if (!drained)
       (void)gpu_stream_drain((void *)f->st);
+    (void)gpu_stream_drain((void *)f->s2);
     for (uint32_t r = 0; r < runs; r++)
       kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos), run[r].s->broken = true;
     char rerr[OSMOS_ERR] = "";

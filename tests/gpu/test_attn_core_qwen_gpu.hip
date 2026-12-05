@@ -322,11 +322,141 @@ static void paged() {
   }
 }
 
+// Qwen4 G=8 (16 Q heads, 2 KV heads, HD=256): dense fa_whole_kernel, sparse fa_kernel, mixed dense+sparse run_many,
+// and windowed ring cache — every path 0-ULP bit-exact vs 1-token decode & contiguous
+static void qwen4_g8() {
+  constexpr uint32_t H4 = 16, KV4 = 2;
+  const uint64_t row = q4x_kv_row_bytes(KV4 * D);
+  auto make4 = [&](uint32_t T, uint32_t K, uint32_t stride, bool all) {
+    Seq s{T, K, stride, all};
+    s.q = rnd((size_t) T * H4 * D, 0.3f), s.gate = rnd((size_t) T * H4 * D, 1.0f);
+    const std::vector<float> k = rnd((size_t) K * KV4 * D, 1.0f), v = rnd((size_t) K * KV4 * D, 1.0f);
+    float *dk = up(k), *dv = up(v);
+    s.dkc = dev<uint8_t>(K * row), s.dvc = dev<uint8_t>(K * row);
+    HIP_OK(q4x_kv_put(dk, dv, K, KV4 * D, s.dkc, s.dvc, nullptr) ? hipSuccess : hipErrorUnknown);
+    (void) hipFree(dk), (void) hipFree(dv);
+    s.sel.assign((size_t) T * stride, 0), s.npick.assign(T, 0);
+    for (uint32_t t = 0; t < T; t++) {
+      const uint32_t p = K - T + t, nb = (p + 1) / kRatio;
+      if (all || nb <= stride) {
+        s.npick[t] = (int32_t) nb;
+        continue;
+      }
+      for (uint32_t b = 0; b < stride; b++) s.sel[(size_t) t * stride + b] = (int32_t) ((b * nb) / stride);
+      s.npick[t] = (int32_t) stride;
+    }
+    s.dq = up(s.q), s.dg = up(s.gate);
+    s.dsel = dev<int32_t>(s.sel.size()), s.dnpick = dev<int32_t>(T);
+    HIP_OK(hipMemcpy(s.dsel, s.sel.data(), s.sel.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(s.dnpick, s.npick.data(), T * 4, hipMemcpyHostToDevice));
+    return s;
+  };
+  auto run4 = [&](const AttnCore* ac, const Seq& s, uint32_t t0, uint32_t n, const void* kc, const void* vc,
+                  const int32_t* bt, bool picks) {
+    float* out = dev<float>((size_t) n * H4 * D);
+    AttnStep st{};
+    st.q = s.dq + (size_t) t0 * H4 * D, st.n_tok = n, st.pos0 = s.K - s.T + t0;
+    st.keys.k = kc, st.keys.v = vc, st.keys.n_keys = s.K - s.T + t0 + n, st.keys.block_table = bt;
+    if (picks) st.keys.sel = s.dsel + (size_t) t0 * s.stride, st.keys.npick = s.dnpick + t0, st.keys.stride = s.stride;
+    st.gate = s.dg + (size_t) t0 * H4 * D, st.out = out;
+    const bool ok = attn_core_run(ac, &st, nullptr);
+    std::vector<uint8_t> got = ok ? down(out, (size_t) n * H4 * D * 4) : std::vector<uint8_t>();
+    (void) hipFree(out);
+    return got;
+  };
+
+  // 1) Dense prefix (fa_whole_kernel<256>) & sparse picks (fa_kernel<256>) paged vs 1-token contiguous
+  for (bool dense : {true, false}) {
+    const uint32_t T = dense ? 300u : 64u, K = dense ? 300u : 2200u, stride = 512u;
+    Seq s = make4(T, K, stride, dense);
+    PagedCopy pk = make_paged(s.dkc, 0, K, row, 512, dense ? 71 : 83);
+    PagedCopy pv = make_paged(s.dvc, 0, K, row, 512, dense ? 71 : 83);
+    AttnCoreDesc dc = qwen_desc(T, K), dp = dc;
+    dc.heads = dp.heads = H4, dc.kv_heads = dp.kv_heads = KV4, dp.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&dc);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore *ac = attn_core_create(&dc, scratch, sb, err), *ap = attn_core_create(&dp, scratch, sb, err);
+    const std::vector<uint8_t> bat_c = run4(ac, s, 0, T, s.dkc, s.dvc, nullptr, !dense);
+    const std::vector<uint8_t> bat_p = run4(ap, s, 0, T, pk.pool, pv.pool, pk.d_pages, !dense);
+    check(!bat_c.empty() && same(bat_c, bat_p), dense ? "qwen4 G=8 dense paged == contiguous" : "qwen4 G=8 sparse paged == contiguous");
+    bool tok_ok = !bat_c.empty();
+    for (uint32_t t : {0u, T / 2, T - 1}) {
+      const std::vector<uint8_t> one = run4(ac, s, t, 1, s.dkc, s.dvc, nullptr, !dense);
+      const std::vector<uint8_t> slice(bat_c.begin() + (size_t) t * H4 * D * 4,
+                                       bat_c.begin() + (size_t) (t + 1) * H4 * D * 4);
+      tok_ok = tok_ok && same(one, slice);
+    }
+    check(tok_ok, dense ? "qwen4 G=8 dense batch == 1-token decode" : "qwen4 G=8 sparse batch == 1-token decode");
+    if (dense) {
+      const std::vector<uint8_t> bat_pk = run4(ap, s, 0, T, pk.pool, pv.pool, pk.d_pages, true);
+      check(same(bat_p, bat_pk), "qwen4 G=8 dense no-picks == all-picked paged");
+    }
+    attn_core_destroy(ac), attn_core_destroy(ap), (void) hipFree(scratch);
+    free_paged(pk), free_paged(pv), free_seq(s);
+  }
+
+  // 2) Mixed dense (sel=NULL) + sparse (sel!=NULL) in one attn_core_run_many call (paged)
+  {
+    Seq a = make4(3, 400, 512, true), b = make4(4, 2200, 512, false);
+    PagedCopy pka = make_paged(a.dkc, 0, a.K, row, 512, 91), pva = make_paged(a.dvc, 0, a.K, row, 512, 91);
+    PagedCopy pkb = make_paged(b.dkc, 0, b.K, row, 512, 97), pvb = make_paged(b.dvc, 0, b.K, row, 512, 97);
+    AttnCoreDesc d = qwen_desc(16, 4096);
+    d.heads = H4, d.kv_heads = KV4, d.page_size = 512;
+    const uint64_t sb = attn_core_scratch(&d);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+    const std::vector<uint8_t> ref_a = run4(ac, a, 0, a.T, pka.pool, pva.pool, pka.d_pages, false);
+    const std::vector<uint8_t> ref_b = run4(ac, b, 0, b.T, pkb.pool, pvb.pool, pkb.d_pages, true);
+    float *oa = dev<float>((size_t) a.T * H4 * D), *ob = dev<float>((size_t) b.T * H4 * D);
+    AttnStep steps[2] = {};
+    steps[0].q = a.dq, steps[0].n_tok = a.T, steps[0].pos0 = a.K - a.T, steps[0].gate = a.dg, steps[0].out = oa;
+    steps[0].keys.k = pka.pool, steps[0].keys.v = pva.pool, steps[0].keys.n_keys = a.K, steps[0].keys.block_table = pka.d_pages;
+    steps[1].q = b.dq, steps[1].n_tok = b.T, steps[1].pos0 = b.K - b.T, steps[1].gate = b.dg, steps[1].out = ob;
+    steps[1].keys.k = pkb.pool, steps[1].keys.v = pvb.pool, steps[1].keys.n_keys = b.K, steps[1].keys.block_table = pkb.d_pages;
+    steps[1].keys.sel = b.dsel, steps[1].keys.npick = b.dnpick, steps[1].keys.stride = b.stride;
+    const bool ok = ac && attn_core_run_many(ac, steps, 2, nullptr);
+    check(ok && same(ref_a, down(oa, (size_t) a.T * H4 * D * 4)), "qwen4 G=8 mixed run_many dense seq == single");
+    check(ok && same(ref_b, down(ob, (size_t) b.T * H4 * D * 4)), "qwen4 G=8 mixed run_many sparse seq == single");
+    attn_core_destroy(ac), (void) hipFree(oa), (void) hipFree(ob), (void) hipFree(scratch);
+    free_paged(pka), free_paged(pva), free_paged(pkb), free_paged(pvb), free_seq(a), free_seq(b);
+  }
+
+  // 3) Sliding-window ring cache (keys.slots != 0, keys.lo != 0)
+  {
+    constexpr uint32_t T = 40, K = 320, W = 192, S = 256;
+    Seq s = make4(T, K, 1, true);
+    void *rk = dev<uint8_t>(S * row), *rv = dev<uint8_t>(S * row);
+    for (uint32_t p = K - S; p < K; p++) {
+      HIP_OK(hipMemcpy((uint8_t*) rk + (size_t) (p % S) * row, (const uint8_t*) s.dkc + (size_t) p * row, row, hipMemcpyDeviceToDevice));
+      HIP_OK(hipMemcpy((uint8_t*) rv + (size_t) (p % S) * row, (const uint8_t*) s.dvc + (size_t) p * row, row, hipMemcpyDeviceToDevice));
+    }
+    AttnCoreDesc d = qwen_desc(T, K);
+    d.heads = H4, d.kv_heads = KV4, d.ratio = 0, d.window = W, d.slots = S;
+    const uint64_t sb = attn_core_scratch(&d);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore* ac = attn_core_create(&d, scratch, sb, err);
+    const std::vector<uint8_t> bat = run4(ac, s, 0, T, rk, rv, nullptr, false);
+    bool tok_ok = !bat.empty();
+    for (uint32_t t : {0u, 17u, T - 1}) {
+      const std::vector<uint8_t> one = run4(ac, s, t, 1, rk, rv, nullptr, false);
+      const std::vector<uint8_t> slice(bat.begin() + (size_t) t * H4 * D * 4,
+                                       bat.begin() + (size_t) (t + 1) * H4 * D * 4);
+      tok_ok = tok_ok && same(one, slice);
+    }
+    check(tok_ok, "qwen4 G=8 windowed ring batch == 1-token decode");
+    attn_core_destroy(ac), (void) hipFree(rk), (void) hipFree(rv), (void) hipFree(scratch), free_seq(s);
+  }
+}
+
 int main() {
   accuracy();
   own_bits();
   refusals();
   paged();
+  qwen4_g8();
   std::printf("attn_core qwen: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

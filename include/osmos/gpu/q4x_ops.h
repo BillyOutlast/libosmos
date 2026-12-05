@@ -32,6 +32,9 @@ bool q4x_hc_gated_mean(const float *xn, const float *gate, uint32_t n_tok, uint3
 bool q4x_hc_norm_inject(float *h, const float *out, const float *inject, uint32_t n_tok, uint32_t hc, uint32_t dim,
                         float inject_scale, const float *w, float eps, float *xn, const Q4xX16 *side, const float *winj,
                         float *inj, bool combine, void *stream);
+bool q4x_hc_norm_inject_t(float *h, const float *out, const float *inject, uint32_t n_tok, uint32_t hc, uint32_t dim,
+                          float inject_scale, const float *w, float eps, float *xn, const Q4xX16 *side,
+                          uint32_t winj_type, const void *winj, float *inj, bool combine, void *stream);
 bool q4x_hc_combine_norm(float *h, const float *out, const float *inject, uint32_t n_tok, uint32_t hc, uint32_t dim,
                          float inject_scale, const float *w, float eps, float *xn, const Q4xX16 *side, void *stream);
 bool q4x_hc_combine(float *h, const float *out, const float *inject, uint32_t n_tok, uint32_t hc, uint32_t dim,
@@ -252,6 +255,21 @@ bool q4x_df_rope_from(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride,
 bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, const float *base, const float *dyn,
                  uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);
+#define Q4X_DF_RING_RUNS 16 /* max lanes per q4x_df_ring_runs launch (chunked past it) */
+typedef struct Q4xDfRingRun
+{
+  float *rk, *rv;
+  uint32_t ring_rows, t0, n;
+  int32_t pos0;
+} Q4xDfRingRun;
+bool q4x_df_ring_runs(const Q4xDfRingRun *runs, uint32_t n_runs, const float *k, const float *v, uint32_t row,
+                      void *stream);
+#define Q4X_DF_MARKOV_MAX_COLS 128
+#define Q4X_DF_MARKOV_MAX_TOK 8
+uint64_t q4x_df_markov_scratch(uint32_t n_tok);
+bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);
+bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const float *logits, uint32_t logits_stride,
+                        uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
 bool q4x_df_topk(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx, void *stream);
 bool q4x_df_select(const float *val, const int32_t *idx, uint32_t rows, uint32_t k, const float *hp, uint32_t rank,
                    const void *pred, const void *succ, uint32_t vocab, int32_t anchor, float post_softcap,
@@ -289,9 +307,16 @@ q4x_df_conv
   each base's term then dyn's (z += base x; z += dyn x: its reference's order). base [2][dim]; dyn a token's 2 groups
   of dim / group weights (prepare's or finish's half of its kernel projection: dyn points at it).
 
-q4x_df_ring
+q4x_df_ring, q4x_df_ring_runs
   n rows of x (row floats each) into a sequence's ring of ring_rows: x's row t at ring row (pos0 + t) % ring_rows;
-  more rows than the ring: only the newest ring_rows written (each slot once).
+  more rows than the ring: only the newest ring_rows written (each slot once). q4x_df_ring_runs writes both k and v
+  rings for n_runs sequences in one launch (chunked by Q4X_DF_RING_RUNS).
+
+q4x_df_markov_pick
+  fused DSpark Markov step for n_tok (1 .. Q4X_DF_MARKOV_MAX_TOK) lanes: out[t] = argmax_r (logits[t * logits_stride + r]
+  + dot(w[r], x[t])) for Q8_0 or BF16 w (rows x cols, cols % 32 == 0, cols <= Q4X_DF_MARKOV_MAX_COLS), matching
+  mv_strided + ops_add_strided + ops_argmax bit for bit (lowest index on ties, -1 on any NaN) without writing mlog or
+  logits. scratch needs at least q4x_df_markov_scratch(n_tok) bytes.
 
 q4x_df_attn
   moved into the attention core (osmos/gpu/attn_core.h's ATTN_BLOCK_DRAFT: kernels/attn_core_draft.h, its bits) - a
@@ -317,11 +342,12 @@ q4x_hc_combine
   h[t][s][d] += 2 sigmoid(inject[t hc + s] inject_scale) out[t][d]: the block's output into every stream, each by its
   own weight (2 sigmoid: 1 at an inject of 0, a plain residual add).
 
-q4x_hc_norm_inject
-  q4x_hc_combine_norm (combine) or q4x_hc_norm, then the mixer's inject - mv_strided of the F32 winj (hc rows, hc dim
-  columns) over the xn it writes, into inj (n_tok x hc; inject, the step before's, read first) - one launch, a block a
-  token: the same bits as the two calls (mv's lane order and tree), xn not read back. hc at most 8, dim a multiple of 8
-  (its values in LDS, at most 12,288). false - nothing launched - past those.
+q4x_hc_norm_inject, q4x_hc_norm_inject_t
+  q4x_hc_combine_norm (combine) or q4x_hc_norm, then the mixer's inject - mv_strided of winj (hc rows, hc dim columns;
+  F32 for q4x_hc_norm_inject, F32 or Q8_0 for q4x_hc_norm_inject_t) over the xn it writes, into inj (n_tok x hc;
+  inject, the step before's, read first) - one launch, a block a token: the same bits as the two calls (mv's lane order
+  and tree), xn not read back. hc at most 8, dim a multiple of 8 (and of 32 for Q8_0; its values in LDS, at most
+  12,288). false - nothing launched - past those or for another winj_type.
 
 q4x_hc_combine_norm
   q4x_hc_combine, then q4x_hc_norm of the h it leaves, one launch: the same bits as the two (a value its combine's,

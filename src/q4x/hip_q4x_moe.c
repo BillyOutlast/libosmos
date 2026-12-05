@@ -110,7 +110,7 @@ static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
 }
 
-/* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - MV_MAX_TOKENS
+/* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - Q8_MAX_TOKENS
    at most): host_route's runs' parts sorted descending by count, staged compact via MoeStage in one async pinned copy */
 static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts *q8n, const int32_t **sidx_out)
 {
@@ -167,15 +167,19 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const GgufTensor *t[Q4X_GROUP_TENSORS] = {L->exp_gate, L->exp_up, L->exp_down};
   Q4xExpertTiles et = {.cnt = b->cnt, .gidx = b->gidx, .hidx = b->hidx, .xg = b->xg, .yg = b->yg, .xd = b->xd,
                        .yd = b->yd, .where = b->where, .off = b->eoff};
-  /* a layer of the model's with its experts on the membrane: their addresses the table's (the MTP head's layer, or a
-     forward without one: its tensors' own) */
+  /* a layer of the model's with its experts on the membrane, or the MTP head's uploaded experts: their addresses the
+     table's (enabling route_tok + q8_experts on decode and draft steps) */
   const bool model_layer = L >= f->w->layer && L < f->w->layer + g->n_layers;
-  const bool tab = f->exp_tab && model_layer, streamed = f->mem && !f->exp_tab && model_layer;
+  const bool mtp_layer = f->mtp && L == &f->mtp->layer;
+  const bool tab = (f->exp_tab && model_layer) || (f->mtp_exp_tab && mtp_layer);
+  const bool streamed = f->mem && !f->exp_tab && model_layer;
   for (int i = 0; i < Q4X_GROUP_TENSORS; i++)
   {
     et.ptr[i] = b->ptr + (uint64_t)i * bd.entries;
-    if (tab)
+    if (f->exp_tab && model_layer)
       et.tab[i] = (const void *const *)f->exp_tab + ((uint64_t)(L - f->w->layer) * Q4X_GROUP_TENSORS + (uint64_t)i) * E;
+    else if (f->mtp_exp_tab && mtp_layer)
+      et.tab[i] = f->mtp_exp_tab + (uint64_t)i * E;
     else if (!streamed)
       et.base[i] = q4x_dev(f, t[i]), et.bytes[i] = t[i]->bytes / E;
   }
@@ -192,9 +196,10 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     Q8Experts q8n = {.gate_type = TY(t[0]), .up_type = TY(t[1]), .down_type = TY(t[2]), .wg = b->q_wptr,
                      .wu = b->q_wptr + e, .wd = b->q_wptr + 2 * (uint64_t)e, .cnt = b->q_cnt, .xrow = b->q_xrow,
-                     .xin = b->q_gidx, .n = e, .max_cnt = chunk, .by_count = true, .d = D, .ff = ff, .x = b->mixed,
-                     .x_rows = n, .xq = b->q_x, .xqd = b->q_xd, .lim = INFINITY, .ga = b->ga, .up = b->up,
-                     .h = b->ga, .h_rows = e, .hq = b->q_h, .hqd = b->q_hd, .y = b->y};
+                     .xin = b->q_gidx, .n = e, .max_cnt = chunk,
+                     .max_entries = tab ? route_tok_max_entries(e, E, chunk) : 0, .by_count = true, .d = D, .ff = ff,
+                     .x = b->mixed, .x_rows = n, .xq = b->q_x, .xqd = b->q_xd, .lim = INFINITY, .ga = b->ga,
+                     .up = b->up, .h = b->ga, .h_rows = e, .hq = b->q_h, .hqd = b->q_hd, .y = b->y};
     const int32_t *sidx = b->q_sidx;
     const bool tables = tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
                                         b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)

@@ -167,6 +167,24 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return !((const Eng *)p)->df || mc5_dspark_seed(fwd(p), s, from, to, err); /* no drafter: nothing to seed */
 }
 
+static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
+                       char err[OSMOS_ERR])
+{
+  Eng *e = p;
+  if (!e->df)
+    return true;
+  Mc5Seq *s[MC5_MAX_RUNS];
+  for (uint32_t at = 0; at < n; at += MC5_MAX_RUNS)
+  {
+    const uint32_t k = n - at < MC5_MAX_RUNS ? n - at : MC5_MAX_RUNS;
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    if (!mc5_dspark_seed_all(e->f, s, from + at, to + at, k, err))
+      return false;
+  }
+  return true;
+}
+
 /* the round's sequences in passes of MC5_DRAFT_LANES (mc5_dspark_draft_all: the lanes' blocks one drafter pass, each
    lane's drafts the bits of drafting it alone) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
@@ -204,4 +222,5 @@ const OsmosFamily osmos_mc5 = {
     true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,
+    s_seed_all,
 };

@@ -75,32 +75,27 @@ __device__ inline Keys keys_of(const Q4xPick& pk, uint32_t t, uint32_t top, uint
 constexpr int kLoad = 8;  // an item's values: a load within one Q8_0 block
 static_assert(Q4X_KV_BLOCK % kLoad == 0, "a load within one block");
 
-// a thread's share of a block of kTile keys' K and V, raw: each item kLoad int8s and their block's scale - loaded a
-// block ahead (the next block's while this one's WMMAs run); a value its scale times its int8, the product exact in
-// F32, then rounded to f16
+// a thread's share of a block of kTile keys' K or V, raw: each item kLoad int8s and their block's scale; a value its
+// scale times its int8, the product exact in F32, then rounded to f16
 template <int HD> constexpr int kItems = kTile * HD / kLoad / (kWaves * 32);
 static_assert(kItems<Q4X_HEAD_DIM> * kWaves * 32 * kLoad == kTile * Q4X_HEAD_DIM &&
                   kItems<Q4X_QK_HEAD_NARROW> * kWaves * 32 * kLoad == kTile * Q4X_QK_HEAD_NARROW,
               "a block's values the threads' whole items");
-template <int HD>
-struct Raw {
-  uint64_t kq[kItems<HD>], vq[kItems<HD>];
-  _Float16 ksc[kItems<HD>], vsc[kItems<HD>];
-};
 
 // an item's key and first dim: K's lanes along a key's dims (its LDS rows written whole), V's along the keys (V^T's
 // columns: a wave's stores across the banks - along the dims they would be 16-way on one bank pair)
-template <int HD>
+template <int HD, int W = kWaves>
 __device__ inline void item_k(uint32_t it, uint32_t* r, uint32_t* d) {
-  const uint32_t i = threadIdx.x + it * kWaves * 32;
+  const uint32_t i = threadIdx.x + it * W * 32;
   *r = i / (HD / kLoad), *d = i % (HD / kLoad) * kLoad;
 }
+template <int W = kWaves>
 __device__ inline void item_v(uint32_t it, uint32_t* r, uint32_t* d) {
-  const uint32_t i = threadIdx.x + it * kWaves * 32;
+  const uint32_t i = threadIdx.x + it * W * 32;
   *r = i % kTile, *d = i / kTile * kLoad;
 }
 
-// an item's kLoad int8s and their block's scale: zeros past k1
+// an item's kLoad int8s and their block's scale: zeros past k1 (used by span_fetch)
 template <int HD>
 __device__ inline void raw_one(const uint8_t* cache, uint64_t row, uint32_t kvh, const Keys& keys, uint32_t e,
                                uint32_t k1, uint32_t d, uint64_t* q, _Float16* sc) {
@@ -114,27 +109,15 @@ __device__ inline void raw_one(const uint8_t* cache, uint64_t row, uint32_t kvh,
   }
 }
 
-template <int HD>
-__device__ inline void raw_fetch(Raw<HD>& w, const uint8_t* kc, const uint8_t* vc, uint64_t row, uint32_t kvh,
-                                 const Keys& keys, uint32_t kb, uint32_t k1) {
-  for (int it = 0; it < kItems<HD>; it++) {
-    uint32_t r, d;
-    item_k<HD>(it, &r, &d);
-    raw_one<HD>(kc, row, kvh, keys, kb + r, k1, d, &w.kq[it], &w.ksc[it]);
-    item_v(it, &r, &d);
-    raw_one<HD>(vc, row, kvh, keys, kb + r, k1, d, &w.vq[it], &w.vsc[it]);
-  }
-}
-
-template <int HD>
-__device__ inline void raw_store(const Raw<HD>& w, _Float16* ks, _Float16* vt) {
-  for (int it = 0; it < kItems<HD>; it++) {
-    uint32_t r, d;
-    item_k<HD>(it, &r, &d);
-    const float sk = (float) w.ksc[it], sv = (float) w.vsc[it];
-    for (int j = 0; j < kLoad; j++) ks[r * kRowLds<HD> + d + j] = (_Float16) (sk * (float) (int8_t) (w.kq[it] >> (8 * j)));
-    item_v(it, &r, &d);
-    for (int j = 0; j < kLoad; j++) vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (w.vq[it] >> (8 * j)));
+// load an item from a precomputed per-key byte offset (row_off == ~0ull sentinel for masked keys past k1; valid byte
+// offsets are always even since Q4X_KV_BLOCK_BYTES == 34 is even)
+__device__ inline void raw_at(const uint8_t* cache, uint64_t row_off, uint32_t d, uint64_t* q, _Float16* sc) {
+  if (row_off != ~0ull) {
+    const uint8_t* b8 = cache + row_off + (d / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+    *sc = *(const _Float16*) b8;
+    __builtin_memcpy(q, b8 + 2 + d % Q4X_KV_BLOCK, kLoad);
+  } else {
+    *sc = (_Float16) 0.0f, *q = 0;
   }
 }
 
@@ -149,68 +132,132 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
                                uint32_t kv_heads, const Keys& keys, uint32_t t, uint32_t kvh, uint32_t chunk,
                                float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD;
-  __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[kWaves][kTile * kKeyLds];
-  const uint32_t G = heads / kv_heads, wave = threadIdx.x / 32;
-  const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;  // a position's bytes
+  // wave 0 alone computes Q K^T + softmax into shared ps & alpha_s (cutting WMMAs 80 -> 32 per tile); ks and vt share
+  // one LDS union (21.8 KB total at HD=256 -> 3 blocks/CU); row_s precomputes the 16 keys' physical offsets once/tile
+  __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kRowLds];
+  __shared__ __attribute__((aligned(32))) union {
+    _Float16 ks[kTile * kRowLds];
+    _Float16 vt[kHead * kKeyLds];
+  } kv;
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kTile * kKeyLds];
+  __shared__ float alpha_s[kTile];
+  __shared__ uint64_t row_s[2][kTile];
+  const uint32_t G = heads / kv_heads;
+#if defined(__HIP__)
+  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
+#else
+  const uint32_t wave = threadIdx.x / 32;
+#endif
+  const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
+  const uint64_t kvh_off = (uint64_t) kvh * (kHead / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const uint32_t k0 = chunk * kChunk;
   const uint32_t k1 = k0 + kChunk < keys.len ? k0 + kChunk : keys.len;
   for (uint32_t i = threadIdx.x; i < kTile * kHead; i += kWaves * 32) {  // Q, f16 (rows past G zero)
     const uint32_t r = i / kHead, d = i % kHead;
     qs[r * kRowLds + d] = (_Float16) (r < G ? q_tok[(uint64_t) (kvh * G + r) * kHead + d] : 0.0f);
   }
-  // this lane's rows, a slot each (port.h: its D elements' rows): the token's last entry, or none past G; their
-  // running max and sum
+  auto fill_rows = [&](int slot, uint32_t kb) {
+    if (threadIdx.x < kTile) {
+      const uint32_t e = kb + threadIdx.x;
+      row_s[slot][threadIdx.x] = e < k1 ? keys.row_of(e) * row + kvh_off : ~0ull;
+    }
+  };
+  fill_rows(0, k0);
+  __syncthreads();  // qs and row_s[0] ready
+
   int32_t lim[osmos_slots];
   float m[osmos_slots], l[osmos_slots];
-  for (int r = 0; r < osmos_slots; r++)
-    lim[r] = (uint32_t) osmos_slot_row(r) < G ? (int32_t) keys.len - 1 : -1, m[r] = -INFINITY, l[r] = 0.0f;
+  if (wave == 0) {
+    for (int r = 0; r < osmos_slots; r++)
+      lim[r] = (uint32_t) osmos_slot_row(r) < G ? (int32_t) keys.len - 1 : -1, m[r] = -INFINITY, l[r] = 0.0f;
+  }
   f8 o[kHead / kTile / kWaves] = {};
-  Raw<HD> raw;
-  raw_fetch<HD>(raw, kc, vc, row, kvh, keys, k0, k1);
+  uint64_t kq[kItems<HD>], vq[kItems<HD>];
+  _Float16 ksc[kItems<HD>], vsc[kItems<HD>];
+  auto fetch_k = [&](int slot) {
+#pragma unroll
+    for (int it = 0; it < kItems<HD>; it++) {
+      uint32_t r, d;
+      item_k<HD>(it, &r, &d);
+      raw_at(kc, row_s[slot][r], d, &kq[it], &ksc[it]);
+    }
+  };
+  auto fetch_v = [&](int slot) {
+#pragma unroll
+    for (int it = 0; it < kItems<HD>; it++) {
+      uint32_t r, d;
+      item_v(it, &r, &d);
+      raw_at(vc, row_s[slot][r], d, &vq[it], &vsc[it]);
+    }
+  };
+  fetch_k(0);
+  int cur = 0;
   for (uint32_t kb = k0; kb < k1; kb += kTile) {
-    __syncthreads();  // the last block's K, V read by every wave
-    raw_store<HD>(raw, ks, vt);  // K and V^T, f16 (keys past k1 zero)
-    __syncthreads();
-    if (kb + kTile < k1) raw_fetch<HD>(raw, kc, vc, row, kvh, keys, kb + kTile, k1);  // the next block's, in flight
-    f8 sacc = {};
-    for (int g = 0; g < kHead / kTile; g++)
-      sacc = osmos_mma(osmos_load_a(qs + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
-    // each row: its scores scaled and masked, the running max and sum, P to f16 at (its row, its key)
-    float sv[8], alpha[osmos_slots];
+    if (kb > k0) __syncthreads();  // previous P V done reading kv.vt
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const int32_t key = (int32_t) (kb + osmos_acc_col(j));
-      sv[j] = key <= lim[osmos_slot(j)] ? sacc[j] * scale : -INFINITY;  // 1 / sqrt(HD): Qwen's 1 / 16 exactly
+    for (int it = 0; it < kItems<HD>; it++) {
+      uint32_t r, d;
+      item_k<HD>(it, &r, &d);
+      const float sk = (float) ksc[it];
+#pragma unroll
+      for (int j = 0; j < kLoad; j++) kv.ks[r * kRowLds + d + j] = (_Float16) (sk * (float) (int8_t) (kq[it] >> (8 * j)));
     }
+    if (kb + kTile < k1) fill_rows(cur ^ 1, kb + kTile);
+    __syncthreads();  // kv.ks and next row_s ready
+    fetch_v(cur);
+    if (wave == 0) {
+      f8 sacc = {};
+      for (int g = 0; g < kHead / kTile; g++)
+        sacc = osmos_mma(osmos_load_a(qs + g * kTile, kRowLds), osmos_load_b_s(kv.ks + g * kTile, kRowLds), sacc);
+      float sv[8];
 #pragma unroll
-    for (int r = 0; r < osmos_slots; r++) {
-      float mx = -INFINITY;
+      for (int j = 0; j < 8; j++) {
+        const int32_t key = (int32_t) (kb + osmos_acc_col(j));
+        sv[j] = key <= lim[osmos_slot(j)] ? sacc[j] * scale : -INFINITY;
+      }
 #pragma unroll
-      for (int j = 0; j < 8; j++)
-        if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
-      const float mn = fmaxf(m[r], osmos_row_max(mx));
-      float sum = 0.0f;
+      for (int r = 0; r < osmos_slots; r++) {
+        float mx = -INFINITY;
 #pragma unroll
-      for (int j = 0; j < 8; j++)
-        if (osmos_slot(j) == r) {
-          const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
-          sum += pv;
-          ps[wave][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
-        }
-      alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
-      l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
+        for (int j = 0; j < 8; j++)
+          if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+        const float mn = fmaxf(m[r], osmos_row_max(mx));
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+          if (osmos_slot(j) == r) {
+            const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+            sum += pv;
+            ps[osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
+          }
+        const float al = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+        if (osmos_acc_col(0) == 0) alpha_s[osmos_slot_row(r)] = al;
+        l[r] = l[r] * al + osmos_row_sum(sum), m[r] = mn;
+      }
     }
-    osmos_wave_barrier();
-    const osmos_fa pa = osmos_load_a(ps[wave], kKeyLds);
+    __syncthreads();  // wave 0 done reading kv.ks and writing ps/alpha_s
+#pragma unroll
+    for (int it = 0; it < kItems<HD>; it++) {
+      uint32_t r, d;
+      item_v(it, &r, &d);
+      const float sv = (float) vsc[it];
+#pragma unroll
+      for (int j = 0; j < kLoad; j++) kv.vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (vq[it] >> (8 * j)));
+    }
+    __syncthreads();  // kv.vt ready
+    if (kb + kTile < k1) fetch_k(cur ^ 1);
+    const osmos_fa pa = osmos_load_a(ps, kKeyLds);
+    float al[osmos_slots];
+#pragma unroll
+    for (int r = 0; r < osmos_slots; r++) al[r] = alpha_s[osmos_slot_row(r)];
 #pragma unroll
     for (int nt = 0; nt < kHead / kTile / kWaves; nt++) {
 #pragma unroll
-      for (int j = 0; j < 8; j++) o[nt][j] *= alpha[osmos_slot(j)];
+      for (int j = 0; j < 8; j++) o[nt][j] *= al[osmos_slot(j)];
       const uint32_t col0 = (wave * (kHead / kTile / kWaves) + nt) * kTile;
-      o[nt] = osmos_mma(pa, osmos_load_b_s(vt + col0 * kKeyLds, kKeyLds), o[nt]);
+      o[nt] = osmos_mma(pa, osmos_load_b_s(kv.vt + col0 * kKeyLds, kKeyLds), o[nt]);
     }
-    osmos_wave_barrier();
+    cur ^= 1;
   }
   // the chunk's partials: (max, sum) a row, O a row's dims - row R = t G + r of KV head kvh, at [chunk][kvh][R]
   const uint64_t base = ((uint64_t) chunk * kv_heads + kvh) * n_tok * G;
@@ -240,13 +287,14 @@ __global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const u
 }
 
 // a chunk whole for every token of a group (dense keys: no picks) - tt consecutive tokens' rows (t G + r: up to
-// kWholeRows), the chunk's K and V read once for the group, not a token at a time. a wave a 16-row tile and half of
-// O's columns (its pair the other half: both the tile's scores, as fa_kernel's waves - 128 accumulators a lane spilled).
-// each row's sums fa_kernel's: its keys all the chunk's (none masked, none zeroed), the same WMMAs in the same order,
-// the same softmax (a WMMA's row its own: the tile's other rows another token's, or zeros, change none of its bits),
-// its partials at the same (chunk, kvh, row). a block kWholeChunks
-// chunks (its q read once), each chunk's partials its own
+// kWholeRows), the chunk's K and V read once by all 8 waves (2 items/thread at HD=256, zero register spills); only
+// half 0 of each tile computes Q K^T + softmax into shared ps & alpha_s, both halves accumulate P V. 0-ULP identical
+// to fa_kernel.
 constexpr int kWholeTiles = 4, kWholeWaves = 2 * kWholeTiles, kWholeRows = kWholeTiles * kTile;
+template <int HD> constexpr int kWholeItems = kTile * HD / kLoad / (kWholeWaves * 32);
+static_assert(kWholeItems<Q4X_HEAD_DIM> * kWholeWaves * 32 * kLoad == kTile * Q4X_HEAD_DIM &&
+                  kWholeItems<Q4X_QK_HEAD_NARROW> * kWholeWaves * 32 * kLoad == kTile * Q4X_QK_HEAD_NARROW,
+              "whole block's values the 8 waves' whole items");
 #ifndef WHOLE_CHUNKS
 #define WHOLE_CHUNKS 4
 #endif
@@ -259,70 +307,117 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
                                                                     float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kHalfCols = HD / kTile / 2;  // a wave's O tiles
   __shared__ __attribute__((aligned(32))) _Float16 qs[kWholeRows * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeWaves][kTile * kKeyLds];
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeTiles][kTile * kKeyLds];
+  __shared__ float alpha_s[kWholeTiles][kTile];
   const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, c0 = blockIdx.z * kWholeChunks;
-  const uint32_t wave = threadIdx.x / 32, rt = wave / 2, half = wave % 2;
+#if defined(__HIP__)
+  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
+#else
+  const uint32_t wave = threadIdx.x / 32;
+#endif
+  const uint32_t rt = wave >> 1, half = wave & 1u;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, whole = whole_chunks(pos0, t0, tt);
   if (c0 >= whole) return;  // not whole for the group: its tokens' own (fa_kernel)
   const uint32_t c1 = c0 + kWholeChunks < whole ? c0 + kWholeChunks : whole;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
+  const uint64_t kvh_off = (uint64_t) kvh * (kHead / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const Keys keys{nullptr, 1, 0, 0, pos0 + t0 + 1, 0, 0, pages, page_shift};
   for (uint32_t i = threadIdx.x; i < kWholeRows * kHead; i += kWholeWaves * 32) {
     const uint32_t r = i / kHead, d = i % kHead, tl = r / G;
     qs[r * kRowLds + d] = (_Float16) (tl < nt ? q[((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead + d] : 0.0f);
   }
-  const bool fetcher = threadIdx.x < kWaves * 32;  // raw's items fa_kernel's threads' (the first four waves)
   const _Float16* qw = qs + rt * kTile * kRowLds;
-  Raw<HD> raw;
-  if (fetcher) raw_fetch<HD>(raw, kc, vc, row, kvh, keys, c0 * kChunk, c0 * kChunk + kChunk);
+  uint64_t kq[kWholeItems<HD>], vq[kWholeItems<HD>];
+  _Float16 ksc[kWholeItems<HD>], vsc[kWholeItems<HD>];
+  auto fetch_kv = [&](uint32_t kb) {
+    const bool one_page = !pages || page_shift >= 4;
+    uint64_t base = 0;
+    if (one_page) {
+      uint64_t phys = kb;
+      if (pages) {
+#if defined(__HIP__)
+        const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> page_shift));
+        const uint32_t pp = (uint32_t) __builtin_amdgcn_readfirstlane(pages[pg]);
+#else
+        const uint32_t pp = (uint32_t) pages[kb >> page_shift];
+#endif
+        phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
+      }
+      base = phys * row + kvh_off;
+    }
+#pragma unroll
+    for (int it = 0; it < kWholeItems<HD>; it++) {
+      uint32_t r, d;
+      item_k<HD, kWholeWaves>(it, &r, &d);
+      const uint64_t kro = one_page ? base + (uint64_t) r * row : keys.row_of(kb + r) * row + kvh_off;
+      raw_at(kc, kro, d, &kq[it], &ksc[it]);
+      item_v<kWholeWaves>(it, &r, &d);
+      const uint64_t vro = one_page ? base + (uint64_t) r * row : keys.row_of(kb + r) * row + kvh_off;
+      raw_at(vc, vro, d, &vq[it], &vsc[it]);
+    }
+  };
+  fetch_kv(c0 * kChunk);
   for (uint32_t chunk = c0; chunk < c1; chunk++) {
     const uint32_t k0 = chunk * kChunk, k1 = k0 + kChunk;
     float m[osmos_slots], l[osmos_slots];
-    for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
+    if (half == 0)
+      for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
     f8 o[kHalfCols] = {};
     for (uint32_t kb = k0; kb < k1; kb += kTile) {
       __syncthreads();
-      if (fetcher) {
-        raw_store<HD>(raw, ks, vt);
+#pragma unroll
+      for (int it = 0; it < kWholeItems<HD>; it++) {
+        uint32_t r, d;
+        item_k<HD, kWholeWaves>(it, &r, &d);
+        const float sk = (float) ksc[it];
+#pragma unroll
+        for (int j = 0; j < kLoad; j++) ks[r * kRowLds + d + j] = (_Float16) (sk * (float) (int8_t) (kq[it] >> (8 * j)));
+        item_v<kWholeWaves>(it, &r, &d);
+        const float sv = (float) vsc[it];
+#pragma unroll
+        for (int j = 0; j < kLoad; j++) vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (vq[it] >> (8 * j)));
       }
       __syncthreads();
-      if (fetcher) {
-        if (kb + kTile < k1) raw_fetch<HD>(raw, kc, vc, row, kvh, keys, kb + kTile, k1);
-        else if (chunk + 1 < c1) raw_fetch<HD>(raw, kc, vc, row, kvh, keys, k1, k1 + kChunk);  // the next chunk's first
+      if (kb + kTile < k1) fetch_kv(kb + kTile);
+      else if (chunk + 1 < c1) fetch_kv(k1);
+      if (half == 0) {
+        f8 sacc = {};
+        for (int g = 0; g < kHead / kTile; g++)
+          sacc = osmos_mma(osmos_load_a(qw + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
+        float sv[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) sv[j] = sacc[j] * scale;  // every key the rows' (fa_kernel's mask all true)
+#pragma unroll
+        for (int r = 0; r < osmos_slots; r++) {
+          float mx = -INFINITY;
+#pragma unroll
+          for (int j = 0; j < 8; j++)
+            if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+          const float mn = fmaxf(m[r], osmos_row_max(mx));
+          float sum = 0.0f;
+#pragma unroll
+          for (int j = 0; j < 8; j++)
+            if (osmos_slot(j) == r) {
+              const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+              sum += pv;
+              ps[rt][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
+            }
+          const float al = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+          if (osmos_acc_col(0) == 0) alpha_s[rt][osmos_slot_row(r)] = al;
+          l[r] = l[r] * al + osmos_row_sum(sum), m[r] = mn;
+        }
       }
-      f8 sacc = {};
-      for (int g = 0; g < kHead / kTile; g++)
-        sacc = osmos_mma(osmos_load_a(qw + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
-      float sv[8], alpha[osmos_slots];
+      __syncthreads();
+      const osmos_fa pa = osmos_load_a(ps[rt], kKeyLds);
+      float al[osmos_slots];
 #pragma unroll
-      for (int j = 0; j < 8; j++) sv[j] = sacc[j] * scale;  // every key the rows' (fa_kernel's mask all true)
-#pragma unroll
-      for (int r = 0; r < osmos_slots; r++) {
-        float mx = -INFINITY;
-#pragma unroll
-        for (int j = 0; j < 8; j++)
-          if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
-        const float mn = fmaxf(m[r], osmos_row_max(mx));
-        float sum = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; j++)
-          if (osmos_slot(j) == r) {
-            const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
-            sum += pv;
-            ps[wave][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
-          }
-        alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
-        l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
-      }
-      osmos_wave_barrier();
-      const osmos_fa pa = osmos_load_a(ps[wave], kKeyLds);
+      for (int r = 0; r < osmos_slots; r++) al[r] = alpha_s[rt][osmos_slot_row(r)];
 #pragma unroll
       for (int c = 0; c < kHalfCols; c++) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) o[c][j] *= alpha[osmos_slot(j)];
+        for (int j = 0; j < 8; j++) o[c][j] *= al[osmos_slot(j)];
         o[c] = osmos_mma(pa, osmos_load_b_s(vt + (half * kHalfCols + c) * kTile * kKeyLds, kKeyLds), o[c]);
       }
-      osmos_wave_barrier();
     }
     const uint64_t base = ((uint64_t) chunk * kv_heads + kvh) * n_tok * G;
 #pragma unroll

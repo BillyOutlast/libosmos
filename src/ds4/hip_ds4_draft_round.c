@@ -79,7 +79,8 @@ static bool moe(Drafter *d, const DBlock *k, uint32_t lanes, bool held_sh)
     const uint32_t chunk = q8_decode_chunk(T);
     const Q8Experts q8 = {.act = Q8_ACT_LANE, .gate_type = d->ex_type, .up_type = d->ex_type, .down_type = d->ex_type,
                           .wg = d->tab, .wu = d->tab + P, .wd = d->tab + 2 * (uint64_t)P, .cnt = d->q_cnt,
-                          .xrow = d->q_xrow, .xin = d->q_gidx, .n = P, .max_cnt = chunk, .by_count = true,
+                          .xrow = d->q_xrow, .xin = d->q_gidx, .n = P, .max_cnt = chunk,
+                          .max_entries = route_tok_max_entries(P, DRAFTER_EXPERTS, chunk), .by_count = true,
                           .d = D, .ff = FF, .x = d->xf, .x_rows = T, .xq = d->q_x, .xqd = d->q_xd,
                           .scale = d->q_wsel, .lim = DRAFTER_SWIGLU_LIMIT, .h = d->hh, .h_rows = P,
                           .hq = d->q_h, .hqd = d->q_hd, .y = d->ye};

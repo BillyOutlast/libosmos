@@ -176,7 +176,8 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   const uint64_t K = (uint64_t)g->n_used, L = (uint64_t)g->latent, ffe = (uint64_t)g->ff_exp;
   const uint64_t eg_in = (uint64_t)(g->engram_ngram - 1) * g->engram_heads * g->engram_dim;
   const uint64_t entries = n * K; /* mv_group_tok's entries at most: a token's picks each its own at worst */
-  /* (xg and eg_h a chunk's rows past the last: mv_group_tok reads an entry's MV_MAX_TOKENS rows, uses its count) */
+  /* (xg and eg_h a chunk's rows past the last: the matvec path's mv_group_tok reads an entry's MV_MAX_TOKENS rows,
+     uses its count) */
   const GpuWant want[] = {
       {&f->h, n * hc * D * F}, {&f->xn, n * D * F}, {&f->y, n * D * F}, {&f->post, n * hc * F}, {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
       {&f->table, hy4_mla_table_bytes((uint32_t)n, (uint32_t)H)}, {&f->attn_part, mla_scratch(f, (uint32_t)H)},

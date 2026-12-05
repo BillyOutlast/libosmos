@@ -344,4 +344,5 @@ const OsmosFamily osmos_ink2 = {
     e_round_tokens,
     e_kv_full,
     s_pages,
+    NULL,
 };

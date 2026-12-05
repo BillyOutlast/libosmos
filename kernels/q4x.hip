@@ -34,8 +34,10 @@ __device__ inline void side_put(const Q4xX16& side, SideAt at, uint32_t d, float
 }
 
 // the norms' loops: a thread's values dim / kThreads apart, their loads issued together (the buffers apart:
-// __restrict__) - a decode step's block waits on DRAM once, not once a value
+// __restrict__) - a decode step's block waits on DRAM once, not once a value. dims up to kNormCache * kThreads keep
+// their values in scalarized registers across block_sum (zero scratch, h read once)
 constexpr int kNormUnroll = 10;
+constexpr uint32_t kNormCache = 10;
 
 // a block a (stream, token): its sum of squares by block_sum's tree, then each value normed and weighted
 __global__ void hc_norm_kernel(const float* __restrict__ h, const float* __restrict__ w, uint32_t hc, uint32_t dim,
@@ -47,6 +49,29 @@ __global__ void hc_norm_kernel(const float* __restrict__ h, const float* __restr
   float* y = xn + ((uint64_t) t * hc + s) * dim;
   const SideAt at = side_at(side, ((uint64_t) t * hc + s) * dim);
   float ss = 0;
+  if (dim <= kNormCache * kThreads) {
+    float xv[kNormCache];
+#pragma unroll
+    for (uint32_t i = 0; i < kNormCache; i++) {
+      const uint32_t d = threadIdx.x + i * kThreads;
+      if (d < dim) {
+        const float u = x[d];
+        xv[i] = u;
+        ss += u * u;
+      }
+    }
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+#pragma unroll
+    for (uint32_t i = 0; i < kNormCache; i++) {
+      const uint32_t d = threadIdx.x + i * kThreads;
+      if (d < dim) {
+        const float v = xv[i] * r * ws[d];
+        y[d] = v;
+        side_put(side, at, d, v);
+      }
+    }
+    return;
+  }
 #pragma unroll kNormUnroll
   for (uint32_t d = threadIdx.x; d < dim; d += kThreads) ss += x[d] * x[d];
   const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
@@ -72,6 +97,30 @@ __global__ void combine_norm_kernel(float* __restrict__ h, const float* __restri
   const SideAt at = side_at(side, ((uint64_t) t * hc + s) * dim);
   const float g = 2.0f * sigmoid(inject[(uint64_t) t * hc + s] * inject_scale);
   float ss = 0;
+  if (dim <= kNormCache * kThreads) {
+    float xv[kNormCache];
+#pragma unroll
+    for (uint32_t i = 0; i < kNormCache; i++) {
+      const uint32_t d = threadIdx.x + i * kThreads;
+      if (d < dim) {
+        const float u = x[d] + g * o[d];
+        x[d] = u;
+        xv[i] = u;
+        ss += u * u;
+      }
+    }
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+#pragma unroll
+    for (uint32_t i = 0; i < kNormCache; i++) {
+      const uint32_t d = threadIdx.x + i * kThreads;
+      if (d < dim) {
+        const float v = xv[i] * r * ws[d];
+        y[d] = v;
+        side_put(side, at, d, v);
+      }
+    }
+    return;
+  }
 #pragma unroll kNormUnroll
   for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
     x[d] += g * o[d];
@@ -88,44 +137,90 @@ __global__ void combine_norm_kernel(float* __restrict__ h, const float* __restri
 
 // a block a token: its hc streams in turn, each combine_norm_kernel's update (COMBINE) or hc_norm_kernel's alone, its
 // norm and its f16 - their expressions, their trees, so their bits - its normed values kept in LDS; then the inject
-// (an F32 hc x hc dim matrix: inj[t][q] = row q . the token's normed hc dim values) wave q's row q: lane l its 8-value
+// (a WT hc x hc dim matrix: inj[t][q] = row q . the token's normed hc dim values) wave q's row q: lane l its 8-value
 // chunks l, l + 32, ... of the token's row in order, 8 fmaf a chunk, the stream's chunks as each stream is done, then
 // the tree - mv's sums (mv.h: any tile), so mv_strided's bits - without reading xn back (hc dim F32 a token)
-template <bool COMBINE>
-__global__ void hc_norm_inject_kernel(float* h, const float* out, const float* inject, uint32_t hc, uint32_t dim,
-                                      float inject_scale, const float* w, float eps, float* xn, Q4xX16 side,
-                                      const float* winj, float* inj) {
+template <bool COMBINE, quant::Type WT>
+__global__ void hc_norm_inject_kernel(float* __restrict__ h, const float* __restrict__ out,
+                                      const float* inject, uint32_t hc, uint32_t dim, float inject_scale,
+                                      const float* __restrict__ w, float eps, float* __restrict__ xn, Q4xX16 side,
+                                      const uint8_t* __restrict__ winj, float* inj) {  // inject, inj: one buffer
   extern __shared__ float ys[];  // a stream's normed values
   __shared__ float lds[kThreads];
-  constexpr uint32_t kLanes = 32, kChunk = 8;
+  constexpr uint32_t kLanes = 32, kChunk = quant::kChunk;
   const uint32_t t = blockIdx.x, wave = threadIdx.x / kLanes, lane = threadIdx.x % kLanes, cpd = dim / kChunk;
-  const uint64_t hd = (uint64_t) hc * dim;
+  const uint32_t hd = hc * dim;
+  const uint8_t* wr = wave < hc ? quant::row_base<WT>(winj, wave, hd) : nullptr;
   float acc = 0;  // wave q < hc: row q's lane partial
   for (uint32_t s = 0; s < hc; s++) {
     float* x = h + ((uint64_t) t * hc + s) * dim;
+    const float* ws = w + (uint64_t) s * dim;
     float* y = xn + ((uint64_t) t * hc + s) * dim;
+    const SideAt at = side_at(side, ((uint64_t) t * hc + s) * dim);
     float ss = 0;
-    if constexpr (COMBINE) {
-      const float g = 2.0f * sigmoid(inject[(uint64_t) t * hc + s] * inject_scale);
-      for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
-        x[d] += g * out[(uint64_t) t * dim + d];
-        ss += x[d] * x[d];
+    if (dim <= kNormCache * kThreads) {
+      float xv[kNormCache];
+      if constexpr (COMBINE) {
+        const float g = 2.0f * sigmoid(inject[(uint64_t) t * hc + s] * inject_scale);
+        const float* o = out + (uint64_t) t * dim;
+#pragma unroll
+        for (uint32_t i = 0; i < kNormCache; i++) {
+          const uint32_t d = threadIdx.x + i * kThreads;
+          if (d < dim) {
+            const float u = x[d] + g * o[d];
+            x[d] = u;
+            xv[i] = u;
+            ss += u * u;
+          }
+        }
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kNormCache; i++) {
+          const uint32_t d = threadIdx.x + i * kThreads;
+          if (d < dim) {
+            const float u = x[d];
+            xv[i] = u;
+            ss += u * u;
+          }
+        }
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+#pragma unroll
+      for (uint32_t i = 0; i < kNormCache; i++) {
+        const uint32_t d = threadIdx.x + i * kThreads;
+        if (d < dim) {
+          const float v = xv[i] * r * ws[d];
+          y[d] = v;
+          ys[d] = v;
+          side_put(side, at, d, v);
+        }
       }
     } else {
-      for (uint32_t d = threadIdx.x; d < dim; d += kThreads) ss += x[d] * x[d];
-    }
-    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
-    for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
-      y[d] = x[d] * r * w[(uint64_t) s * dim + d];
-      ys[d] = y[d];
-      x16_side(side, ((uint64_t) t * hc + s) * dim + d, y[d]);
+      if constexpr (COMBINE) {
+        const float g = 2.0f * sigmoid(inject[(uint64_t) t * hc + s] * inject_scale);
+        const float* o = out + (uint64_t) t * dim;
+        for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
+          x[d] += g * o[d];
+          ss += x[d] * x[d];
+        }
+      } else {
+        for (uint32_t d = threadIdx.x; d < dim; d += kThreads) ss += x[d] * x[d];
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+      for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
+        const float v = x[d] * r * ws[d];
+        y[d] = v;
+        ys[d] = v;
+        side_put(side, at, d, v);
+      }
     }
     __syncthreads();  // the stream's values in LDS
     if (wave < hc) {
-      const float* wr = winj + wave * hd;
       const uint32_t c0 = s * cpd, first = c0 + (lane + kLanes - c0 % kLanes) % kLanes;  // this lane's first in it
       for (uint32_t c = first; c < c0 + cpd; c += kLanes) {
-        const float* vv = wr + (uint64_t) c * kChunk;
+        int k;
+        float vv[kChunk];
+        quant::decode<WT>(quant::chunk_at<WT>(wr, wave, c, &k), k, vv);
         const float* a = ys + (c - c0) * kChunk;
         acc = fmaf(vv[0], a[0], acc), acc = fmaf(vv[1], a[1], acc), acc = fmaf(vv[2], a[2], acc);
         acc = fmaf(vv[3], a[3], acc), acc = fmaf(vv[4], a[4], acc), acc = fmaf(vv[5], a[5], acc);
@@ -216,21 +311,42 @@ extern "C" bool q4x_hc_combine_norm(float* h, const float* out, const float* inj
   return ok();
 }
 
-extern "C" bool q4x_hc_norm_inject(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
-                                   uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
-                                   const Q4xX16* side, const float* winj, float* inj, bool combine, void* stream) {
-  constexpr uint32_t kChunk = 8, kWaves = kThreads / 32, kMaxLds = 48 * 1024;
+template <quant::Type WT>
+static bool hc_norm_inject_launch(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
+                                  uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
+                                  const Q4xX16* side, const void* winj, float* inj, bool combine, void* stream) {
+  const size_t lds = (size_t) dim * 4;
+  if (combine)
+    hc_norm_inject_kernel<true, WT><<<n_tok, kThreads, lds, st(stream)>>>(h, out, inject, hc, dim, inject_scale, w, eps,
+                                                                          xn, side_of(side), (const uint8_t*) winj, inj);
+  else
+    hc_norm_inject_kernel<false, WT><<<n_tok, kThreads, lds, st(stream)>>>(
+        h, out, inject, hc, dim, inject_scale, w, eps, xn, side_of(side), (const uint8_t*) winj, inj);
+  return ok();
+}
+
+extern "C" bool q4x_hc_norm_inject_t(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
+                                     uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
+                                     const Q4xX16* side, uint32_t winj_type, const void* winj, float* inj, bool combine,
+                                     void* stream) {
+  constexpr uint32_t kChunk = quant::kChunk, kWaves = kThreads / 32, kMaxLds = 48 * 1024;
   if (!shape(n_tok, hc, dim) || hc > kWaves || dim % kChunk || dim * 4 > kMaxLds || !h || !w || !xn || !winj || !inj ||
       (combine && (!out || !inject)))
     return false;
-  const size_t lds = (size_t) dim * 4;
-  if (combine)
-    hc_norm_inject_kernel<true><<<n_tok, kThreads, lds, st(stream)>>>(h, out, inject, hc, dim, inject_scale, w, eps, xn,
-                                                                     side_of(side), winj, inj);
-  else
-    hc_norm_inject_kernel<false><<<n_tok, kThreads, lds, st(stream)>>>(h, out, inject, hc, dim, inject_scale, w, eps, xn,
-                                                                      side_of(side), winj, inj);
-  return ok();
+  if (winj_type == quant::kF32)
+    return hc_norm_inject_launch<quant::kF32>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj, inj,
+                                              combine, stream);
+  if (winj_type == quant::kQ8_0 && dim % quant::Block<quant::kQ8_0>::values == 0)
+    return hc_norm_inject_launch<quant::kQ8_0>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj,
+                                               inj, combine, stream);
+  return false;
+}
+
+extern "C" bool q4x_hc_norm_inject(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
+                                   uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
+                                   const Q4xX16* side, const float* winj, float* inj, bool combine, void* stream) {
+  return q4x_hc_norm_inject_t(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, quant::kF32, winj, inj,
+                              combine, stream);
 }
 
 extern "C" bool q4x_hc_combine(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
