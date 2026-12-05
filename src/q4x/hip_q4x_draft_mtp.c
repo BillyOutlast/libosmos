@@ -122,10 +122,12 @@ bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, cons
       return osmos_fail(err, "positions not of the sequence's last step");
     total += (uint64_t)(to[i] - from[i]);
   }
-  if (total > f->max_tokens)
+  if (total > f->max_tokens) /* the runs one at a time; one alone past the step: refused (not split) */
   {
+    if (runs == 1)
+      return osmos_fail(err, "positions past the forward's step (max_tokens)");
     for (uint32_t i = 0; i < runs; i++)
-      if (!q4x_mtp_seed(f, s[i], from[i], to[i], err))
+      if (!q4x_mtp_seed_all(f, s + i, from + i, to + i, 1, err))
         return false;
     return true;
   }

@@ -395,18 +395,16 @@ void round_all(Multi *m)
     else if (st[j].keep > 0)
       seed_j[ns] = j, seed_s[ns] = ln->c.s, seed_from[ns] = in[j].pos, seed_to[ns] = in[j].pos + st[j].keep, ns++;
   }
-  if (ns)
-  {
-    char serr[OSMOS_ERR] = "";
-    if (!oseq_seed_all(seed_s, seed_from, seed_to, (uint32_t)ns, serr))
-      for (int q = 0; q < ns; q++)
-      {
-        const int j = seed_j[q];
-        snprintf(in[j].ln->c.err, sizeof in[j].ln->c.err, "%s", serr);
-        lane_fail(m, in[j].ln);
-        failed[j] = true;
-      }
-  }
+  /* one batch refused (one lane's sequence, or a GPU call): each lane again on its own, so only the lanes that still
+     refuse fail (a seed rewrites its positions' rows and cursor, so one seeded twice is the same) */
+  char serr[OSMOS_ERR];
+  if (ns && !oseq_seed_all(seed_s, seed_from, seed_to, (uint32_t)ns, serr))
+    for (int q = 0; q < ns; q++)
+    {
+      const int j = seed_j[q];
+      if (!oseq_seed(seed_s[q], seed_from[q], seed_to[q], in[j].ln->c.err))
+        lane_fail(m, in[j].ln), failed[j] = true;
+    }
   for (int j = 0; j < nin; j++)
   {
     Lane *ln = in[j].ln;

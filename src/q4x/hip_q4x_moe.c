@@ -110,7 +110,7 @@ static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4
   return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
 }
 
-/* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - MV_MAX_TOKENS
+/* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - Q8_MAX_TOKENS
    at most): host_route's runs' parts sorted descending by count, staged compact via MoeStage in one async pinned copy */
 static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts *q8n, const int32_t **sidx_out)
 {

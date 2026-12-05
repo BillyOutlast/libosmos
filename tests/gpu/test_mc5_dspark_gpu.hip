@@ -194,6 +194,21 @@ int main() {
             std::memcmp(tc[i], ac[j], sizeof ac[j]) == 0);
     }
     std::printf("  %u lanes seeded together (mc5_dspark_seed_all, varying rollbacks & mixed order): bit-exact\n", kLanes);
+    // the serve round's recovery (tools/serve/round.c): one lane's positions refused fails the batch; each lane then
+    // seeded alone - the good ones again over rows the batch already wrote - and the drafts still each lane's own bits
+    int32_t bad_to[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) bad_to[i] = s_to[i];
+    bad_to[1] = mc5_seq_position(os[1]) + 1;  // past its position
+    CHECK(!mc5_dspark_seed_all(f, os, s_from, bad_to, kLanes, err));
+    for (uint32_t i = 0; i < kLanes; i++) CHECK(mc5_dspark_seed(f, os[i], s_from[i], bad_to[i], err) == (i != 1));
+    std::memset(together, 0, sizeof together), std::memset(tc, 0, sizeof tc);
+    CHECK(mc5_dspark_draft_all(f, os, oy, kLanes, kBlock, 0.0f, 0.0f, &together[0][0], &tc[0][0], kBlock, tn, err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      const uint32_t j = order[i];
+      CHECK(tn[i] == an[j] && std::memcmp(together[i], alone[j], sizeof alone[j]) == 0 &&
+            std::memcmp(tc[i], ac[j], sizeof ac[j]) == 0);
+    }
+    std::printf("  a batch with one lane refused: the rest seeded alone again, each draft its own bits\n");
     for (uint32_t i = 0; i < kLanes; i++) mc5_seq_destroy(cl[i]), mc5_seq_destroy(ls[i]);
   }
 

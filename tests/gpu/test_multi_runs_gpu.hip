@@ -2746,12 +2746,49 @@ static void test_drafter_runs() {
   std::printf("  drafter batched ops (ops_rms_ptrs, ops_add_strided, attn_mtp_many, ink2_mtp_*_many, hy4_dfly_*): 8 seqs bit-exact\n");
 }
 
+// the matvec's tails: a width not a whole number of steps (Q8_0's prefetched wide tile, its last chunks absent) and
+// matrices of 1..4 rows past 8 tokens (Q8_0/BF16's narrow kernel) - every token of an n-token call the bits of n = 1
+static void test_mv_tails() {
+  const uint32_t types[] = {QTYPE_Q8_0, QTYPE_BF16};
+  const uint32_t widths[] = {320, 352, 512};
+  const uint32_t row_counts[] = {1, 2, 3, 4, 16, 192};
+  const uint32_t nts[] = {9, 12, 13, 16, 17, 33, 64};
+  constexpr uint32_t kMaxNt = 64;
+  for (uint32_t ty : types)
+    for (uint32_t cols : widths)
+      for (uint32_t rows : row_counts) {
+        auto hw = make_weights(ty, rows, cols);
+        uint8_t* dw = dev_up(hw);
+        std::vector<float> hx((size_t) kMaxNt * cols);
+        for (auto& v : hx) v = urnd(1.0f);
+        float *dx = dev_up(hx), *dy1 = dev_zero<float>(rows), *dy = dev_zero<float>((size_t) kMaxNt * rows);
+        std::vector<float> want((size_t) kMaxNt * rows);
+        for (uint32_t t = 0; t < kMaxNt; t++) {
+          CHECK(mv_strided(ty, dw, rows, cols, dx + (size_t) t * cols, cols, 1, dy1, rows, nullptr));
+          const auto row = dev_down(dy1, rows);
+          std::memcpy(want.data() + (size_t) t * rows, row.data(), rows * 4);
+        }
+        for (uint32_t nt : nts) {
+          CHECK(hipMemset(dy, 0x5a, (size_t) nt * rows * 4) == hipSuccess);
+          CHECK(mv_strided(ty, dw, rows, cols, dx, cols, nt, dy, rows, nullptr));
+          const auto got = dev_down(dy, (size_t) nt * rows);
+          if (std::memcmp(want.data(), got.data(), got.size() * 4) != 0)
+            std::fprintf(stderr, "  %s %u x %u, %u tokens: not the bits of one token\n", qtype_info(ty)->name, rows,
+                         cols, nt);
+          CHECK(std::memcmp(want.data(), got.data(), got.size() * 4) == 0);
+        }
+        (void) hipFree(dw), (void) hipFree(dx), (void) hipFree(dy1), (void) hipFree(dy);
+      }
+  std::printf("  mv_strided tails (Q8_0/BF16, widths 320/352/512, 1..4/16/192 rows, n=9..64): each token n=1's bits\n");
+}
+
 int main() {
   std::printf("[test_multi_runs_gpu] start\n");
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_multi_runs_gpu] skipped: no GPU\n"), 77;
   test_mv_joint();
   test_mv_wide_multi();
+  test_mv_tails();
   test_lfm3_shortconv_runs();
   test_lfm3_kv_turn_paged();
   test_q4x_qk_and_kv_put_runs();

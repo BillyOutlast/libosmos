@@ -187,7 +187,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
   const AttnCoreDesc ad = attn_desc(f);
   const uint64_t scratch = attn_core_scratch(&ad);
-  /* (xg and eg_h a chunk's rows past the last: mv_group_tok reads an entry's MV_MAX_TOKENS rows) */
+  /* (xg and eg_h a chunk's rows past the last: the matvec path's mv_group_tok reads an entry's MV_MAX_TOKENS rows) */
   const GpuWant want[] = {
       {&f->tok, n * 4}, {&f->h, n * D * F}, {&f->xn, n * D * F}, {&f->y, n * D * F}, {&f->q, n * q * F},
       {&f->gate, n * q * F}, {&f->k, n * kv * F}, {&f->v, n * kv * F}, {&f->qr, n * q * F}, {&f->kr, n * kv * F},

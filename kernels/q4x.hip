@@ -142,9 +142,9 @@ __global__ void combine_norm_kernel(float* __restrict__ h, const float* __restri
 // the tree - mv's sums (mv.h: any tile), so mv_strided's bits - without reading xn back (hc dim F32 a token)
 template <bool COMBINE, quant::Type WT>
 __global__ void hc_norm_inject_kernel(float* __restrict__ h, const float* __restrict__ out,
-                                      const float* __restrict__ inject, uint32_t hc, uint32_t dim, float inject_scale,
+                                      const float* inject, uint32_t hc, uint32_t dim, float inject_scale,
                                       const float* __restrict__ w, float eps, float* __restrict__ xn, Q4xX16 side,
-                                      const uint8_t* __restrict__ winj, float* __restrict__ inj) {
+                                      const uint8_t* __restrict__ winj, float* inj) {  // inject, inj: one buffer
   extern __shared__ float ys[];  // a stream's normed values
   __shared__ float lds[kThreads];
   constexpr uint32_t kLanes = 32, kChunk = quant::kChunk;
