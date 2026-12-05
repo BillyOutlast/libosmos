@@ -389,7 +389,7 @@ class Fetch(unittest.TestCase):
     def test_resumed(self):
         import fetch
         with tempfile.TemporaryDirectory() as d:
-            part = os.path.join(fetch.cache(d, self.entry()), "big.gguf.part")
+            part = os.path.join(fetch.cache(d, self.entry()), f"big.gguf.part-{os.getpid() + 999999}")  # this run's own left-over, pid-collision-proof
             os.makedirs(os.path.dirname(part))
             open(part, "wb").write(self.BODY[:3000])
             s = self.Server(self.BODY)
@@ -427,15 +427,20 @@ class Fetch(unittest.TestCase):
         """two installers fetching one file (both gsq-rco packs share the Engram): each writes its own .part-<pid>;
         a live process's partial is never resumed from, nor touched - fetched whole beside it"""
         import fetch
-        with tempfile.TemporaryDirectory() as d:
-            c = fetch.cache(d, self.entry())
-            os.makedirs(c)
-            live = os.path.join(c, "big.gguf.part-1")  # pid 1: alive, and not this process
-            open(live, "wb").write(self.BODY[:3000])
-            s = self.Server(self.BODY)
-            self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
-            self.assertIsNone(s.asked[0][1])  # no Range: fetched whole
-            self.assertEqual(open(live, "rb").read(), self.BODY[:3000])  # untouched
+        child = subprocess.Popen(["sleep", "60"])
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                c = fetch.cache(d, self.entry())
+                os.makedirs(c)
+                live = os.path.join(c, f"big.gguf.part-{child.pid}")  # a live other process: alive, and not this process
+                open(live, "wb").write(self.BODY[:3000])
+                s = self.Server(self.BODY)
+                self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
+                self.assertIsNone(s.asked[0][1])  # no Range: fetched whole
+                self.assertEqual(open(live, "rb").read(), self.BODY[:3000])  # untouched
+        finally:
+            child.terminate()
+            child.wait()
 
     def test_a_dead_processs_part_is_resumed(self):
         """a stopped run's .part-<pid> (its process gone) is taken over as this run's own and resumed by a Range"""

@@ -67,8 +67,15 @@ def on_disk(models, entry):
     p = os.path.join(cache(models, entry), entry["path"])
     if os.path.exists(p) and os.path.getsize(p) == entry["bytes"]:
         return entry["bytes"]
-    n = max([os.path.getsize(x) for x in _stopped(p) + [_part(p)] if os.path.exists(x)], default=0)
-    return n if n <= entry["bytes"] else 0
+    sizes = []
+    for x in _stopped(p) + [_part(p)]:
+        try:
+            n = os.path.getsize(x)
+        except OSError:
+            continue  # (another run took it first)
+        if n <= entry["bytes"]:
+            sizes.append(n)
+    return max(sizes, default=0)
 
 
 def _asset(entry, d, p):
@@ -90,7 +97,14 @@ def _direct(entry, d, p, opener=None):
     url = f"{HUB}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}"
     part = _part(p)
     if not os.path.exists(part):  # resume a stopped run's partial, taken over as our own (a live one's is its own)
-        stopped = [(os.path.getsize(x), x) for x in _stopped(p) if os.path.getsize(x) <= entry["bytes"]]
+        stopped = []
+        for x in [y for y in _stopped(p) if y != p + ".part"]:
+            try:
+                n = os.path.getsize(x)
+            except OSError:
+                continue  # (another run took it first)
+            if n <= entry["bytes"]:
+                stopped.append((n, x))
         if stopped:
             try:
                 os.replace(max(stopped)[1], part)
