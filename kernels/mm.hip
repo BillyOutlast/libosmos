@@ -194,9 +194,10 @@ bool group_ct(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t
 template <quant::Type T>
 struct GroupPlan {
   static constexpr bool kRm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_XS || T == quant::kQ2_K;
-  static constexpr bool kGemm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_NL || T == quant::kQ4_0 || T == quant::kQ2_0 || T == quant::kNVFP4 ||
-                                T == quant::kIQ3_XXS || T == quant::kQ2_K || T == quant::kQ3_K || T == quant::kIQ2_S || T == quant::kIQ1_S ||
-                                T == quant::kMXFP8 || T == quant::kQ8_0;
+  static constexpr bool kGemm = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_1 || T == quant::kQ6_K ||
+                                T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_0 || T == quant::kQ2_0 ||
+                                T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kQ2_K || T == quant::kQ3_K ||
+                                T == quant::kIQ2_S || T == quant::kIQ1_S || T == quant::kMXFP8 || T == quant::kQ8_0;
 };
 constexpr int kGroupRm = 2, kGroupGemmRm = 2, kGroupGemmRn = 2, kGroupGemmWr = 2, kGroupGemmWc = 4;
 
@@ -342,7 +343,7 @@ constexpr uint32_t kGemmMinTokens = 4 * mm::kTile;  // past it: CT 8's counts
 
 template <quant::Type T, class S = typename Tuned<T>::S>
 bool gemm_takes(const Mats& m, uint32_t cols, uint32_t n) {
-  return kGemm<T> && n > kGemmMinTokens && !odd<T>(cols) && cols / S::kSlab >= (uint32_t) S::kWaves;
+  return kGemm<T> && n > kGemmMinTokens && !odd<T>(cols) && cols >= (uint32_t) S::kSlab;
 }
 // the gemm on a row's own shape (the tile's: a short row's Short, else Tuned) - its sums' order at every count
 template <quant::Type T>
@@ -633,8 +634,19 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
   }
 }
 
-// mm_run_gated_mean's launch: the shape launch_ct takes for the up's rows (the same sums), a matrix the gemm would take
-// refused (the caller's mm_run and q4x_hc_gated_mean then)
+// mm_run_gated_mean's launch: the shape launch_ct takes for the up's rows (the same sums), using gemm_gated_mean_kernel
+// past kGemmMinTokens so up's F32 output is never written or read back
+constexpr int kGmGemmRm = 2, kGmGemmRn = 2, kGmGemmWr = 2, kGmGemmWc = 4;
+
+template <quant::Type T, typename S>
+bool gm_gemm(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
+  constexpr uint32_t BM = mm::kTile * kGmGemmRm * kGmGemmWr, BN = mm::kTile * kGmGemmRn * kGmGemmWc;
+  mm::gemm_gated_mean_kernel<T, S, kGmGemmRm, kGmGemmRn, kGmGemmWr, kGmGemmWc>
+      <<<dim3((gm.dim + BM - 1) / BM, 1, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) w, cols,
+                                                                          (const _Float16*) x16, n, gm);
+  return hipGetLastError() == hipSuccess;
+}
+
 template <quant::Type T, int CT, typename S>
 bool gm_shape(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
   const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
@@ -648,7 +660,9 @@ bool gm_ct(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::
   const uint32_t rows = gm.hc * gm.dim;
   const Mats m = {{w, nullptr}, {rows, 0}, {nullptr, nullptr}, {rows, 0}};
   if constexpr (kGemm<T>)
-    if (gemm_on<T>(m, cols, n)) return false;
+    if (gemm_on<T>(m, cols, n))
+      return cols < kShortCols ? gm_gemm<T, typename Short<T>::S>(w, cols, x16, n, gm, s)
+                               : gm_gemm<T, typename Tuned<T>::S>(w, cols, x16, n, gm, s);
   if (odd<T>(cols)) return gm_shape<T, CT, typename Odd<T>::S>(w, cols, x16, n, gm, s);
   return cols < kShortCols ? gm_shape<T, CT, typename Short<T>::S>(w, cols, x16, n, gm, s)
                            : gm_shape<T, CT, typename Tuned<T>::S>(w, cols, x16, n, gm, s);

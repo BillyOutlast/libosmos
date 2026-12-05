@@ -8313,6 +8313,37 @@ no extra 2 GB file. `int8` decode beats `--no-int8` (`44.6 / 60.2` vs `42.8 / 57
   plain), first token p50 **1.42 s** / p95 **17.19 s**, turn done p50 **14.32 s** / p95 **30.69 s**.
 - Qwen3.8 regression check: `test_engine_q4x_gpu` and all five `test_q4x_*_gpu` component tests pass unchanged.
 
+
+### 0.24.1: Qwen4 prompt processing, multi-lane drafting, int8 experts to 16 tokens (2026-12-04)
+
+A 0-ULP throughput release: every change keeps each token's sums in the order `0.24.0` summed them, so the bar is
+hashes, not quality evals.
+
+**where the prompt time went (Qwen4):** 61% of Qwen4's expert layers are Q5_K / Q6_K / IQ4_XS, which `0.24.0` ran on the
+group tile (`group_ct`) at every count; the group GEMM now takes them past `MM_BATCH_TOKENS`. With the attention cores
+(wave 0's softmax, the `ks` / `vt` union, the whole-kernel's 8 waves) and the dense prefix (positions whose blocks the
+indexer picks whole skip `runs_ix_pick`: `ix_pick_body` keeps every block when `nv <= blocks`, so the dense key list is
+the picked one), prefill is **+29–31%** at 4K–128K. Qwen3.8's experts are IQ3_XXS (no group GEMM): +11% at 32K, from
+the shared attention and norm work. MiniCPM5's prompt is dense attention-bound: flat.
+
+**the same sums:**
+- short rows on the GEMM: the tile sums `part[0] + ... + part[W-1]` with waves past the slabs holding `+0`; the GEMM's
+  `run + 0.0f` is that sum (the `+0.0f` cannot change a value accumulated from `+0`, so it is no check of its own: token 0
+  of the short-K test is compared to n = 1 instead).
+- Q8_0's 64-bit code load and Q5_K's branchless decode give each value's own bits (`mul((float) q, d)`; Q5_K's
+  `d·sc·q` 22 bits, exact in F32), then the same FMA chain.
+- int8 experts at 16 tokens: the kernels clamp input rows to the entry's count and store `t < cnt` only, so no buffer
+  sized for 8 rows is read past; `route_tok_max_entries` bounds entries by `sum ceil(c / chunk)` over `n_exp`.
+
+**drafting across lanes:** a round seeds its drafting lanes in one `oseq_seed_all`. A seed writes its positions' drafter
+rows and moves the cursor to `to` (`df_cursor_advance`; MTP: `pend`, `mtp_own = max`), so seeding a range twice is
+seeding it once - which is what lets a refused batch fall back to each lane alone (`round.c`), failing only the lanes
+that refuse alone (`test_mc5_dspark_gpu`'s refused-batch block; a mutant moving `df_lo` on a re-seed is caught there).
+
+**checked (2026-12-04, `performance`):** `decode_bench --against` `v0.24.0` on all seven packs plus Qwen4's standalone
+MTP (1 and 8 streams, plain and drafted) and 32K prompts on Qwen4 / Qwen3.8 / MiniCPM5: 12/12 bit-exact; `make
+gpu-tests` 120 / 0 / 4 skipped; CI host + sanitizers in podman and on GitHub.
+
 ### DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (gsq-rco-coder, gsq-rco-coder-uncensored)
 
 Two installer packs for the DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder backbone at native **1M**

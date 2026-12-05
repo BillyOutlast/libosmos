@@ -49,6 +49,8 @@ struct Mc5Forward
   bool *in_joint; /* a tensor's device bytes inside a joint (not freed alone) */
   Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
   void *st;       /* the step's stream */
+  void *s2;       /* decode shared-expert side stream (non-blocking), overlapped with routed experts */
+  hipEvent_t e_sh_in, e_sh_out;
   void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
   AttnCore *attn; /* GQA over the paged Q8_0 rows, the value gate: spans on reads, dec16 chunks on decodes */
   float *attn_scratch;
@@ -166,6 +168,7 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
 /* every layer's joints made (hip_mc5_layer.c); a joint's launches over n tokens of x, member m's output into dsts[m] */
 bool mc5_joints_make(Mc5Forward *f);
 bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
+bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st);
 /* the drafter made (hip_mc5_draft.c): its taps checked against these layers, its file uploaded, its buffers */
 bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err);
 

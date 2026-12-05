@@ -88,6 +88,9 @@ typedef struct OsmosFamily
   uint32_t (*round_tokens)(const void *eng); /* or NULL: facts.round_tokens (decode round's most tokens) */
   bool (*kv_full)(const void *eng); /* true iff the last step/load/draft failed due to shared KV pool exhaustion */
   uint32_t (*seq_pages)(const void *seq); /* physical KV pages currently held by seq */
+  /* optional batched drafter seeding for n distinct sequences (NULL: loops seed per sequence) */
+  bool (*seed_all)(void *eng, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
+                   char err[OSMOS_ERR]);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */

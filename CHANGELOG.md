@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.24.1]: Qwen4 prompt processing +30%, multi-lane drafting, and int8 decode experts to 16 tokens - every hash unchanged
+
+A throughput release on `0.24.0`: 0-ULP kernel and scheduling work aimed at `qwen4-35b-a3b` (`q4x`) and `minicpm5`
+(`mc5`). Every pack's ids hash the same as `v0.24.0`: all seven packs plus Qwen4's standalone-MTP setup, plain and
+drafted, 1 and 8 streams, and 32K prompts on Qwen4, Qwen3.8 and MiniCPM5 (12/12); full GPU suite 120 passed, 0 failed,
+4 skipped (models or hardware not on the box), the same as `v0.24.0`.
+
+- **Measured (`decode_bench`, 2K prompt / 128 decode, 32K, `performance`):**
+  - `qwen4-35b-a3b` prefill **1,811 / 1,667 / 1,486 tok/s** at 4K / 32K / 128K (`v0.24.0`: 1,384 / 1,282 / 1,154,
+    **+29–31%**); a 32K prompt's first token 25.3 s → 19.5 s. Decode plain 42.1 / 67.4 / 91.5 / 151.0 tok/s and
+    drafted 62.9 / 94.5 / 116.6 / 179.0 tok/s at 1 / 2 / 4 / 8 streams (+0.2–3.0% / +1.4–4.7%).
+  - Depth sweep (one `osmos-serve --no-slots` a depth, shipped settings, one non-repeating text, `0 → D`):
+    `qwen4-35b-a3b` **1,834 / 1,721 / 1,683 / 1,619 / 1,518 / 1,343 tok/s** at 4K / 16K / 32K / 64K / 128K / 256K
+    (**+29–33%** on its `v0.24.0` row), decode at depth within 1–2%; `minicpm5` 3,314 … 459 tok/s (+1–3%).
+  - Session replay (`session_bench --fast`, sampled): `qwen4-35b-a3b` **64.6** / 44.6 plain tok/s, 17.2 s wall
+    (19.3 s); `minicpm5` 67.3 / 58.8 tok/s, 15.4 s; 8/8 drafted == plain on both.
+  - `qwen38-ud-iq3_xxs` (the same engine, IQ3_XXS experts): 32K prompt +11% (36.2 s → 32.7 s first token).
+  - `minicpm5`: decode plain 62.9 / 98.5 / 138.2 / 181.4, drafted 88.1 / 127.4 / 170.6 / 219.8 tok/s (+0.3–5.1%);
+    prefill flat (+1%).
+- **Matvec (`kernels/mv.h`, `kernels/quant.h`):** Q8_0's 8 codes a 64-bit load; the wide tile's Q8_0 weight fetch
+  overlapped with its LDS barrier (t-outer, 3x12 at 94 / 3x16 at 118 VGPRs, no spills; 3x16 whenever it needs fewer
+  tiles); the narrow kernel for Q8_0 and BF16 matrices of 1–4 rows.
+- **Matrix cores (`kernels/mm.h`, `kernels/mm.hip`):** branchless Q5_K `decode_h` / 128-bit `decode_hn`; the group GEMM
+  for Q5_K, Q6_K and IQ4_XS (61% of Qwen4's expert layers); the GEMM for short rows (columns down to one slab, its
+  sum the tile's); `gemm_gated_mean_kernel`, the prompt's mixer up and gated mean in one launch (no F32 up written).
+- **Int8 experts and routing (`kernels/q8*.h`, `kernels/q8.hip`, every family's MoE):** `Q8_MAX_TOKENS` 8 → 16 (9..12
+  and 13..16 buckets), 64-bit weight and input loads, `route_tok_max_entries` capping the by-count grid (no empty
+  launches) in `ds4` / `hy4` / `ink2` / `mc5` / `q4x`; Qwen4's inline MTP head drafts through `route_tok` +
+  `q8_experts` (`mtp_exp_tab`) - drafts can differ from `0.24.0`'s f16 path, verify cannot (drafted == plain), and
+  acceptance held (55.4% / 77.7% at 1 / 8 streams against 53.4% / 77.7%).
+- **MiniCPM5 (`src/mc5/`):** the shared expert on a side stream during decode, ordered by two events.
+- **Qwen (`kernels/q4x*.hip`, `src/q4x/`):** Q8_0 `q4x_hc_norm_inject_t`; `combine_norm` / `hc_norm` without scratch;
+  DeltaNet's width-3 conv without spills (240 B → 0 B scratch).
+- **Attention (`kernels/attn_core_heads.h`, `src/q4x/hip_q4x_layers.c`):** wave 0's Q·Kᵀ and softmax, `ks` / `vt` one
+  LDS union, double-buffered `row_s`; an 8-wave `fa_whole_kernel` without spills; Qwen's dense prefix (positions whose
+  blocks the indexer would pick whole) attended without `runs_ix_pick`.
+- **Drafting across lanes (`src/run/hip_engine_seq.c`, `tools/serve/round.c`, `src/dflash/`):** `oseq_seed_all` seeds
+  every drafting lane of a round in one call (`q4x_mtp_seed_all`, `mc5_dspark_seed_all`, `q4x_df_ring_runs`,
+  `df_seed_lanes`; other families loop `seed`); a register-resident `q4x_df_markov_pick`. A refused batch seeds each
+  lane again on its own, so one lane's failure fails only that lane (a seed twice is the same seed); a single MTP run
+  past the step is refused, not recursed.
+- **Tests:** `test_multi_runs` (matvec widths 320 / 352 / 512 and 1–4 rows past 8 tokens, every token n = 1's bits),
+  `test_gated_mean` (dims 80 / 144 / 176, short-K Q6_K, each token against n = 1), `test_mc5_dspark` (a batch with
+  one lane refused, the rest seeded alone), plus the PR's own (`test_mm`, `test_q8_experts`, `test_attn_core_qwen`,
+  `test_q4x_conv_sum`, `test_q4x_dflash_ops`, `test_hc_norm_inject`); each new check caught a mutant.
+- **Docs:** README depth-sweep, pure-decode and session rows for `qwen4-35b-a3b` and `minicpm5` on `0.24.1`; the
+  depth, multi-stream and session charts.
+
 ## [0.24.0]: Qwen4-35B-A3B, day one - UD-Q4_K_M with streamed lossless BF16 Engram and inline MTP, 1M native
 
 `qwen4exp` extended for Qwen4-35B-A3B (35B total, ~3B active; 40 backbone layers in 10 × (3 DeltaNet + 1 QSA) + 1 inline

@@ -230,4 +230,5 @@ const OsmosFamily osmos_hy4 = {
     NULL,
     e_kv_full,
     s_pages,
+    NULL,
 };

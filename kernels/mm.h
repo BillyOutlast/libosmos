@@ -97,7 +97,8 @@ struct Silu {
 #define RUN_MAX 4
 #endif
 template <quant::Type T>
-constexpr bool kRuns = T == quant::kQ4_K || T == quant::kIQ3_XXS || T == quant::kIQ4_NL || T == quant::kIQ4_XS;
+constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kIQ3_XXS || T == quant::kIQ4_NL ||
+                       T == quant::kIQ4_XS;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
@@ -306,7 +307,8 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
   }
   f8 run[RM][RN], acc[RM][RN];
-  const uint32_t slabs = cols / SL;  // >= W (the launch's): every partition a slab at least
+  const uint32_t slabs = cols / SL;
+  const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
   auto decode = [&](uint32_t k0, h8* out) {
 #pragma unroll
     for (int c = 0; c < CH; c++) {
@@ -339,7 +341,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     const bool more_p = sl + W < slabs;
     const int np = more_p ? p : p + 1;
     const uint32_t nsl = more_p ? sl + W : (uint32_t) np;
-    const bool next = np < W;
+    const bool next = np < nparts;
     h8 v[CH];
     if (next) decode(nsl * SL, v);
     const _Float16* lds = lds2[cur];
@@ -373,7 +375,10 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
       if (r >= rows) continue;
       for (int e = 0; e < 8; e++) {
         const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
-        if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = run[i][j][e] * sc;
+        if (t < n) {
+          const float v = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
+          y[(uint64_t) t * ys + r + osmos_acc_row(e)] = v * sc;
+        }
       }
     }
 }
@@ -713,6 +718,125 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint
       const float v = sum[ct][j] / (float) gm.hc;
       gm.out[(uint64_t) t * gm.dim + d] = v;
       if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+    }
+}
+
+// prompt-sized GEMM for the hyper-connection mixer's up + gated mean: gemm_kernel's exact partition schedule per
+// stream, accumulating sum += xn * sigmoid(up) in stream order without materializing up's F32 output (0-ULP identical
+// to mm_run + q4x_hc_gated_mean)
+template <quant::Type T, class S, int RM, int RN, int WR, int WC>
+__global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __restrict__ w, uint32_t cols,
+                                                              const _Float16* __restrict__ x16, uint32_t n,
+                                                              GatedMean gm) {
+  static_assert(WR * WC * kWave == 256, "8 waves");
+  constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
+  constexpr int RL = SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;
+  static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
+  const uint32_t d0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  if (d0 >= gm.dim) return;
+  const int wave = threadIdx.x / kWave;
+  const int wr = wave / WC, wc = wave % WC;
+  const _Float16* xb[RN];
+  bool live[RN];
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t0 = c0 + (wc * RN + j) * kTile;
+    live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
+  }
+  const uint32_t slabs = cols / SL;
+  const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
+  f8 sum[RM][RN];
+  for (int i = 0; i < RM; i++)
+    for (int j = 0; j < RN; j++) sum[i][j] = f8{};
+  auto put = [&](_Float16* buf, const h8* v) {
+#pragma unroll
+    for (int c = 0; c < CH; c++) {
+      const int d = threadIdx.x + 256 * c, r = d / CPR, ck = d % CPR;
+      *(h8*) (buf + r * RL + ck * quant::kChunk) = v[c];
+    }
+  };
+  for (uint32_t s = 0; s < gm.hc; s++) {
+    const uint32_t row0 = s * gm.dim + d0, row_end = (s + 1) * gm.dim;
+    auto decode = [&](uint32_t k0, h8* out) {
+#pragma unroll
+      for (int c = 0; c < CH; c++) {
+        const int d = threadIdx.x + 256 * c, r = d / CPR, ck = d % CPR;
+        const uint32_t row = row0 + r < row_end ? row0 + r : row_end - 1;
+        int kk;
+        out[c] = quant::decode_h<T>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+      }
+    };
+    f8 run[RM][RN], acc[RM][RN];
+    for (int i = 0; i < RM; i++)
+      for (int j = 0; j < RN; j++) acc[i][j] = f8{};
+    {
+      h8 v[CH];
+      decode(0, v);
+      put(lds2[0], v);
+    }
+    __syncthreads();
+    int p = 0, cur = 0;
+    uint32_t sl = 0;
+    for (;;) {
+      const uint32_t k0 = sl * SL;
+      const bool more_p = sl + W < slabs;
+      const int np = more_p ? p : p + 1;
+      const uint32_t nsl = more_p ? sl + W : (uint32_t) np;
+      const bool next = np < nparts;
+      h8 v[CH];
+      if (next) decode(nsl * SL, v);
+      const _Float16* lds = lds2[cur];
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        osmos_fa a[RM];
+        osmos_fb b[RN];
+        for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+        for (int j = 0; j < RN; j++) b[j] = osmos_load_b(xb[j] + (uint64_t) (k0 / kTile + g) * kFrag);
+        for (int j = 0; j < RN; j++)
+          if (live[j])
+            for (int i = 0; i < RM; i++) acc[i][j] = osmos_mma(a[i], b[j], acc[i][j]);
+      }
+      if (!more_p) {
+        for (int i = 0; i < RM; i++)
+          for (int j = 0; j < RN; j++) {
+            if (p == 0) run[i][j] = acc[i][j];
+            else
+              for (int e = 0; e < 8; e++) run[i][j][e] += acc[i][j][e];
+            acc[i][j] = f8{};
+          }
+      }
+      if (!next) break;
+      put(lds2[cur ^ 1], v);
+      __syncthreads();
+      cur ^= 1, p = np, sl = nsl;
+    }
+    for (int j = 0; j < RN; j++)
+      for (int i = 0; i < RM; i++) {
+        const uint32_t d_base = d0 + (wr * RM + i) * kTile;
+        if (d_base >= gm.dim) continue;
+        for (int e = 0; e < 8; e++) {
+          const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
+          if (t < n) {
+            const float g = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
+            sum[i][j][e] += gm.xn[((uint64_t) t * gm.hc + s) * gm.dim + d_base + osmos_acc_row(e)] * sigmoid(g);
+          }
+        }
+      }
+    if (s + 1 < gm.hc) __syncthreads();  // lds2[0] free for the next stream
+  }
+  for (int j = 0; j < RN; j++)
+    for (int i = 0; i < RM; i++) {
+      const uint32_t d_base = d0 + (wr * RM + i) * kTile;
+      if (d_base >= gm.dim) continue;
+      for (int e = 0; e < 8; e++) {
+        const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
+        const uint32_t d = d_base + osmos_acc_row(e);
+        if (t < n) {
+          const float v = sum[i][j][e] / (float) gm.hc;
+          gm.out[(uint64_t) t * gm.dim + d] = v;
+          if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+        }
+      }
     }
 }
 

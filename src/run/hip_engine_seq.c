@@ -138,6 +138,28 @@ bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
   return engine_named(s->e->fam, err, s->e->fam->seed(s->e->impl, s->impl, from, to, err));
 }
 
+bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!s || !from || !to || !n || !s[0] || !osmos_block(s[0]->e))
+    return osmos_fail(err, "no sequences, bounds or drafter");
+  Osmos *e = s[0]->e;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    if (!s[i] || s[i]->e != e)
+      return osmos_fail(err, "a sequence not this engine's");
+    for (uint32_t j = 0; j < i; j++)
+      if (s[j] == s[i])
+        return osmos_fail(err, "a sequence twice");
+  }
+  if (e->fam->seed_all)
+    return engine_named(e->fam, err, e->fam->seed_all(e->impl, s, from, to, n, err));
+  for (uint32_t i = 0; i < n; i++)
+    if (!engine_named(e->fam, err, e->fam->seed(e->impl, s[i]->impl, from[i], to[i], err)))
+      return false;
+  return true;
+}
+
 int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[OSMOS_MAX_BLOCK],
                float conf[OSMOS_MAX_BLOCK], char err[OSMOS_ERR])
 {

@@ -75,7 +75,34 @@ __global__ void conv_run_kernel(const float* x, uint32_t n_tok, uint32_t ch, con
 }
 
 // after each of the step's last `keep` tokens, the last h of x' up to it into its ring slot, a channel a thread: the
-// slot read (cur) first, whole, into registers - a later token's slot may be it
+// slot read (cur) first, whole, into registers - a later token's slot may be it. Specialized for H = 3 (DeltaNet's
+// taps == 4, dilation == 1) so old[3] stays in 3 VGPRs instead of spilling old[kMaxHist] (240 B) to scratch
+template <uint32_t H>
+__device__ inline void conv_hist_fixed_body(uint32_t c, const float* x, uint32_t n_tok, uint32_t ch, float* ring,
+                                            uint32_t slots, uint32_t cur, uint32_t keep) {
+  const uint64_t slot = (uint64_t) H * ch;
+  float old[H];
+#pragma unroll
+  for (uint32_t k = 0; k < H; k++) old[k] = ring[cur * slot + (uint64_t) k * ch + c];
+  for (uint32_t t = n_tok - keep; t < n_tok; t++) {
+    float* dst = ring + (uint64_t) ((cur + 1 + t) % slots) * slot + c;
+#pragma unroll
+    for (uint32_t k = 0; k < H; k++) {
+      const uint32_t at = t + 1 + k;
+      float v;
+      if (at >= H) {
+        v = x[(uint64_t) (at - H) * ch + c];
+      } else {
+        v = old[0];
+#pragma unroll
+        for (uint32_t m = 1; m < H; m++)
+          if (at == m) v = old[m];
+      }
+      dst[(uint64_t) k * ch] = v;
+    }
+  }
+}
+
 __device__ inline void conv_hist_body(uint32_t c, const float* x, uint32_t n_tok, uint32_t ch, uint32_t h, float* ring,
                                       uint32_t slots, uint32_t cur, uint32_t keep) {
   const uint64_t slot = (uint64_t) h * ch;
@@ -86,6 +113,14 @@ __device__ inline void conv_hist_body(uint32_t c, const float* x, uint32_t n_tok
       const uint32_t at = t + 1 + k;  // in x', the token's last h
       ring[(cur + 1 + t) % slots * slot + (uint64_t) k * ch + c] = at < h ? old[at] : x[(uint64_t) (at - h) * ch + c];
     }
+}
+
+template <uint32_t H>
+__global__ void conv_hist_fixed_kernel(const float* x, uint32_t n_tok, uint32_t ch, float* ring, uint32_t slots,
+                                       uint32_t cur, uint32_t keep) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= ch) return;
+  conv_hist_fixed_body<H>(c, x, n_tok, ch, ring, slots, cur, keep);
 }
 
 __global__ void conv_hist_kernel(const float* x, uint32_t n_tok, uint32_t ch, uint32_t h, float* ring, uint32_t slots,
@@ -139,6 +174,15 @@ __global__ void conv_runs_kernel(ConvBatch<N> b, uint32_t ch, uint32_t taps, uin
   if (i >= (uint64_t) run.n_tok * ch) return;
   const uint32_t h = (taps - 1) * dil;
   conv_elem(i, run.x, ch, taps, dil, w, run.ring + (uint64_t) run.cur * h * ch, run.y);
+}
+
+template <uint32_t H, uint32_t N>
+__global__ void conv_hist_fixed_runs_kernel(ConvBatch<N> b, uint32_t ch, uint32_t slots) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= ch) return;
+  const Q4xConvRun& run = b.r[blockIdx.y];
+  const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
+  conv_hist_fixed_body<H>(c, run.x, run.n_tok, ch, run.ring, slots, run.cur, keep);
 }
 
 template <uint32_t N>
@@ -303,7 +347,10 @@ bool launch_conv_n(const Q4xConvRun* runs, uint32_t m, uint32_t ch, uint32_t tap
           b.r[0].x, b.r[0].n_tok, ch, taps, dilation, w, b.r[0].ring + (uint64_t) b.r[0].cur * h * ch, b.r[0].y);
     if (!ok()) return false;
     const uint32_t k = b.r[0].n_tok < slots ? b.r[0].n_tok : slots;
-    conv_hist_kernel<<<grid(ch), kThreads, 0, s>>>(b.r[0].x, b.r[0].n_tok, ch, h, b.r[0].ring, slots, b.r[0].cur, k);
+    if (h == 3)
+      conv_hist_fixed_kernel<3><<<grid(ch), kThreads, 0, s>>>(b.r[0].x, b.r[0].n_tok, ch, b.r[0].ring, slots, b.r[0].cur, k);
+    else
+      conv_hist_kernel<<<grid(ch), kThreads, 0, s>>>(b.r[0].x, b.r[0].n_tok, ch, h, b.r[0].ring, slots, b.r[0].cur, k);
     return ok();
   }
   if (taps == 4 && dilation == 1)
@@ -311,7 +358,10 @@ bool launch_conv_n(const Q4xConvRun* runs, uint32_t m, uint32_t ch, uint32_t tap
   else
     conv_runs_kernel<N><<<dim3(grid((uint64_t) max_tok * ch), m), kThreads, 0, s>>>(b, ch, taps, dilation, w);
   if (!ok()) return false;
-  conv_hist_runs_kernel<N><<<dim3(grid(ch), m), kThreads, 0, s>>>(b, ch, h, slots);
+  if (h == 3)
+    conv_hist_fixed_runs_kernel<3, N><<<dim3(grid(ch), m), kThreads, 0, s>>>(b, ch, slots);
+  else
+    conv_hist_runs_kernel<N><<<dim3(grid(ch), m), kThreads, 0, s>>>(b, ch, h, slots);
   return ok();
 }
 

@@ -206,6 +206,29 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return e->df ? q4x_dflash_seed(e->f, s, from, to, err) : q4x_mtp_seed(e->f, s, from, to, err);
 }
 
+static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
+                       char err[OSMOS_ERR])
+{
+  Eng *e = p;
+  if (e->df)
+  {
+    for (uint32_t i = 0; i < n; i++)
+      if (!q4x_dflash_seed(e->f, oseq_impl(seqs[i]), from[i], to[i], err))
+        return false;
+    return true;
+  }
+  Q4xSeq *s[Q4X_MAX_RUNS];
+  for (uint32_t at = 0; at < n; at += Q4X_MAX_RUNS)
+  {
+    const uint32_t k = n - at < Q4X_MAX_RUNS ? n - at : Q4X_MAX_RUNS;
+    for (uint32_t i = 0; i < k; i++)
+      s[i] = oseq_impl(seqs[at + i]);
+    if (!q4x_mtp_seed_all(e->f, s, from + at, to + at, k, err))
+      return false;
+  }
+  return true;
+}
+
 static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
                    char err[OSMOS_ERR])
 {
@@ -263,4 +286,5 @@ const OsmosFamily osmos_q4x = {
     e_round_tokens,
     e_kv_full,
     s_pages,
+    s_seed_all,
 };

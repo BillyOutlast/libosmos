@@ -60,8 +60,8 @@ int main() {
   for (uint32_t t = 0; t < T; t++) ids[t] = (int32_t) fid[t];
   for (int q8 = 0; q8 < 2; q8++) {
     Mc5Options o = {};
-  o.max_tokens = T, o.max_ctx = T + 64, o.logit_rows = 8, o.budget = FIT_BUDGET_NOW, o.dspark = df, o.dspark_q8 = q8;
-  o.kv_tokens = 8 * (T + 64 + KV_PAGE_TOKENS);  // (the lanes' check: five sequences at once)
+  o.max_tokens = T, o.max_ctx = T + 64, o.logit_rows = 32, o.budget = FIT_BUDGET_NOW, o.dspark = df, o.dspark_q8 = q8;
+  o.kv_tokens = 9 * (T + 64 + KV_PAGE_TOKENS);  // (the lanes' check: s, 4 lanes, and 4 clones at once)
   Mc5Forward* f = mc5_forward_create(w, &o, err);
   if (!f) std::printf("  refused: %s\n", err);
   CHECK(f);
@@ -150,7 +150,66 @@ int main() {
     }
     std::printf("  %u lanes drafted together (positions %u .. %u, order mixed): each the bits of drafting it alone\n",
                 kLanes, lens[0], lens[kLanes - 1]);
-    for (uint32_t i = 0; i < kLanes; i++) mc5_seq_destroy(ls[i]);
+    // batched seeding (mc5_dspark_seed_all): step all 4 lanes together with varying counts, rollback different tails,
+    // seed together in mixed order vs individually on clones -> bit-exact drafts and confidences
+    Mc5Seq* cl[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) {
+      cl[i] = mc5_seq_create(f, err);
+      CHECK(cl[i]);
+      Mc5Seq* const one[1] = {cl[i]};
+      CHECK(mc5_seq_prompt(cl[i], lens[i]) && mc5_step_read(f, one, &lens[i], 1, ids.data(), err));
+      CHECK(mc5_dspark_seed(f, cl[i], 0, (int32_t) lens[i], err));
+    }
+    const uint32_t step_n[kLanes] = {5, 3, 6, 4};
+    const uint32_t keep_n[kLanes] = {3, 3, 2, 1};
+    std::vector<int32_t> batch_tok;
+    for (uint32_t i = 0; i < kLanes; i++)
+      for (uint32_t t = 0; t < step_n[i]; t++) batch_tok.push_back(ids[lens[i] + t]);
+    // individual seed on clones
+    CHECK(mc5_step_runs(f, cl, step_n, kLanes, batch_tok.data(), err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      CHECK(mc5_seq_rollback(cl[i], step_n[i] - keep_n[i]));
+      CHECK(mc5_dspark_seed(f, cl[i], (int32_t) lens[i], (int32_t) (lens[i] + keep_n[i]), err));
+      y[i] = ids[lens[i] + keep_n[i]];
+      an[i] = mc5_dspark_draft(f, cl[i], y[i], kBlock, 0.0f, 0.0f, alone[i], ac[i], err);
+      CHECK(an[i] > 0);
+    }
+    // batched seed in mixed order on ls
+    CHECK(mc5_step_runs(f, ls, step_n, kLanes, batch_tok.data(), err));
+    int32_t s_from[kLanes], s_to[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) {
+      CHECK(mc5_seq_rollback(ls[i], step_n[i] - keep_n[i]));
+      const uint32_t j = order[i];
+      os[i] = ls[j], s_from[i] = (int32_t) lens[j], s_to[i] = (int32_t) (lens[j] + keep_n[j]), oy[i] = y[j];
+    }
+    Mc5Seq* dup[2] = {ls[0], ls[0]};
+    int32_t dfrom[2] = {(int32_t) lens[0], (int32_t) lens[0]}, dto[2] = {(int32_t) (lens[0] + 1), (int32_t) (lens[0] + 1)};
+    CHECK(!mc5_dspark_seed_all(f, dup, dfrom, dto, 2, err));  // duplicate sequence refused
+    CHECK(mc5_dspark_seed_all(f, os, s_from, s_to, kLanes, err));
+    std::memset(together, 0, sizeof together), std::memset(tc, 0, sizeof tc);
+    CHECK(mc5_dspark_draft_all(f, os, oy, kLanes, kBlock, 0.0f, 0.0f, &together[0][0], &tc[0][0], kBlock, tn, err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      const uint32_t j = order[i];
+      CHECK(tn[i] == an[j] && std::memcmp(together[i], alone[j], sizeof alone[j]) == 0 &&
+            std::memcmp(tc[i], ac[j], sizeof ac[j]) == 0);
+    }
+    std::printf("  %u lanes seeded together (mc5_dspark_seed_all, varying rollbacks & mixed order): bit-exact\n", kLanes);
+    // the serve round's recovery (tools/serve/round.c): one lane's positions refused fails the batch; each lane then
+    // seeded alone - the good ones again over rows the batch already wrote - and the drafts still each lane's own bits
+    int32_t bad_to[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) bad_to[i] = s_to[i];
+    bad_to[1] = mc5_seq_position(os[1]) + 1;  // past its position
+    CHECK(!mc5_dspark_seed_all(f, os, s_from, bad_to, kLanes, err));
+    for (uint32_t i = 0; i < kLanes; i++) CHECK(mc5_dspark_seed(f, os[i], s_from[i], bad_to[i], err) == (i != 1));
+    std::memset(together, 0, sizeof together), std::memset(tc, 0, sizeof tc);
+    CHECK(mc5_dspark_draft_all(f, os, oy, kLanes, kBlock, 0.0f, 0.0f, &together[0][0], &tc[0][0], kBlock, tn, err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      const uint32_t j = order[i];
+      CHECK(tn[i] == an[j] && std::memcmp(together[i], alone[j], sizeof alone[j]) == 0 &&
+            std::memcmp(tc[i], ac[j], sizeof ac[j]) == 0);
+    }
+    std::printf("  a batch with one lane refused: the rest seeded alone again, each draft its own bits\n");
+    for (uint32_t i = 0; i < kLanes; i++) mc5_seq_destroy(cl[i]), mc5_seq_destroy(ls[i]);
   }
 
   mc5_seq_destroy(s);

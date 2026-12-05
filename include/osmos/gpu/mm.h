@@ -225,8 +225,8 @@ mm_run_gated_mean
   the hyper-connection mixer's up (hc dim rows: hc streams of dim) with q4x_hc_gated_mean as its epilogue: out[t][d]
   = (sum over s in order of xn[t][s][d] sigmoid(up_t[s dim + d])) / hc - mm_run then q4x_hc_gated_mean, the same
   bits - and its f16 into out16 (dim wide, token t at row row0 + t; NULL: none) for the next matmul; up's F32 output
-  never stored. out16 must not be x16 (other blocks still read it). false - nothing launched, the caller's two calls
-  then - for a matrix the gemm would take or a type it has no epilogue for (Q8_0 alone: the mixers' up).
+  never stored. out16 must not be x16 (other blocks still read it). false - nothing launched - for a type without the
+  epilogue (Q8_0 alone: the mixers' up) or a shape mm_run refuses.
 
 mm_x16_heads
   every head's slice of n rows (row t at x + t xs; head h's cols values at h hs of it) to its own tiled x16, in one

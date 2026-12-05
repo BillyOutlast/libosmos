@@ -10,7 +10,7 @@ extern "C" {
 }
 
 static_assert(LANE_Q8_VALUES == q8::kWave, "q8_round: a lane a value of a block");
-static_assert(MV_MAX_TOKENS == 8, "q8_group_tok instantiates 1 .. 8 tokens");
+static_assert(Q8_MAX_TOKENS == 16, "q8_group_tok instantiates up to 16 tokens");
 
 namespace q8 {
 
@@ -83,44 +83,66 @@ bool by_lanes(const void* const* w, const int32_t* cnt, const int32_t* xrow, con
 template <quant::Type T>
 bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n, uint32_t max_cnt,
                uint32_t rows, uint32_t cols, const int8_t* q, const float* d, float* y, uint32_t ys, bool exact,
-               bool by_count, hipStream_t s) {
+               bool by_count, uint32_t max_entries, hipStream_t s) {
   if (cols % quant::Block<T>::values) return false;  // whole blocks of the type (Qwen's down: 640 of IQ4_NL)
   bool ok = true;
   if (exact && by_count) {
-    ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 2 && n >= 2) ok = ok && by_lanes<T, 2, 1>(w, cnt, xrow, xin, n / 2, rows, cols, q, d, y, ys, s);
+    const uint32_t cap = max_entries && max_entries < n ? max_entries : n;
+    const auto lim = [&](uint32_t lo) {
+      const uint32_t m = n / lo;
+      return m < cap ? m : cap;
+    };
+    ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, cap, rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 2 && n >= 2) ok = ok && by_lanes<T, 2, 1>(w, cnt, xrow, xin, lim(2), rows, cols, q, d, y, ys, s);
     if (max_cnt >= 3 && n >= 3) {
-      const uint32_t m = n / 3;
+      const uint32_t m = lim(3);
       ok = ok && (max_cnt == 3 ? by_lanes<T, 3, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s)
                                : by_lanes<T, 4, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s));
     }
     if (max_cnt >= 5 && n >= 5) {
-      const uint32_t m = n / 5;
-      switch (max_cnt) {
+      const uint32_t m = lim(5);
+      const uint32_t top5 = max_cnt < 8 ? max_cnt : 8;
+      switch (top5) {
 #define TOK(nt) \
-  case nt: return ok && by_lanes<T, nt, 4>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s);
+  case nt: ok = ok && by_lanes<T, nt, 4>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s); break;
         TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
       }
     }
+    if (max_cnt >= 9 && n >= 9) ok = ok && by_lanes<T, 12, 8>(w, cnt, xrow, xin, lim(9), rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 13 && n >= 13) ok = ok && by_lanes<T, 16, 12>(w, cnt, xrow, xin, lim(13), rows, cols, q, d, y, ys, s);
     return ok;
   }
   if (exact) {
     ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
-    switch (max_cnt) {
+    if (max_cnt >= 2) {
+      const uint32_t top2 = max_cnt < 8 ? max_cnt : 8;
+      switch (top2) {
 #define TOK(nt) \
-  case nt: return ok && by_lanes<T, nt, 1>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
-      TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
+  case nt: ok = ok && by_lanes<T, nt, 1>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s); break;
+        TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
-      default: return ok;
+        default: return false;
+      }
     }
+    if (max_cnt >= 9) ok = ok && by_lanes<T, 12, 8>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 13) ok = ok && by_lanes<T, 16, 12>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    return ok;
   }
   switch (max_cnt) {
 #define TOK(nt) \
   case nt: return by_lanes<T, nt, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
     TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
+    case 9:
+    case 10:
+    case 11:
+    case 12: return by_lanes<T, 12, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    case 13:
+    case 14:
+    case 15:
+    case 16: return by_lanes<T, 16, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
     default: return false;
   }
 }
@@ -145,49 +167,77 @@ bool gate_up_lanes(const q8::GateUp& g, hipStream_t s) {
 }
 
 template <quant::Type T>
-bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_count, hipStream_t s) {
+bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_count, uint32_t max_entries,
+                    hipStream_t s) {
   if (g.cols % quant::Block<T>::values) return false;
   bool ok = true;
   if (exact && by_count) {  // (by_tokens' ranges)
-    ok = gate_up_lanes<T, 1, 0>(g, s);
+    const uint32_t cap = max_entries && max_entries < g.n ? max_entries : g.n;
+    const auto lim = [&](uint32_t lo) {
+      const uint32_t m = g.n / lo;
+      return m < cap ? m : cap;
+    };
+    q8::GateUp r = g;
+    r.n = cap;
+    ok = gate_up_lanes<T, 1, 0>(r, s);
     if (max_cnt >= 2 && g.n >= 2) {
-      q8::GateUp r = g;
-      r.n = g.n / 2;
+      r.n = lim(2);
       ok = ok && gate_up_lanes<T, 2, 1>(r, s);
     }
     if (max_cnt >= 3 && g.n >= 3) {
-      q8::GateUp r = g;
-      r.n = g.n / 3;
+      r.n = lim(3);
       ok = ok && (max_cnt == 3 ? gate_up_lanes<T, 3, 2>(r, s) : gate_up_lanes<T, 4, 2>(r, s));
     }
     if (max_cnt >= 5 && g.n >= 5) {
-      q8::GateUp r = g;
-      r.n = g.n / 5;
-      switch (max_cnt) {
+      r.n = lim(5);
+      const uint32_t top5 = max_cnt < 8 ? max_cnt : 8;
+      switch (top5) {
 #define TOK(nt) \
-  case nt: return ok && gate_up_lanes<T, nt, 4>(r, s);
+  case nt: ok = ok && gate_up_lanes<T, nt, 4>(r, s); break;
         TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
       }
     }
+    if (max_cnt >= 9 && g.n >= 9) {
+      r.n = lim(9);
+      ok = ok && gate_up_lanes<T, 12, 8>(r, s);
+    }
+    if (max_cnt >= 13 && g.n >= 13) {
+      r.n = lim(13);
+      ok = ok && gate_up_lanes<T, 16, 12>(r, s);
+    }
     return ok;
   }
   if (exact) {
     ok = gate_up_lanes<T, 1, 0>(g, s);
-    switch (max_cnt) {
+    if (max_cnt >= 2) {
+      const uint32_t top2 = max_cnt < 8 ? max_cnt : 8;
+      switch (top2) {
 #define TOK(nt) \
-  case nt: return ok && gate_up_lanes<T, nt, 1>(g, s);
-      TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
+  case nt: ok = ok && gate_up_lanes<T, nt, 1>(g, s); break;
+        TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
-      default: return ok;
+        default: return false;
+      }
     }
+    if (max_cnt >= 9) ok = ok && gate_up_lanes<T, 12, 8>(g, s);
+    if (max_cnt >= 13) ok = ok && gate_up_lanes<T, 16, 12>(g, s);
+    return ok;
   }
   switch (max_cnt) {
 #define TOK(nt) \
   case nt: return gate_up_lanes<T, nt, q8::kSelAll>(g, s);
     TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
+    case 9:
+    case 10:
+    case 11:
+    case 12: return gate_up_lanes<T, 12, q8::kSelAll>(g, s);
+    case 13:
+    case 14:
+    case 15:
+    case 16: return gate_up_lanes<T, 16, q8::kSelAll>(g, s);
     default: return false;
   }
 }
@@ -196,25 +246,28 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
 
 bool q8::group(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin,
                uint32_t n, uint32_t max_cnt, uint32_t rows, uint32_t cols, const int8_t* q, const float* d, float* y,
-               uint32_t ys, bool exact, bool by_count, hipStream_t s) {
-  if (!n || n > MV_MAX_GROUP || !rows || !max_cnt || max_cnt > MV_MAX_TOKENS || !cols || cols % LANE_Q8_VALUES)
+               uint32_t ys, bool exact, bool by_count, uint32_t max_entries, hipStream_t s) {
+  if (!n || n > MV_MAX_GROUP || !rows || !max_cnt || max_cnt > Q8_MAX_TOKENS || !cols || cols % LANE_Q8_VALUES)
     return false;
   switch (type) {
-#define CASE(t) \
-  case quant::t: return by_tokens<quant::t>(w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, exact, by_count, s);
+#define CASE(t)                                                                                                  \
+  case quant::t:                                                                                                 \
+    return by_tokens<quant::t>(w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, exact, by_count,          \
+                               max_entries, s);
     Q8_TYPES(CASE)
 #undef CASE
     default: return false;
   }
 }
 
-bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, bool by_count, hipStream_t s) {
-  if (!g.n || g.n > MV_MAX_GROUP || !g.rows || !max_cnt || max_cnt > MV_MAX_TOKENS || !g.cols || g.cols % LANE_Q8_VALUES ||
+bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, bool by_count, uint32_t max_entries,
+                 hipStream_t s) {
+  if (!g.n || g.n > MV_MAX_GROUP || !g.rows || !max_cnt || max_cnt > Q8_MAX_TOKENS || !g.cols || g.cols % LANE_Q8_VALUES ||
       g.hs < g.rows || (g.act == kActInk2 && (!g.args.sg || !g.args.su)))
     return false;
   switch (type) {
 #define CASE(t) \
-  case quant::t: return gate_up_tokens<quant::t>(g, max_cnt, exact, by_count, s);
+  case quant::t: return gate_up_tokens<quant::t>(g, max_cnt, exact, by_count, max_entries, s);
     Q8_TYPES(CASE)
 #undef CASE
     default: return false;
@@ -252,7 +305,8 @@ extern "C" bool q8_enabled(void) {
 extern "C" bool q8_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow,
                              const int32_t* xin, uint32_t n, uint32_t max_cnt, uint32_t rows, uint32_t cols,
                              const int8_t* q, const float* d, float* y, uint32_t ys, void* stream) {
-  return q8::group(type, w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, false, false, (hipStream_t) stream);
+  return q8::group(type, w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, false, false, 0,
+                   (hipStream_t) stream);
 }
 
 extern "C" bool q8_gate_up(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
@@ -262,5 +316,5 @@ extern "C" bool q8_gate_up(uint32_t type, const void* const* wg, const void* con
                            void* stream) {
   const q8::GateUp g = {wg, wu, cnt, xrow, xin, n, rows, cols, q, d, q8::kActLane,
                         {scale, win, lim, nullptr, nullptr, 0.0f, 0.0f}, h, hs};
-  return q8::gate_up(type, g, max_cnt, false, false, (hipStream_t) stream);
+  return q8::gate_up(type, g, max_cnt, false, false, 0, (hipStream_t) stream);
 }

@@ -42,6 +42,8 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
   const uint64_t rows = n > B ? n : B, dyn = g->conv_group ? 2ull * Q4X_DFLASH_CONV * (D / (uint64_t)g->conv_group) : 1;
   const uint64_t R = (uint64_t)g->sel_rank;
   const uint64_t ff = (uint64_t)g->ff, k = (uint64_t)g->sel_top_k, iota = (uint64_t)max_ctx + B;
+  const uint64_t amax_b = ops_argmax_scratch((uint32_t)B), mk_b = q4x_df_markov_scratch((uint32_t)B);
+  const uint64_t amax_bytes = amax_b > mk_b ? amax_b : mk_b;
   const GpuWant want[] = {
       {&d->th, n * D * F},     {&d->k, rows * kv * F},  {&d->v, rows * kv * F},    {&d->h, B * D * F},
       {&d->x, B * D * F},      {&d->xc, B * D * F},     {&d->dyn, B * dyn * F},    {&d->q, B * q * F},
@@ -50,14 +52,16 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
       {&d->val, B * k * F},    {&d->idx, B * k * 4},    {&d->top_p, B * F},        {&d->top_part, q4x_top_scratch((uint32_t)B)},
       {&d->path, B * 4},       {&d->top_id, B * 4},     {&d->tok, B * 4},          {&d->iota, iota * 4},
       {&d->mrow, B * R * F},   {&d->mlog, B * V * F},   {&d->c1, B * F},           {&d->c2, B * F},
-      {&d->amax, ops_argmax_scratch((uint32_t)B)},       {&d->lpos, B * 4},        {&d->yl, B * 4},
+      {&d->amax, amax_bytes},  {&d->lpos, B * 4},       {&d->yl, B * 4},           {&d->spos, rows * 4},
   };
+  d->seed_cap = (uint32_t)rows;
+  d->mlog_floats = B * V;
   bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) && gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * F) && gpu_bufs_host(&d->bufs, l, &d->pin_p, B * F) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_c1, B * F) && gpu_bufs_host(&d->bufs, l, &d->pin_c2, B * F) &&
             gpu_bufs_host(&d->bufs, l, &d->pin_bias, F) && gpu_bufs_host(&d->bufs, l, &d->pin_lpos, B * 4) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_yl, B * 4);
+            gpu_bufs_host(&d->bufs, l, &d->pin_yl, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_spos, rows * 4);
   int32_t *h = ok ? malloc(iota * 4) : NULL;
   for (uint64_t i = 0; h && i < iota; i++)
     h[i] = (int32_t)i;
@@ -77,11 +81,12 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
     ok = gpu_bufs_one(&d->bufs, l, &d->attn_scratch, sb);
   char err[OSMOS_ERR];
   return ok && (d->attn = attn_core_create(&ad, d->attn_scratch, sb, err)) != NULL &&
-         (d->wait_ev = gpu_event_create()) != NULL;
+         (d->wait_ev = gpu_event_create()) != NULL && (d->seed_ev = gpu_event_create()) != NULL;
 }
 
 void df_buffers_free(DfBuf *d)
 {
+  gpu_event_destroy(d->seed_ev);
   gpu_event_destroy(d->wait_ev);
   attn_core_destroy(d->attn);
   gpu_bufs_free(&d->bufs); /* (its device and pinned buffers alike: the record's) */
@@ -110,6 +115,47 @@ bool df_seed(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, c
   for (int l = 0; ok && l < g->n_layers; l++)
     ok = keys(h, df, &df->layer[l], d, d->th, n, pos) && q4x_df_ring(r->k[l], r->ring, d->k, n, kv, from, h->stream) &&
          q4x_df_ring(r->v[l], r->ring, d->v, n, kv, from, h->stream);
+  return ok;
+}
+
+bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes,
+                   const float *taps, const int32_t *from, const uint32_t *n)
+{
+  const Q4xDflashGeometry *g = &df->geo;
+  const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), T = (uint32_t)g->n_taps * D;
+  if (!lanes)
+    return true;
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < lanes; i++)
+    total += n[i];
+  if (!total || total > d->seed_cap)
+    return false;
+  hipStream_t s = (hipStream_t)h->stream;
+  if (!gpu_event_wait(d->seed_ev, false))
+    return false;
+  for (uint32_t i = 0, at = 0; i < lanes; i++)
+    for (uint32_t j = 0; j < n[i]; j++)
+      d->pin_spos[at++] = from[i] + (int32_t)j;
+  bool ok = hipMemcpyAsync(d->spos, d->pin_spos, (uint64_t)total * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
+            hipEventRecord((hipEvent_t)d->seed_ev, s) == hipSuccess &&
+            h->mat(h->ctx, df->fc, D, T, taps, T, total, d->th, D) &&
+            ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s);
+  for (int l = 0; ok && l < g->n_layers; l++)
+  {
+    ok = keys(h, df, &df->layer[l], d, d->th, total, d->spos);
+    for (uint32_t i0 = 0, t0 = 0; ok && i0 < lanes; i0 += Q4X_DF_RING_RUNS)
+    {
+      Q4xDfRingRun rr[Q4X_DF_RING_RUNS];
+      const uint32_t m = lanes - i0 < Q4X_DF_RING_RUNS ? lanes - i0 : Q4X_DF_RING_RUNS;
+      for (uint32_t j = 0; j < m; j++)
+      {
+        const uint32_t i = i0 + j;
+        rr[j] = (Q4xDfRingRun){r[i].k[l], r[i].v[l], r[i].ring, t0, n[i], from[i]};
+        t0 += n[i];
+      }
+      ok = q4x_df_ring_runs(rr, m, d->k, d->v, kv, s);
+    }
+  }
   return ok;
 }
 
@@ -194,13 +240,16 @@ static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t 
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)n * D);
   ok = ok && h->head(h->ctx, d->hn, D, n, d->logits);
+  const bool fused_mk = q4x_df_markov_takes(ty(h, w2), R, 1);
   for (uint32_t i = 0; ok && i < n; i++)
   {
     float *row = d->logits + (uint64_t)i * V;
     const int32_t *prev = i ? d->path + i - 1 : d->tok; /* the anchor, then the pick before */
-    ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, 1, 1, d->mrow + (uint64_t)i * R, s) &&
-         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, d->mrow + (uint64_t)i * R, R, 1, d->mlog, V, s) &&
-         ops_add(row, d->mlog, V, s) && ops_argmax(row, V, 1, V, d->path + i, d->amax, s);
+    float *mr = d->mrow + (uint64_t)i * R;
+    ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, 1, 1, mr, s) &&
+         (fused_mk ? q4x_df_markov_pick(ty(h, w2), h->dev(h->ctx, w2), mr, row, V, V, R, 1, d->path + i, d->amax, s)
+                   : mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mr, R, 1, d->mlog, V, s) &&
+                         ops_add(row, d->mlog, V, s) && ops_argmax(row, V, 1, V, d->path + i, d->amax, s));
   }
   const uint8_t *cpw = h->dev(h->ctx, cp);
   ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, n, d->c1, 1, s) &&
@@ -364,14 +413,18 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)N * D);
   ok = ok && h->head(h->ctx, d->hn, D, N, d->logits);
+  const bool fused_mk = q4x_df_markov_takes(ty(h, w2), R, lanes);
   for (uint32_t i = 0; ok && i < most; i++)
   {
     const int32_t *prev = i ? d->path + (uint64_t)(i - 1) * lanes : d->yl;
     float *mrow = d->mrow + (uint64_t)i * lanes * R;
+    float *lrow = d->logits + (uint64_t)i * V;
+    int32_t *prow = d->path + (uint64_t)i * lanes;
     ok = ops_embed(ty(h, w1), h->dev(h->ctx, w1), R, prev, lanes, 1, mrow, s) &&
-         mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mrow, R, lanes, d->mlog, V, s) &&
-         ops_add_strided(d->logits + (uint64_t)i * V, B * V, d->mlog, V, V, lanes, s) &&
-         ops_argmax(d->logits + (uint64_t)i * V, V, lanes, B * V, d->path + (uint64_t)i * lanes, d->amax, s);
+         (fused_mk ? q4x_df_markov_pick(ty(h, w2), h->dev(h->ctx, w2), mrow, lrow, B * V, V, R, lanes, prow, d->amax, s)
+                   : mv_strided(ty(h, w2), h->dev(h->ctx, w2), V, R, mrow, R, lanes, d->mlog, V, s) &&
+                         ops_add_strided(lrow, B * V, d->mlog, V, V, lanes, s) &&
+                         ops_argmax(lrow, V, lanes, B * V, prow, d->amax, s));
   }
   const uint8_t *cpw = h->dev(h->ctx, cp);
   ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, N, d->c1, 1, s) &&

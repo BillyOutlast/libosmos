@@ -41,9 +41,15 @@ static int lane_cap(Multi *m, Lane *ln, int k)
   return k > 0 ? k : 0;
 }
 
-/* a drafting lane after the verify: its token and accepted drafts printed (to an end token, its limit), the state
-   rolled back to all but the last printed, the drafter seeded from the verify's rows */
-static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t *picks)
+typedef struct Settle
+{
+  int acc, keep;
+  const char *end;
+} Settle;
+
+/* phase 1 of settling a drafting lane after verify: print its token and accepted drafts, roll back rejected tails,
+   and report kept count so all surviving drafting lanes can seed together via one oseq_seed_all call */
+static bool settle_prepare(Multi *m, const Entry *e, const int32_t *toks, const int32_t *picks, Settle *st)
 {
   Lane *ln = e->ln;
   const int32_t *dr = toks + e->off + 1, *pk = picks + e->off;
@@ -62,21 +68,30 @@ static void settle(Multi *m, const Entry *e, const int32_t *toks, const int32_t 
   int keep = end ? printed - 1 : acc + 1;
   if (end && e->k + 1 - keep == 1 && !oseq_reach(ln->c.s)) /* a round ending at a block's close: kept fed, not refused */
     keep++;
-  bool ok = oseq_rollback(ln->c.s, (uint32_t)(e->k + 1 - keep));
-  if (!ok)
-    osmos_fail(ln->c.err, "rollback failed");
-  ok = ok && (!keep || oseq_seed(ln->c.s, e->pos, e->pos + keep, ln->c.err));
-  for (int i = 0; ok && i < keep; i++)
-    if (!(ok = ids_push(&ln->c.held, toks[e->off + i])))
-      osmos_fail(ln->c.err, "out of memory");
-  if (!ok)
+  if (!oseq_rollback(ln->c.s, (uint32_t)(e->k + 1 - keep)))
   {
+    osmos_fail(ln->c.err, "rollback failed");
     lane_fail(m, ln);
-    return;
+    return false;
   }
-  ln->t = pk[acc];
-  if (end)
-    lane_finish(m, ln, end);
+  *st = (Settle){acc, keep, end};
+  return true;
+}
+
+/* phase 2 of settling a drafting lane after batched drafter seeding: update held tokens, next token, and end state */
+static void settle_finish(Multi *m, const Entry *e, const Settle *st, const int32_t *toks, const int32_t *picks)
+{
+  Lane *ln = e->ln;
+  for (int i = 0; i < st->keep; i++)
+    if (!ids_push(&ln->c.held, toks[e->off + i]))
+    {
+      osmos_fail(ln->c.err, "out of memory");
+      lane_fail(m, ln);
+      return;
+    }
+  ln->t = picks[e->off + st->acc];
+  if (st->end)
+    lane_finish(m, ln, st->end);
   else if ((uint32_t)oseq_position(ln->c.s) + 1 >= m->sv->max_ctx) /* the context's last position: its pick printed,
                                                                       not fed - a greedy lane's last (a drafted answer
                                                                       never a token short of the plain one) */
@@ -366,13 +381,37 @@ void round_all(Multi *m)
         break;
     }
   }
+  Settle st[MAX_LANES];
+  OsmosSeq *seed_s[MAX_LANES];
+  int32_t seed_from[MAX_LANES], seed_to[MAX_LANES];
+  int seed_j[MAX_LANES], ns = 0;
+  for (int j = 0; j < nin; j++)
+  {
+    Lane *ln = in[j].ln;
+    if (failed[j] || !ln->g.spec)
+      continue;
+    if (!settle_prepare(m, &in[j], toks, picks, &st[j]))
+      failed[j] = true;
+    else if (st[j].keep > 0)
+      seed_j[ns] = j, seed_s[ns] = ln->c.s, seed_from[ns] = in[j].pos, seed_to[ns] = in[j].pos + st[j].keep, ns++;
+  }
+  /* one batch refused (one lane's sequence, or a GPU call): each lane again on its own, so only the lanes that still
+     refuse fail (a seed rewrites its positions' rows and cursor, so one seeded twice is the same) */
+  char serr[OSMOS_ERR];
+  if (ns && !oseq_seed_all(seed_s, seed_from, seed_to, (uint32_t)ns, serr))
+    for (int q = 0; q < ns; q++)
+    {
+      const int j = seed_j[q];
+      if (!oseq_seed(seed_s[q], seed_from[q], seed_to[q], in[j].ln->c.err))
+        lane_fail(m, in[j].ln), failed[j] = true;
+    }
   for (int j = 0; j < nin; j++)
   {
     Lane *ln = in[j].ln;
     if (failed[j])
       continue;
     if (ln->g.spec)
-      settle(m, &in[j], toks, picks);
+      settle_finish(m, &in[j], &st[j], toks, picks);
     else if (!ids_push(&ln->c.held, toks[in[j].off]))
       osmos_fail(ln->c.err, "out of memory"), lane_fail(m, ln);
     else

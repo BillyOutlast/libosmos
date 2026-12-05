@@ -140,6 +140,7 @@ bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, cha
 
 uint32_t osmos_block(const Osmos *e);
 bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n, char err[OSMOS_ERR]);
 int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[OSMOS_MAX_BLOCK],
                float conf[OSMOS_MAX_BLOCK], char err[OSMOS_ERR]);
 bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf_min, float cum_min,
@@ -241,10 +242,12 @@ oseq_mark_bytes .. oseq_mark_load
   its recurrent layers' states and rings, one size at any position). load refuses a mark past
   the position or not its size.
 
-osmos_block, oseq_seed, oseq_draft, oseq_draft_all
-  the drafter, when the engine has one (osmos_block 0 when not: oseq_seed and oseq_draft then refuse). oseq_seed:
-  the drafter's own state from the sequence's positions from .. to (a step's rows, read after the step that ran
-  them); oseq_draft: up to osmos_block drafts after token y, each kept while its confidence is at least conf_min
+osmos_block, oseq_seed, oseq_seed_all, oseq_draft, oseq_draft_all
+  the drafter, when the engine has one (osmos_block 0 when not: oseq_seed, oseq_seed_all and oseq_draft then refuse).
+  oseq_seed: the drafter's own state from the sequence's positions from .. to (a step's rows, read after the step that
+  ran them); oseq_seed_all: n distinct sequences of one engine seeded together in one batched drafter pass (each
+  sequence i's positions from[i] .. to[i]), bit-for-bit identical to calling oseq_seed on each alone; oseq_draft: up to
+  osmos_block drafts after token y, each kept while its confidence is at least conf_min
   and their product at least cum_min - the count, or -1 with why. drafts are proposals: a batched step verifies
   them, and they change no bit of the sequence's. oseq_draft_all: n sequences of one engine (each once), sequence i's
   after y[i] at drafts[i] / conf[i], its count counts[i] - each its oseq_draft's, bit for bit; the family's drafter one

@@ -22,6 +22,11 @@ template <quant::Type T> constexpr uint64_t row_bytes(uint32_t cols) {
 constexpr int kFullWaves = 16;
 
 __device__ inline int dot4(int a, int b, int c) { return osmos_sudot4(a, b, c); }
+__device__ inline uint64_t ld64(const uint8_t* p) {
+  uint64_t v;
+  __builtin_memcpy(&v, p, sizeof v);
+  return v;
+}
 
 // a block's codes: w its 8 words (two a chunk); IQ1_M's chunk c a sign of its own (its grid + delta as 8 grid +- 1:
 // 8 (grid . x) +- the chunk's x summed); a half h's 2s + 1; the 256-value block's scale d
@@ -171,7 +176,10 @@ template <> __device__ inline void codes<quant::kIQ1_S>(const uint8_t* b, int j,
 template <> __device__ inline void codes<quant::kQ4_K>(const uint8_t* b, int j, Codes& c) {
   const uint8_t* qs = b + 16 + 32 * (j / 2);
   const int shift = 4 * (j % 2);
-  for (int t = 0; t < kWords; t++) c.w[t] = (int) ((quant::ld32(qs + 4 * t) >> shift) & 0x0F0F0F0Fu);
+  for (int t = 0; t < kWords / 2; t++) {
+    const uint64_t w = (ld64(qs + 8 * t) >> shift) & 0x0F0F0F0F0F0F0F0Full;
+    c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
+  }
   for (int k = 0; k < 4; k++) c.delta[k] = 0;
   const uint8_t* sc = b + 4;
   const int s = j < 4 ? sc[j] & 63 : (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
@@ -207,35 +215,43 @@ template <> __device__ inline void codes<quant::kQ3_K>(const uint8_t* b, int j, 
 
 // Q4_0: d (code - 8), codes 0 .. 15 - values 0 .. 15 the low nibbles of qs's 16 bytes, 16 .. 31 the high
 template <> __device__ inline void codes<quant::kQ4_0>(const uint8_t* b, int, Codes& c) {
-  for (int t = 0; t < 4; t++) {
-    const uint32_t w = quant::ld32(b + 2 + 4 * t);
-    c.w[t] = (int) (w & 0x0F0F0F0Fu), c.w[4 + t] = (int) ((w >> 4) & 0x0F0F0F0Fu);
+  for (int t = 0; t < 2; t++) {
+    const uint64_t q = ld64(b + 2 + 8 * t);
+    const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+    c.w[2 * t] = (int) (w0 & 0x0F0F0F0Fu), c.w[4 + 2 * t] = (int) ((w0 >> 4) & 0x0F0F0F0Fu);
+    c.w[2 * t + 1] = (int) (w1 & 0x0F0F0F0Fu), c.w[4 + 2 * t + 1] = (int) ((w1 >> 4) & 0x0F0F0F0Fu);
   }
   const float d = quant::f16(quant::ld16(b));
   plain(c, d, d, 8);
 }
 // IQ4_NL: d kvalues[code], Q4_0's layout - the table's int8 values the codes
 template <> __device__ inline void codes<quant::kIQ4_NL>(const uint8_t* b, int, Codes& c) {
-  for (int t = 0; t < 4; t++) {
-    const uint32_t w = quant::ld32(b + 2 + 4 * t);
-    c.w[t] = table4(w, 0, kIq4nlTab), c.w[4 + t] = table4(w, 4, kIq4nlTab);
+  for (int t = 0; t < 2; t++) {
+    const uint64_t q = ld64(b + 2 + 8 * t);
+    const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+    c.w[2 * t] = table4(w0, 0, kIq4nlTab), c.w[4 + 2 * t] = table4(w0, 4, kIq4nlTab);
+    c.w[2 * t + 1] = table4(w1, 0, kIq4nlTab), c.w[4 + 2 * t + 1] = table4(w1, 4, kIq4nlTab);
   }
   const float d = quant::f16(quant::ld16(b));
   plain(c, d, d, 0);
 }
 // MXFP4: 2^(e - 128) times E2M1 doubled (kMxfp4Values: integers), IQ4_NL's layout after its scale byte
 template <> __device__ inline void codes<quant::kMXFP4>(const uint8_t* b, int, Codes& c) {
-  for (int t = 0; t < 4; t++) {
-    const uint32_t w = (uint32_t) b[1 + 4 * t] | (uint32_t) b[2 + 4 * t] << 8 | (uint32_t) b[3 + 4 * t] << 16 |
-                       (uint32_t) b[4 + 4 * t] << 24;
-    c.w[t] = table4(w, 0, kMxfp4Tab), c.w[4 + t] = table4(w, 4, kMxfp4Tab);
+  for (int t = 0; t < 2; t++) {
+    const uint64_t q = ld64(b + 1 + 8 * t);
+    const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+    c.w[2 * t] = table4(w0, 0, kMxfp4Tab), c.w[4 + 2 * t] = table4(w0, 4, kMxfp4Tab);
+    c.w[2 * t + 1] = table4(w1, 0, kMxfp4Tab), c.w[4 + 2 * t + 1] = table4(w1, 4, kMxfp4Tab);
   }
   const float d = ldexpf(1.0f, (int) b[0] - 128);
   plain(c, d, d, 0);
 }
 // Q8_0: d code, the codes the int8s themselves
 template <> __device__ inline void codes<quant::kQ8_0>(const uint8_t* b, int, Codes& c) {
-  for (int t = 0; t < kWords; t++) c.w[t] = (int) quant::ld32(b + 2 + 4 * t);
+  for (int t = 0; t < kWords / 2; t++) {
+    const uint64_t w = ld64(b + 2 + 8 * t);
+    c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
+  }
   const float d = quant::f16(quant::ld16(b));
   plain(c, d, d, 0);
 }
@@ -278,8 +294,11 @@ template <> __device__ inline void codes<quant::kNVFP4>(const uint8_t* b, int j,
 template <> __device__ inline void codes<quant::kQ5_K>(const uint8_t* b, int j, Codes& c) {
   const uint8_t *qs = b + 48 + 32 * (j / 2), *qh = b + 16;
   const int shift = 4 * (j % 2);
-  for (int t = 0; t < kWords; t++)
-    c.w[t] = (int) (((quant::ld32(qs + 4 * t) >> shift) & 0x0F0F0F0Fu) | (((quant::ld32(qh + 4 * t) >> j) & 0x01010101u) << 4));
+  for (int t = 0; t < kWords / 2; t++) {
+    const uint64_t w = ((ld64(qs + 8 * t) >> shift) & 0x0F0F0F0F0F0F0F0Full) |
+                       (((ld64(qh + 8 * t) >> j) & 0x0101010101010101ull) << 4);
+    c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
+  }
   const uint8_t* sc = b + 4;
   const int s = j < 4 ? sc[j] & 63 : (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
   const int m = j < 4 ? sc[j + 4] & 63 : (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
@@ -291,18 +310,22 @@ template <> __device__ inline void codes<quant::kQ5_K>(const uint8_t* b, int j, 
 template <> __device__ inline void codes<quant::kQ6_K>(const uint8_t* b, int j, Codes& c) {
   const int h = j / 4, r = j % 4;
   const uint8_t *ql = b + 64 * h + 32 * (r % 2), *qh = b + 128 + 32 * h;
-  for (int t = 0; t < kWords; t++)
-    c.w[t] = (int) (((quant::ld32(ql + 4 * t) >> (4 * (r / 2))) & 0x0F0F0F0Fu) |
-                    (((quant::ld32(qh + 4 * t) >> (2 * r)) & 0x03030303u) << 4));
+  for (int t = 0; t < kWords / 2; t++) {
+    const uint64_t w = ((ld64(ql + 8 * t) >> (4 * (r / 2))) & 0x0F0F0F0F0F0F0F0Full) |
+                       (((ld64(qh + 8 * t) >> (2 * r)) & 0x0303030303030303ull) << 4);
+    c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
+  }
   const int8_t* sc = (const int8_t*) (b + 192);
   const float d = quant::f16(quant::ld16(b + 208));
   plain(c, d * (float) sc[2 * j], d * (float) sc[2 * j + 1], 32);
 }
 // IQ4_XS: (d (ls - 32)) kvalues[code], group j's 6-bit ls, its codes IQ4_NL's layout in qs[16 j ..] (from byte 8)
 template <> __device__ inline void codes<quant::kIQ4_XS>(const uint8_t* b, int j, Codes& c) {
-  for (int t = 0; t < 4; t++) {
-    const uint32_t w = quant::ld32(b + 8 + 16 * j + 4 * t);
-    c.w[t] = table4(w, 0, kIq4nlTab), c.w[4 + t] = table4(w, 4, kIq4nlTab);
+  for (int t = 0; t < 2; t++) {
+    const uint64_t q = ld64(b + 8 + 16 * j + 8 * t);
+    const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+    c.w[2 * t] = table4(w0, 0, kIq4nlTab), c.w[4 + 2 * t] = table4(w0, 4, kIq4nlTab);
+    c.w[2 * t + 1] = table4(w1, 0, kIq4nlTab), c.w[4 + 2 * t + 1] = table4(w1, 4, kIq4nlTab);
   }
   const int ls = ((b[4 + j / 2] >> (4 * (j % 2))) & 0x0F) | ((quant::ld16(b + 2) >> (2 * j)) & 0x03) << 4;
   const float d = quant::f16(quant::ld16(b)) * (float) (ls - 32);
@@ -404,6 +427,7 @@ __device__ inline float activate(float g, float u, const ActArgs& a, uint32_t r)
 // table entry past it is read
 template <int NT>
 __device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, uint32_t* xr) {
+#pragma unroll
   for (int t = 0; t < NT; t++) {
     const uint32_t r = r0 + ((uint32_t) t < cnt ? (uint32_t) t : cnt - 1);
     xr[t] = xin ? (uint32_t) xin[r] : r;
@@ -419,9 +443,10 @@ template <int LO, int NT>
 __device__ inline bool selected(int32_t c) {
   return LO < 0 || (c > LO && c <= NT);
 }
-template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : 12;
+template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : (NT <= 8 ? 12 : 8);
 template <quant::Type T, int NT>
-constexpr int kGateUpWaves = NT <= 2 ? kFullWaves : (kQuarters<T> && NT >= 4 ? 8 : 12);
+constexpr int kGateUpWaves =
+    NT <= 2 ? kFullWaves : (NT <= 8 ? (kQuarters<T> && NT >= 4 ? 8 : 12) : (kQuarters<T> ? 6 : 8));
 
 template <quant::Type T, int NT, int L, int LO = kSelAll>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGroupWaves<NT>)
@@ -447,6 +472,7 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
   uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
   float acc[NT];
+#pragma unroll
   for (int t = 0; t < NT; t++) acc[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
     Codes c;
@@ -472,6 +498,7 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
       }
     }
   }
+#pragma unroll
   for (int t = 0; t < NT; t++) {
     float v = acc[t];
     for (int o = L / 2; o > 0; o >>= 1) v += __shfl_xor(v, o, kWave);
@@ -510,6 +537,7 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
   uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
   float ag[NT], au[NT];
+#pragma unroll
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
     Codes cg, cu;
@@ -542,6 +570,7 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
       }
     }
   }
+#pragma unroll
   for (int t = 0; t < NT; t++) {
     float vg = ag[t], vu = au[t];
     for (int o = L / 2; o > 0; o >>= 1) vg += __shfl_xor(vg, o, kWave), vu += __shfl_xor(vu, o, kWave);
