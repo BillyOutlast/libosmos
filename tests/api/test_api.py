@@ -77,6 +77,9 @@ class Served:
 
     @classmethod
     def setUpClass(cls):
+        if not os.path.exists(cls.model):
+            return  # no tokenizer shard: no server to launch - a launch test skips on its own guard, a refusal test
+            # (a bad osmos.json, refused before any model open) never needed one (KvCliRefused's shape, in a Served class)
         cls.dir = tempfile.mkdtemp()
         cls.cfg = os.path.join(cls.dir, "osmos.json")
         with open(cls.cfg, "w") as f:
@@ -94,8 +97,9 @@ class Served:
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.kill()
-        cls.proc.wait()
+        if getattr(cls, "proc", None) is not None:  # setUpClass launched nothing (no shard, above)
+            cls.proc.kill()
+            cls.proc.wait()
 
     def reply(self, text, finish="stop", pace=0.005):
         self.reply_ids(ids(text, self.model), finish, pace)
@@ -1241,6 +1245,7 @@ class KvQ8(Served, unittest.TestCase):
     """osmos.json's kv_q8: osmos-serve's --kv-q8 (Inkling's full layers' cached values Q8, not Q5); a bool alone"""
     settings = {"kv_q8": True}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         self.assertIn("--kv-q8", self.log()[0].split())
@@ -1261,6 +1266,7 @@ class KvTokens(Served, unittest.TestCase):
     """osmos.json's kv_tokens and kv_gb: forwarded as --kv-tokens / --kv-gb; mutually exclusive and range-checked"""
     settings = {"kv_tokens": 16384}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         args = self.log()[0].split()
@@ -1339,6 +1345,7 @@ class Int8(Served, unittest.TestCase):
     """osmos.json's int8: false - osmos-serve's --no-int8 (the routed experts' int8 decode off); a bool alone"""
     settings = {"int8": False}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         self.assertIn("--no-int8", self.log()[0].split())
@@ -1360,6 +1367,7 @@ class Profile(Served, unittest.TestCase):
     OSMOS_LFM3_STAGES env knobs as options); profile a bool alone, rope_stages a string alone"""
     settings = {"profile": True, "rope_stages": "0:1,160000:4"}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         args = self.log()[0].split()
@@ -1385,6 +1393,7 @@ class SlotsAndStats(Served, unittest.TestCase):
     settings = {"slots": {"keep": True, "dir": "/tmp/osmos-slots-test", "cap": 6, "gb": 12.5, "ram_gb": 4,
                           "min": 2048, "days": 3}, "stats": True}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         args = self.log()[0].split()
@@ -1435,6 +1444,7 @@ class Npu(Served, unittest.TestCase):
     model = MODEL
     settings = {"npu": "/opt/osmos/npu", "npu_share": 0.15}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         argv = self.log()[0].split()
