@@ -11,6 +11,11 @@ drafted, 1 and 8 streams, and 32K prompts on Qwen4, Qwen3.8 and MiniCPM5 (12/12)
   - `qwen4-35b-a3b` prefill **1,811 / 1,667 / 1,486 tok/s** at 4K / 32K / 128K (`v0.24.0`: 1,384 / 1,282 / 1,154,
     **+29–31%**); a 32K prompt's first token 25.3 s → 19.5 s. Decode plain 42.1 / 67.4 / 91.5 / 151.0 tok/s and
     drafted 62.9 / 94.5 / 116.6 / 179.0 tok/s at 1 / 2 / 4 / 8 streams (+0.2–3.0% / +1.4–4.7%).
+  - Depth sweep (one `osmos-serve --no-slots` a depth, shipped settings, one non-repeating text, `0 → D`):
+    `qwen4-35b-a3b` **1,834 / 1,721 / 1,683 / 1,619 / 1,518 / 1,343 tok/s** at 4K / 16K / 32K / 64K / 128K / 256K
+    (**+29–33%** on its `v0.24.0` row), decode at depth within 1–2%; `minicpm5` 3,314 … 459 tok/s (+1–3%).
+  - Session replay (`session_bench --fast`, sampled): `qwen4-35b-a3b` **64.6** / 44.6 plain tok/s, 17.2 s wall
+    (19.3 s); `minicpm5` 67.3 / 58.8 tok/s, 15.4 s; 8/8 drafted == plain on both.
   - `qwen38-ud-iq3_xxs` (the same engine, IQ3_XXS experts): 32K prompt +11% (36.2 s → 32.7 s first token).
   - `minicpm5`: decode plain 62.9 / 98.5 / 138.2 / 181.4, drafted 88.1 / 127.4 / 170.6 / 219.8 tok/s (+0.3–5.1%);
     prefill flat (+1%).
@@ -40,8 +45,8 @@ drafted, 1 and 8 streams, and 32K prompts on Qwen4, Qwen3.8 and MiniCPM5 (12/12)
   `test_gated_mean` (dims 80 / 144 / 176, short-K Q6_K, each token against n = 1), `test_mc5_dspark` (a batch with
   one lane refused, the rest seeded alone), plus the PR's own (`test_mm`, `test_q8_experts`, `test_attn_core_qwen`,
   `test_q4x_conv_sum`, `test_q4x_dflash_ops`, `test_hc_norm_inject`); each new check caught a mutant.
-- **Docs:** README pure-decode rows for `qwen4-35b-a3b` and `minicpm5` on `0.24.1`, the 0.24.1 prefill under the depth
-  table, and the multi-stream chart.
+- **Docs:** README depth-sweep, pure-decode and session rows for `qwen4-35b-a3b` and `minicpm5` on `0.24.1`; the
+  depth, multi-stream and session charts.
 
 ## [0.24.0]: Qwen4-35B-A3B, day one - UD-Q4_K_M with streamed lossless BF16 Engram and inline MTP, 1M native
 
