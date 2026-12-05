@@ -75,7 +75,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 Useful installer flags:
 - `--have <dir>`: reuse local GGUFs you already downloaded (matched by SHA-256).
 - `--abliterated`: overlay huihui-ai's abliteration without modifying stock shards (DeepSeek & Qwen3.8).
-- `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`).
+- `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`, `gsq-rco-coder`, `gsq-rco-coder-uncensored`).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).
 
 </details>
