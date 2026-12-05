@@ -8313,3 +8313,28 @@ no extra 2 GB file. `int8` decode beats `--no-int8` (`44.6 / 60.2` vs `42.8 / 57
   plain), first token p50 **1.42 s** / p95 **17.19 s**, turn done p50 **14.32 s** / p95 **30.69 s**.
 - Qwen3.8 regression check: `test_engine_q4x_gpu` and all five `test_q4x_*_gpu` component tests pass unchanged.
 
+### DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (gsq-rco-coder, gsq-rco-coder-uncensored)
+
+Two installer packs for the DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder backbone at native **1M**
+(`1,048,576`) context: `gsq-rco-coder` (ISTA-DASLab) and `gsq-rco-coder-uncensored` (Abiray Uncensored,
+sharing the same IQ4_NL Engram).
+
+**geometry: 192 routed experts, all resident, `picks: null`.**
+- 192 routed experts with 6 active per token, `round_tokens = (192 - 1) / 6 = 31`.
+- the 72.1 GB backbone (5 shards) fits all-resident inside the ~113 GiB TTM budget, so both pack
+  manifests carry `picks: null` and omit ISTA keys.
+
+**shared Engram (`engram-iq4_nl`, stamp `[6, 6]`).**
+- one 110,595,290,816-byte (~110.6 GB) Engram file serves both packs;
+  `per_layer_token_embd.weight` is stored `IQ4_NL`.
+- `gsq-rco-coder-uncensored` reuses the Engram via a zero-copy symlink to shard 6 instead of a second
+  download; Engram-sized (>50 GB) downloads go through the resumable-HTTPS path.
+
+**quant mix: 1,043 tensors, zero engine/kernel changes.**
+- the verified mix across all 1,043 tensors is `F32` / `Q8_0` / `Q5_K` / `IQ2_XXS` / `IQ2_XS` / `IQ1_M` /
+  `BF16` / `IQ4_NL`, decoded on existing paths with zero engine/kernel changes.
+
+**Strix Halo 128 GB runtime benchmarks are NOT yet measured for these packs (Phase B pending).**
+- no tok/s, acceptance-rate, residency, or hash figures are claimed above; measure on Strix Halo and
+  record them here in Phase B.
+
