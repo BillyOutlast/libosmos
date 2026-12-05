@@ -1240,7 +1240,6 @@ class EngramConfig(unittest.TestCase):
         self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class KvQ8(Served, unittest.TestCase):
     """osmos.json's kv_q8: osmos-serve's --kv-q8 (Inkling's full layers' cached values Q8, not Q5); a bool alone"""
     settings = {"kv_q8": True}
@@ -1261,7 +1260,6 @@ class KvQ8(Served, unittest.TestCase):
         self.assertIn("kv_q8", r.stderr)
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class KvTokens(Served, unittest.TestCase):
     """osmos.json's kv_tokens and kv_gb: forwarded as --kv-tokens / --kv-gb; mutually exclusive and range-checked"""
     settings = {"kv_tokens": 16384}
@@ -1340,7 +1338,6 @@ class KvCliRefused(unittest.TestCase):
 
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class Int8(Served, unittest.TestCase):
     """osmos.json's int8: false - osmos-serve's --no-int8 (the routed experts' int8 decode off); a bool alone"""
     settings = {"int8": False}
@@ -1361,7 +1358,6 @@ class Int8(Served, unittest.TestCase):
         self.assertIn("int8", r.stderr)
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class Profile(Served, unittest.TestCase):
     """osmos.json's profile and rope_stages: osmos-serve's --profile and --rope-stages (0.16.0: the INK2_PROFILE and
     OSMOS_LFM3_STAGES env knobs as options); profile a bool alone, rope_stages a string alone"""
@@ -1386,7 +1382,6 @@ class Profile(Served, unittest.TestCase):
             self.assertIn(next(iter(bad)), r.stderr)
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class SlotsAndStats(Served, unittest.TestCase):
     """osmos.json's slots and stats: osmos-serve's --no-slots / --slot-* and --stats (0.16.0: the env knobs
     OSMOS_SLOT_KEEP, _DIR, _CAP, _GB, _RAM_GB, _MIN, _DAYS and OSMOS_STATS, options now); each its type and range"""
@@ -1437,7 +1432,6 @@ class SlotsZero(Served, unittest.TestCase):
         self.assertEqual(args[args.index("--slot-days") + 1], "0")
 
 
-@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class Npu(Served, unittest.TestCase):
     """osmos.json's npu (the NPU's kernels' directory) and npu_share: osmos-serve's --npu and --npu-share (0.7.0:
     forward_npu); a share in (0, 1) alone, the directory a string, the share nothing without it"""
