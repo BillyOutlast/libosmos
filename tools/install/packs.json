@@ -330,7 +330,7 @@
     },
     "gsq-rco-coder": {
       "title": "DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (ISTA-DASLab, 192 experts, 72.1 GB all-resident) + 110.6 GB IQ4_NL Engram, 1M context (shorter: --ctx 512k)",
-      "shards": ["gsq-coder-1", "gsq-coder-2", "gsq-coder-3", "gsq-coder-4", "gsq-coder-5"],
+      "shards": ["gsq-coder-1", "gsq-coder-2", "gsq-coder-3", "gsq-coder-4", "gsq-coder-5"], "gpu_gib": 23,
       "table": {"file": "engram-iq4_nl", "slot": [6, 6]},
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-coder", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
@@ -339,7 +339,7 @@
     },
     "gsq-rco-coder-uncensored": {
       "title": "DeepSeek-V4.1-Flash-1017 Uncensored GSQ-RCO Coder (Abiray, 192 experts, 72.1 GB all-resident) + 110.6 GB IQ4_NL Engram, 1M context (shorter: --ctx 512k)",
-      "shards": ["gsq-coder-unc-1", "gsq-coder-unc-2", "gsq-coder-unc-3", "gsq-coder-unc-4", "gsq-coder-unc-5"],
+      "shards": ["gsq-coder-unc-1", "gsq-coder-unc-2", "gsq-coder-unc-3", "gsq-coder-unc-4", "gsq-coder-unc-5"], "gpu_gib": 23,
       "table": {"file": "engram-iq4_nl", "slot": [6, 6]},
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-coder-uncensored", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
