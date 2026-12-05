@@ -68,7 +68,7 @@ def on_disk(models, entry):
     if os.path.exists(p) and os.path.getsize(p) == entry["bytes"]:
         return entry["bytes"]
     sizes = []
-    for x in _stopped(p) + [_part(p)]:
+    for x in [x for x in _stopped(p) if x != p + ".part"] + [_part(p)]:
         try:
             n = os.path.getsize(x)
         except OSError:

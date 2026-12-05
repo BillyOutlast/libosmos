@@ -1592,7 +1592,7 @@ class DiskNeed(unittest.TestCase):
             c = fetch.cache(d, m["files"]["a"])
             os.makedirs(c)
             put(os.path.join(c, "a.gguf"), b"x" * 100)    # the first whole
-            put(os.path.join(c, "b.gguf.part"), b"x" * 120)  # the second stopped at 120
+            put(os.path.join(c, "b.gguf.part-" + str(os.getpid())), b"x" * 120)  # the second stopped at 120
             self.assertEqual(osmos_install.fetch_bytes(m, ["a", "b"], d), 180)
             put(os.path.join(c, "a.gguf"), b"x" * 99)     # not its size: asked for whole
             self.assertEqual(osmos_install.fetch_bytes(m, ["a", "b"], d), 280)
