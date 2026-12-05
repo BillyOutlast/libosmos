@@ -108,9 +108,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Benchmarks (`osmos 0.24.0`)
+## Benchmarks (`osmos 0.24.1`)
 
-Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b` measured on `v0.24.0`, `minicpm5` on `v0.23.0`, prior packs on `v0.22.0`). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and prior releases (`v0.22.x` / `v0.21.x` / `v0.18.0`).
+Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b` measured on `v0.24.0`, `minicpm5` on `v0.23.0`, prior packs on `v0.22.0`; pure-decode scaling for both on `v0.24.1`). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and prior releases (`v0.22.x` / `v0.21.x` / `v0.18.0`).
 
 ### 1. Unified Paged KV Cache (`v0.22.0`): Multi-Agent Speedup at Full 512K–1M Context
 
@@ -151,6 +151,8 @@ Single-stream prompt prefill (`0 → D`) and plain decode throughput across cont
 | `osmos-evo-1017` (1M, 768B) | 166\* | **372** | **468** | **536** | **539** | **285** @ 1,013K |
 | `osmos-evo-inkling` (512K, `q8`) | **352** | **353** | **337** | **312** | **288** | **236** @ 256K |
 
+`v0.24.1` (decode_bench, `spec=1`): `qwen4-35b-a3b` prefill **1,811 / 1,667 / 1,486 tok/s** at 4K / 32K / 128K (**+29–31%** on `v0.24.0`'s same-method 1,384 / 1,282 / 1,154: the Q5_K / Q6_K / IQ4_XS experts on the group GEMM, the attention cores, the dense-prefix split); `minicpm5` 3,190 / 2,005 / 846 (+1%). Same tokens: every hash matches `v0.24.0`.
+
 \*Cold-start 4K includes initial SSD Engram/expert warmup; steady-state marginal prefill across 16K–64K runs at **629–634 tok/s** on `osmos-evo-1017` and **552–567 tok/s** on `hy4-flash`.
 
 #### Single-stream plain decode throughput across depth (`v0.22.0`–`v0.24.0`, tok/s)
@@ -186,8 +188,8 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | Pack | Context | Plain: 1 / 2 / 4 / 8 streams | Drafted: 1 / 2 / 4 / 8 streams |
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (no drafter) | 32K | 101.0 / 196.1 / 360.8 / **544.6 tok/s (5.39×)** | — |
-| `minicpm5` (`0.23.0`) | 32K | 62.5 / 97.0 / 137.7 / **178.3 tok/s (2.85×)** | 87.2 / 125.2 / 164.6 / **209.1 tok/s (2.40×)** |
-| `qwen4-35b-a3b` (`0.24.0`) | 32K | 42.0 / 66.3 / 88.8 / **148.0 tok/s (3.53×)** | 61.4 / 93.2 / 114.6 / **170.9 tok/s (2.79×)** |
+| `minicpm5` (`0.24.1`) | 32K | 62.9 / 98.5 / 138.2 / **181.4 tok/s (2.88×)** | 88.1 / 127.4 / 170.6 / **219.8 tok/s (2.49×)** |
+| `qwen4-35b-a3b` (`0.24.1`) | 32K | 42.1 / 67.4 / 91.5 / **151.0 tok/s (3.59×)** | 62.9 / 94.5 / 116.6 / **179.0 tok/s (2.85×)** |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 29.6 / 51.3 / 61.0 (64.3) / **97.4 tok/s** | 40.1 / 61.9 / 78.1 (**84.1**) / **109.6 tok/s** |
 | `inkling-2-mini` (`0.22.0`) | **1M** | 28.9 / — / 58.1 / **81.9 tok/s (2.84×)** | 35.5 / — / 73.1 / **97.9 tok/s (2.76×)** |
 | `inkling-2-mini-liberated` | 32K | 29.2 / 42.3 / 65.2 / **86.2 tok/s (2.95×)** | 34.4 / 50.0 / 79.6 / **103.3 tok/s (3.00×)** |
