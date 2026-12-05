@@ -416,10 +416,41 @@ class Fetch(unittest.TestCase):
                 self.run_fetch(d, self.Server(self.BODY, cut=5000))
             p = os.path.join(fetch.cache(d, self.entry()), "big.gguf")
             self.assertFalse(os.path.exists(p))
-            self.assertEqual(os.path.getsize(p + ".part"), 5000)   # (kept: the next run resumes it)
+            kept = [f for f in os.listdir(os.path.dirname(p)) if f.startswith("big.gguf.part-")]
+            self.assertEqual([os.path.getsize(os.path.join(os.path.dirname(p), f)) for f in kept], [5000])
+            # (kept: the next run resumes it - this process's own .part-<pid>, beside another installer's)
             with self.assertRaisesRegex(fetch.FetchError, "not the manifest's"):
                 self.run_fetch(d, self.Server(self.BODY), self.entry(b"another file"))
             self.assertFalse(os.path.exists(p))
+
+    def test_a_live_processs_part_is_never_taken(self):
+        """two installers fetching one file (both gsq-rco packs share the Engram): each writes its own .part-<pid>;
+        a live process's partial is never resumed from, nor touched - fetched whole beside it"""
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            c = fetch.cache(d, self.entry())
+            os.makedirs(c)
+            live = os.path.join(c, "big.gguf.part-1")  # pid 1: alive, and not this process
+            open(live, "wb").write(self.BODY[:3000])
+            s = self.Server(self.BODY)
+            self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
+            self.assertIsNone(s.asked[0][1])  # no Range: fetched whole
+            self.assertEqual(open(live, "rb").read(), self.BODY[:3000])  # untouched
+
+    def test_a_dead_processs_part_is_resumed(self):
+        """a stopped run's .part-<pid> (its process gone) is taken over as this run's own and resumed by a Range"""
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.Popen(["true"])
+            proc.wait()
+            c = fetch.cache(d, self.entry())
+            os.makedirs(c)
+            dead = os.path.join(c, f"big.gguf.part-{proc.pid}")
+            open(dead, "wb").write(self.BODY[:3000])
+            s = self.Server(self.BODY)
+            self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
+            self.assertEqual(s.asked[0][1], "bytes=3000-")
+            self.assertFalse(os.path.exists(dead))  # taken over, not left beside ours
 
 
 class Layout(unittest.TestCase):
